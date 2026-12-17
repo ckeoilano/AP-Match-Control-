@@ -350,7 +350,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ slug, in
         </div>
       )}
 
-      <main className="mx-auto max-w-[1180px] px-4 py-4 pb-12">
+      <main className="mx-auto max-w-[1180px] px-4 py-4 pb-12 print-reset">
         {!activeTournament ? (
           <div className="rounded-[28px] bg-[#E4FFE6] p-10 text-center border border-[#CBE9D3] space-y-4">
             <h2 className="font-display text-4xl font-semibold tracking-[-0.04em]">

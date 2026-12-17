@@ -19,7 +19,7 @@ import {
   type BestOf5SeriesEvaluation,
 } from '../lib/tournamentEngine';
 import { clearUnneededBestOf5ScheduleMatches } from '../lib/seriesCleanup';
-import { supabase } from '../lib/supabase';
+import { isSupabaseConfigured, supabase } from '../lib/supabase';
 import type { HydratedEntry, HydratedMatch, UmpireStatus } from '../types/database';
 
 interface UmpireScoringPageProps {
@@ -40,6 +40,7 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
     pools,
     matches,
     scheduleItems,
+    realtimeConnected,
     offlineQueueCount,
     loadTournamentBySlug,
     refreshActiveTournament,
@@ -84,8 +85,10 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
   }, [slug, loadTournamentBySlug]);
 
   useEffect(() => {
-    if (!selectedUmpireId && umpires.length > 0) {
-      setSelectedUmpireId(initialUmpireId || umpires[0].id);
+    if (initialUmpireId) {
+      setSelectedUmpireId(initialUmpireId);
+    } else if (!selectedUmpireId && umpires.length > 0) {
+      setSelectedUmpireId(umpires[0].id);
     }
   }, [umpires, selectedUmpireId, initialUmpireId]);
 
@@ -136,7 +139,11 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
 
   const handleUmpireStatusChange = async (newStatus: UmpireStatus) => {
     if (!activeUmpire) return;
-    await supabase.from('umpires').update({ status: newStatus }).eq('id', activeUmpire.id);
+    const { error } = await supabase.from('umpires').update({ status: newStatus }).eq('id', activeUmpire.id);
+    if (error) {
+      setStatusFeedback(`Sync error updating status: ${error.message}`);
+      return;
+    }
     await refreshActiveTournament();
   };
 
@@ -166,13 +173,17 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
         call_number: 1,
         called_at: new Date().toISOString(),
       });
-      await supabase
+      const { error: matchErr } = await supabase
         .from('matches')
         .update({ court_id: courtId, status: 'Called' })
         .eq('id', queuedMatch.id);
-      setStatusFeedback(
-        `Entered court and signaled Tournament Handler to call Match #${queuedMatch.match_number}.`
-      );
+      if (matchErr) {
+        setStatusFeedback(`Sync error claiming court: ${matchErr.message}`);
+      } else {
+        setStatusFeedback(
+          `Entered court and signaled Tournament Handler to call Match #${queuedMatch.match_number}.`
+        );
+      }
     }
     await refreshActiveTournament();
   };
@@ -251,7 +262,7 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
     const servSide = nextServingSide ?? currentGame?.serving_side ?? 'A';
     const servNum = nextServerNumber ?? currentGame?.server_number ?? 1;
 
-    await supabase.from('match_games').upsert(
+    const { error: gameUpsertErr } = await supabase.from('match_games').upsert(
       {
         tournament_id: activeTournament.id,
         match_id: activeMatch.id,
@@ -264,6 +275,9 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
       },
       { onConflict: 'match_id,game_number' }
     );
+    if (gameUpsertErr) {
+      setStatusFeedback(`Score sync failed: ${gameUpsertErr.message}`);
+    }
 
     const nextSeq = seqCounter + 1;
     setSeqCounter(nextSeq);
@@ -468,10 +482,20 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
                 <WifiOff className="h-4 w-4" />
                 <span>{offlineQueueCount} Queued — Retry Sync</span>
               </button>
-            ) : (
+            ) : !isSupabaseConfigured ? (
+              <span className="inline-flex items-center gap-1.5 text-amber-300">
+                <WifiOff className="h-4 w-4" />
+                <span>Local Mode (No Cloud Sync)</span>
+              </span>
+            ) : realtimeConnected ? (
               <span className="inline-flex items-center gap-1.5 text-[#B1E4E3]">
                 <Wifi className="h-4 w-4 text-[#E4FF1A]" />
                 <span>Live Sync Active</span>
+              </span>
+            ) : (
+              <span className="inline-flex items-center gap-1.5 text-amber-300">
+                <Wifi className="h-4 w-4" />
+                <span>Reconnecting Live Sync…</span>
               </span>
             )}
           </div>

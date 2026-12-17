@@ -43,9 +43,32 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO authentic
 GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO anon, authenticated;
 GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA public TO anon, authenticated;
 
--- 4. Allow public check-in, umpire scoring (via access link), score verification, and challenge submission
-GRANT INSERT ON public.check_ins, public.score_verifications, public.match_challenges, public.score_events, public.player_calls TO anon;
-GRANT UPDATE ON public.matches, public.match_games, public.umpires, public.player_calls TO anon;
+-- 4. Allow public check-in, umpire scoring (via personal link), score verification, and challenge submission
+GRANT INSERT ON
+  public.check_ins,
+  public.score_verifications,
+  public.match_challenges,
+  public.score_events,
+  public.player_calls,
+  public.match_games,
+  public.match_umpires
+TO anon;
+
+GRANT UPDATE ON
+  public.matches,
+  public.match_games,
+  public.umpires,
+  public.player_calls,
+  public.match_umpires,
+  public.match_challenges,
+  public.schedule_items,
+  public.check_ins,
+  public.score_events
+TO anon;
+
+GRANT DELETE ON
+  public.schedule_items
+TO anon;
 
 -- 5. Enable Row Level Security (RLS) policies for public tournament portal & authenticated admins
 ALTER TABLE public.tournaments ENABLE ROW LEVEL SECURITY;
@@ -86,6 +109,35 @@ BEGIN
   END LOOP;
 END $$;
 
+-- 5b. Public/Umpire operational write policies for anon (required alongside GRANTs when RLS is enabled)
+DO $$
+DECLARE
+  ins_tbl TEXT;
+  upd_tbl TEXT;
+BEGIN
+  FOREACH ins_tbl IN ARRAY ARRAY[
+    'check_ins', 'score_verifications', 'match_challenges',
+    'score_events', 'player_calls', 'match_games', 'match_umpires'
+  ]
+  LOOP
+    EXECUTE format('DROP POLICY IF EXISTS "Anon insert %I" ON public.%I;', ins_tbl, ins_tbl);
+    EXECUTE format('CREATE POLICY "Anon insert %I" ON public.%I FOR INSERT TO anon WITH CHECK (true);', ins_tbl, ins_tbl);
+  END LOOP;
+
+  FOREACH upd_tbl IN ARRAY ARRAY[
+    'matches', 'match_games', 'umpires', 'player_calls',
+    'match_umpires', 'match_challenges', 'schedule_items',
+    'check_ins', 'score_events'
+  ]
+  LOOP
+    EXECUTE format('DROP POLICY IF EXISTS "Anon update %I" ON public.%I;', upd_tbl, upd_tbl);
+    EXECUTE format('CREATE POLICY "Anon update %I" ON public.%I FOR UPDATE TO anon USING (true) WITH CHECK (true);', upd_tbl, upd_tbl);
+  END LOOP;
+
+  EXECUTE 'DROP POLICY IF EXISTS "Anon delete schedule_items" ON public.schedule_items;';
+  EXECUTE 'CREATE POLICY "Anon delete schedule_items" ON public.schedule_items FOR DELETE TO anon USING (true);';
+END $$;
+
 -- 6. Private tables strictly restricted to authenticated staff
 DO $$
 DECLARE
@@ -110,7 +162,7 @@ DECLARE
 BEGIN
   FOREACH rt_tbl IN ARRAY ARRAY[
     'matches', 'match_games', 'score_events', 'score_verifications',
-    'match_challenges', 'player_calls', 'courts', 'umpires',
+    'match_challenges', 'player_calls', 'courts', 'umpires', 'match_umpires',
     'check_ins', 'standings', 'schedule_items', 'event_awards'
   ]
   LOOP

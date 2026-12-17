@@ -107,7 +107,19 @@
   }
 }
 
+.print-only {
+  display: none;
+}
+
 @media print {
+  @page {
+    size: landscape;
+    margin: 10mm;
+  }
+  * {
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
   body {
     background: #ffffff !important;
     color: #000000 !important;
@@ -118,7 +130,17 @@
   .print-only {
     display: block !important;
   }
+  .print-reset {
+    overflow: visible !important;
+    max-width: none !important;
+    width: 100% !important;
+    border: none !important;
+    padding: 0 !important;
+    margin: 0 !important;
+    box-shadow: none !important;
+  }
   .print-break-inside-avoid {
     break-inside: avoid;
+    page-break-inside: avoid;
   }
 }

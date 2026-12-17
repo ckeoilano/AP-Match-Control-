@@ -13,6 +13,7 @@ import {
   CheckCircle2,
   ChevronDown,
   Clock,
+  Download,
   Edit3,
   GripHorizontal,
   Lock,
@@ -21,6 +22,7 @@ import {
   SlidersHorizontal,
   Sparkles,
   Trash2,
+  X,
 } from 'lucide-react';
 import { useAuth } from '../../contexts/AuthContext';
 import { useTournament } from '../../contexts/TournamentContext';
@@ -28,6 +30,7 @@ import {
   detectScheduleFlags,
   evaluateBestOf5SeriesMatches,
   generateAutomatedSchedule,
+  getConsecutiveBreakMs,
   getEventSurfaceColors,
   parseTimeOnDate,
   readAwardingTimeConfig,
@@ -55,6 +58,15 @@ function formatDisplayTime(ms: number): string {
     hour: '2-digit',
     minute: '2-digit',
   });
+}
+
+function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 }
 
 function computeOverlapLanes(
@@ -166,9 +178,13 @@ export const CourtScheduleTab: React.FC = () => {
 
   const [constraintsOpen, setConstraintsOpen] = useState(false);
   const [draftPreventSimultaneous, setDraftPreventSimultaneous] = useState(true);
+  const [draftPreventThreeConsecutive, setDraftPreventThreeConsecutive] = useState(true);
   const [draftMinRest, setDraftMinRest] = useState(10);
   const [draftTransferMin, setDraftTransferMin] = useState(5);
   const [draftMaxWait, setDraftMaxWait] = useState(20);
+  const [printModalOpen, setPrintModalOpen] = useState(false);
+  const [printBlockedNotice, setPrintBlockedNotice] = useState(false);
+  const [printScope, setPrintScope] = useState<'day' | 'all'>('day');
 
   const [awardModal, setAwardModal] = useState<{
     id?: string;
@@ -879,6 +895,7 @@ export const CourtScheduleTab: React.FC = () => {
 
   const openConstraintsModal = () => {
     setDraftPreventSimultaneous(settings?.prevent_simultaneous_matches ?? true);
+    setDraftPreventThreeConsecutive(settings?.prevent_three_consecutive_games ?? true);
     setDraftMinRest(settings?.min_rest_minutes ?? 10);
     setDraftTransferMin(settings?.court_transfer_minutes ?? 5);
     setDraftMaxWait(settings?.max_wait_minutes ?? 20);
@@ -913,6 +930,7 @@ export const CourtScheduleTab: React.FC = () => {
 
     saveScheduleConstraintConfig(activeTournament.id, {
       preventSimultaneousMatches: draftPreventSimultaneous,
+      preventThreeConsecutiveGames: draftPreventThreeConsecutive,
     });
 
     const nextSettings: TournamentSettings = {
@@ -930,6 +948,7 @@ export const CourtScheduleTab: React.FC = () => {
       allow_multiple_events: settings?.allow_multiple_events ?? true,
       require_score_signature: settings?.require_score_signature ?? true,
       prevent_simultaneous_matches: draftPreventSimultaneous,
+      prevent_three_consecutive_games: draftPreventThreeConsecutive,
     };
 
     if (activeScheduleVersion) {
@@ -939,6 +958,7 @@ export const CourtScheduleTab: React.FC = () => {
           generation_settings: {
             ...(activeScheduleVersion.generation_settings || {}),
             prevent_simultaneous_matches: draftPreventSimultaneous,
+            prevent_three_consecutive_games: draftPreventThreeConsecutive,
             min_rest_minutes: safeMinRest,
             court_transfer_minutes: safeTransfer,
             max_wait_minutes: safeMaxWait,
@@ -959,7 +979,10 @@ export const CourtScheduleTab: React.FC = () => {
         matches,
         activeTournament,
         nextSettings,
-        { preventSimultaneousMatches: draftPreventSimultaneous }
+        {
+          preventSimultaneousMatches: draftPreventSimultaneous,
+          preventThreeConsecutiveGames: draftPreventThreeConsecutive,
+        }
       );
       await Promise.all(
         recalculated
@@ -976,7 +999,7 @@ export const CourtScheduleTab: React.FC = () => {
     await refreshActiveTournament();
     setBusy(false);
     setNotice(
-      `Saved constraints: ${draftPreventSimultaneous ? 'No simultaneous matches' : 'Simultaneous matches allowed'} · Rest ${safeMinRest}m · Transfer +${safeTransfer}m · Max wait ${safeMaxWait}m.`
+      `Saved constraints: ${draftPreventSimultaneous ? 'No simultaneous matches' : 'Simultaneous matches allowed'} · ${draftPreventThreeConsecutive ? 'No 3 consecutive games' : '3+ consecutive games allowed'} · Rest ${safeMinRest}m · Transfer +${safeTransfer}m · Max wait ${safeMaxWait}m.`
     );
   };
 
@@ -1001,9 +1024,11 @@ export const CourtScheduleTab: React.FC = () => {
       activeSettings.awarding_minutes
     );
     const preventSim = activeSettings.prevent_simultaneous_matches ?? true;
+    const preventThreeConsecutive = activeSettings.prevent_three_consecutive_games ?? true;
 
     const { row: svRow, error: svErrMsg } = await createDraftScheduleVersion({
       prevent_simultaneous_matches: preventSim,
+      prevent_three_consecutive_games: preventThreeConsecutive,
       max_wait_minutes: activeSettings.max_wait_minutes,
       min_rest_minutes: activeSettings.min_rest_minutes,
       court_transfer_minutes: activeSettings.court_transfer_minutes,
@@ -1020,7 +1045,7 @@ export const CourtScheduleTab: React.FC = () => {
     }
     const nextVerNum = svRow.version_number;
 
-    const { items, blocks, flaggedCount } = generateAutomatedSchedule({
+    const { items, blocks, flaggedCount, generationsEvaluated } = generateAutomatedSchedule({
       tournament: activeTournament,
       settings: activeSettings,
       courts: activeCourts,
@@ -1029,6 +1054,7 @@ export const CourtScheduleTab: React.FC = () => {
       matches,
       scheduleVersionId: svRow.id,
       preventSimultaneousMatches: preventSim,
+      preventThreeConsecutiveGames: preventThreeConsecutive,
       awardingSpecificTime: awardCfg.useSpecificTime ? awardCfg.awardingTime : null,
       awardingDate: awardCfg.awardingDate,
       awardingSlots: awardCfg.useSpecificTime ? awardCfg.slots : null,
@@ -1098,7 +1124,7 @@ export const CourtScheduleTab: React.FC = () => {
     });
 
     setNotice(
-      `Generated Schedule v${nextVerNum} (${items.length} matches). ${flaggedCount} match(es) flagged for wait/hour review.`
+      `Generated Schedule v${nextVerNum} (${items.length} matches${generationsEvaluated && generationsEvaluated > 1 ? `, best of ${generationsEvaluated} generations` : ''}). ${flaggedCount} match(es) flagged for wait/hour review.`
     );
     setBusy(false);
     await refreshActiveTournament();
@@ -1427,6 +1453,277 @@ export const CourtScheduleTab: React.FC = () => {
     return count;
   }, [dayScheduleItems, liveFlagsById]);
 
+  const printableDates = useMemo(() => {
+    if (printScope === 'all' && scheduleDates.length > 0) return scheduleDates;
+    return [activeDate];
+  }, [printScope, scheduleDates, activeDate]);
+
+  const printableDays = useMemo(() => {
+    return printableDates.map((dateStr) => {
+      const itemsForDate = filteredScheduleItems
+        .filter((it) => scheduleDates.length <= 1 || toLocalDateKey(it.planned_start_at) === dateStr)
+        .sort(
+          (a, b) =>
+            new Date(a.planned_start_at).getTime() - new Date(b.planned_start_at).getTime()
+        );
+
+      const blocksForDate = scheduleBlocks
+        .filter((b) => scheduleDates.length <= 1 || toLocalDateKey(b.starts_at) === dateStr)
+        .sort((a, b) => new Date(a.starts_at).getTime() - new Date(b.starts_at).getTime());
+
+      const slotMap = new Map<number, Map<string, ScheduleItem[]>>();
+      for (const it of itemsForDate) {
+        const startMs = new Date(it.planned_start_at).getTime();
+        if (!Number.isFinite(startMs)) continue;
+        if (!slotMap.has(startMs)) slotMap.set(startMs, new Map());
+        const courtMap = slotMap.get(startMs)!;
+        const arr = courtMap.get(it.court_id) ?? [];
+        arr.push(it);
+        courtMap.set(it.court_id, arr);
+      }
+
+      const timeRows = Array.from(slotMap.entries())
+        .sort((a, b) => a[0] - b[0])
+        .map(([startMs, courtMap]) => ({ startMs, courtMap }));
+
+      const dateLabel = new Date(`${dateStr}T00:00:00`).toLocaleDateString([], {
+        weekday: 'short',
+        month: 'short',
+        day: 'numeric',
+        year: 'numeric',
+      });
+
+      return {
+        dateStr,
+        dateLabel,
+        itemsCount: itemsForDate.length,
+        blocks: blocksForDate,
+        timeRows,
+      };
+    });
+  }, [printableDates, filteredScheduleItems, scheduleDates.length, scheduleBlocks]);
+
+  const visibleLegendEvents = useMemo(
+    () =>
+      events.filter(
+        (ev) =>
+          (catFilter === 'all' || ev.category_id === catFilter) &&
+          (divFilter === 'all' || ev.division_id === divFilter)
+      ),
+    [events, catFilter, divFilter]
+  );
+
+  const attemptNativePrint = useCallback(() => {
+    let beforePrintFired = false;
+    const onBeforePrint = () => {
+      beforePrintFired = true;
+    };
+    window.addEventListener('beforeprint', onBeforePrint);
+    try {
+      window.print();
+    } catch {
+      beforePrintFired = false;
+    } finally {
+      window.removeEventListener('beforeprint', onBeforePrint);
+    }
+    return beforePrintFired;
+  }, []);
+
+  const handlePrintSchedule = useCallback(() => {
+    const openedNative = attemptNativePrint();
+    if (!openedNative) {
+      setPrintBlockedNotice(true);
+      setPrintModalOpen(true);
+    }
+  }, [attemptNativePrint]);
+
+  const handleDownloadPrintableHtml = useCallback(() => {
+    if (!activeTournament) return;
+    const safeTitle = escapeHtml(`${activeTournament.name} — Court Schedule`);
+    const versionText = activeScheduleVersion
+      ? `v${activeScheduleVersion.version_number} (${activeScheduleVersion.status})`
+      : 'Schedule';
+
+    const legendHtml = visibleLegendEvents
+      .map((ev) => {
+        const label =
+          [ev.category?.name, ev.division?.name].filter(Boolean).join(' · ') || ev.label;
+        const color = ev.calendar_color || '#0EA5E9';
+        return `<span class="legend-item"><span class="legend-dot" style="background:${escapeHtml(color)}"></span>${escapeHtml(label)}</span>`;
+      })
+      .join('');
+
+    const daysHtml = printableDays
+      .map((day) => {
+        const blocksHtml =
+          day.blocks.length > 0
+            ? `<div class="blocks-row">${day.blocks
+                .map(
+                  (b) =>
+                    `<span class="block-pill"><strong>${escapeHtml(b.label || b.block_type)}</strong> · ${escapeHtml(formatDisplayTime(new Date(b.starts_at).getTime()))}–${escapeHtml(formatDisplayTime(new Date(b.ends_at).getTime()))}</span>`
+                )
+                .join('')}</div>`
+            : '';
+
+        const headerCols = activeCourts
+          .map((c) => `<th>${escapeHtml(c.name)}</th>`)
+          .join('');
+
+        const rowsHtml =
+          day.timeRows.length === 0
+            ? `<tr><td colspan="${activeCourts.length + 1}" class="empty-cell">No scheduled matches for ${escapeHtml(day.dateLabel)}.</td></tr>`
+            : day.timeRows
+                .map(({ startMs, courtMap }) => {
+                  const cells = activeCourts
+                    .map((court) => {
+                      const cellItems = courtMap.get(court.id) ?? [];
+                      if (cellItems.length === 0) return '<td class="cell-empty">—</td>';
+                      return `<td>${cellItems
+                        .map((it) => {
+                          const m = matchMap.get(it.match_id);
+                          if (!m) return '';
+                          const sMs = new Date(it.planned_start_at).getTime();
+                          const eMs = new Date(it.planned_end_at).getTime();
+                          const eventColor = m.event?.calendar_color || '#0EA5E9';
+                          const cardColors = getEventSurfaceColors(eventColor, false);
+                          const catDiv =
+                            [m.event?.category?.name, m.event?.division?.name]
+                              .filter(Boolean)
+                              .join(' · ') ||
+                            m.event?.label ||
+                            'Event';
+                          const isSeriesGame =
+                            seriesEventIds.has(m.event_id) && m.stage === 'Gold';
+                          const stageLabel = isSeriesGame
+                            ? `Game ${m.round_number}/5`
+                            : m.stage === 'Round Robin'
+                              ? 'RR'
+                              : m.stage;
+                          const subLabel = [
+                            `#${m.match_number}`,
+                            m.pool?.name,
+                            stageLabel,
+                          ]
+                            .filter(Boolean)
+                            .join(' · ');
+                          const sA = resolveMatchSide(m.participantA, poolMap, matchMap, true);
+                          const sB = resolveMatchSide(m.participantB, poolMap, matchMap, true);
+                          return `<div class="match-card" style="background:${escapeHtml(cardColors.backgroundColor)};border-color:${escapeHtml(cardColors.borderColor)};border-left:4px solid ${escapeHtml(cardColors.bandColor)};">
+                            <div class="match-top">
+                              <div class="match-time" style="color:${escapeHtml(cardColors.accentTextColor)}">${escapeHtml(formatDisplayTime(sMs))}–${escapeHtml(formatDisplayTime(eMs))}</div>
+                              <div class="match-ev">${escapeHtml(catDiv)}</div>
+                            </div>
+                            <div class="match-meta">${escapeHtml(subLabel)}</div>
+                            <div class="match-side"><strong>${escapeHtml(sA.names.join(' / '))}</strong></div>
+                            <div class="match-side muted">vs ${escapeHtml(sB.names.join(' / '))}</div>
+                          </div>`;
+                        })
+                        .join('')}</td>`;
+                    })
+                    .join('');
+                  return `<tr><td class="time-col">${escapeHtml(formatDisplayTime(startMs))}</td>${cells}</tr>`;
+                })
+                .join('');
+
+        return `<section class="day-section">
+          <div class="day-header">
+            <h2>${escapeHtml(day.dateLabel)}</h2>
+            <span>${day.itemsCount} match${day.itemsCount === 1 ? '' : 'es'}</span>
+          </div>
+          ${blocksHtml}
+          <table>
+            <thead>
+              <tr>
+                <th style="width:76px">Time</th>
+                ${headerCols}
+              </tr>
+            </thead>
+            <tbody>${rowsHtml}</tbody>
+          </table>
+        </section>`;
+      })
+      .join('');
+
+    const html = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>${safeTitle}</title>
+  <style>
+    @page { size: landscape; margin: 10mm; }
+    * { box-sizing: border-box; -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important; }
+    body { margin: 0; padding: 20px; font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; color: #272838; background: #fff; }
+    .toolbar { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 10px 14px; background: #E4FFE6; border: 1px solid #CBE9D3; border-radius: 10px; margin-bottom: 16px; }
+    .print-btn { background: #272838; color: #E4FF1A; border: none; border-radius: 8px; padding: 8px 16px; font-weight: 700; font-size: 13px; cursor: pointer; }
+    .doc-header { display: flex; justify-content: space-between; align-items: flex-end; gap: 16px; border-bottom: 2px solid #272838; padding-bottom: 10px; margin-bottom: 14px; }
+    .doc-header h1 { margin: 0; font-size: 20px; letter-spacing: -0.02em; }
+    .doc-meta { font-size: 12px; color: #565A70; margin-top: 2px; }
+    .legend { display: flex; flex-wrap: wrap; gap: 10px 14px; margin-bottom: 12px; font-size: 11px; }
+    .legend-item { display: inline-flex; align-items: center; gap: 5px; font-weight: 600; }
+    .legend-dot { width: 9px; height: 9px; border-radius: 999px; display: inline-block; }
+    .day-section { margin-bottom: 20px; page-break-after: auto; }
+    .day-header { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 6px; }
+    .day-header h2 { margin: 0; font-size: 14px; }
+    .day-header span { font-size: 11px; color: #565A70; font-weight: 600; }
+    .blocks-row { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
+    .block-pill { font-size: 11px; background: #E4FFE6; border: 1px solid #CBE9D3; border-radius: 6px; padding: 3px 8px; }
+    table { width: 100%; border-collapse: collapse; table-layout: fixed; }
+    thead th { background: #272838; color: #fff; font-size: 11px; text-align: left; padding: 7px 8px; border: 1px solid #3B3C55; }
+    tbody tr { break-inside: avoid; page-break-inside: avoid; }
+    tbody td { vertical-align: top; border: 1px solid #CBE9D3; padding: 5px; font-size: 11px; }
+    td.time-col { font-weight: 700; background: #F8FDF9; font-variant-numeric: tabular-nums; white-space: nowrap; }
+    td.cell-empty { color: #A9ABC2; text-align: center; }
+    .empty-cell { text-align: center; color: #565A70; padding: 16px; }
+    .match-card { border: 1px solid #CBE9D3; padding: 5px 6px; margin-bottom: 4px; break-inside: avoid; }
+    .match-card:last-child { margin-bottom: 0; }
+    .match-top { display: flex; flex-direction: column; gap: 1px; }
+    .match-ev { font-weight: 700; font-size: 10.5px; line-height: 1.2; }
+    .match-time { font-weight: 700; font-size: 9.5px; white-space: nowrap; font-variant-numeric: tabular-nums; line-height: 1.2; }
+    .match-meta { font-size: 9.5px; color: #565A70; margin: 1px 0 3px; }
+    .match-side { font-size: 10.5px; line-height: 1.25; }
+    .match-side.muted { color: #565A70; }
+    @media print { .toolbar { display: none !important; } body { padding: 0; } }
+  </style>
+</head>
+<body>
+  <div class="toolbar">
+    <span style="font-size:12px;font-weight:600;">Ready to print or save as PDF (landscape recommended)</span>
+    <button class="print-btn" onclick="window.print()">Print / Save PDF</button>
+  </div>
+  <div class="doc-header">
+    <div>
+      <h1>${escapeHtml(activeTournament.name)} — Court Schedule</h1>
+      <div class="doc-meta">${escapeHtml(activeTournament.venue_name || activeTournament.venue_address || 'Venue TBA')} · ${escapeHtml(versionText)}</div>
+    </div>
+    <div class="doc-meta">Printed ${escapeHtml(new Date().toLocaleDateString())}</div>
+  </div>
+  ${legendHtml ? `<div class="legend">${legendHtml}</div>` : ''}
+  ${daysHtml}
+</body>
+</html>`;
+
+    const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${(activeTournament.slug || 'tournament').replace(/[^a-z0-9-_]/gi, '-')}-court-schedule-${printScope === 'all' ? 'all-days' : activeDate}.html`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }, [
+    activeTournament,
+    activeScheduleVersion,
+    visibleLegendEvents,
+    printableDays,
+    activeCourts,
+    matchMap,
+    seriesEventIds,
+    poolMap,
+    printScope,
+    activeDate,
+  ]);
+
   return (
     <div className="space-y-3.5">
       {notice && (
@@ -1442,7 +1739,7 @@ export const CourtScheduleTab: React.FC = () => {
         </div>
       )}
 
-      <section className="rounded-[20px] bg-white p-4 sm:p-5 border border-[#CBE9D3] space-y-3.5">
+      <section className="rounded-[20px] bg-white p-4 sm:p-5 border border-[#CBE9D3] space-y-3.5 print-reset">
         {/* Header & Primary Action Hierarchy */}
         <div className="no-print flex flex-col lg:flex-row lg:items-center justify-between gap-3">
           <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
@@ -1509,7 +1806,7 @@ export const CourtScheduleTab: React.FC = () => {
             </button>
             <button
               type="button"
-              onClick={() => window.print()}
+              onClick={handlePrintSchedule}
               className="inline-flex h-9 items-center gap-1.5 rounded-[10px] border border-[#CBE9D3] bg-white px-3 text-xs font-semibold text-[#272838] hover:border-[#127475] whitespace-nowrap shrink-0 cursor-pointer"
             >
               <Printer className="h-3.5 w-3.5" />
@@ -1633,7 +1930,7 @@ export const CourtScheduleTab: React.FC = () => {
 
         {/* Awarding & Schedule Blocks */}
         {scheduleBlocks.length > 0 && (
-          <div className="flex flex-wrap items-center gap-2 text-xs">
+          <div className="no-print flex flex-wrap items-center gap-2 text-xs">
             {scheduleBlocks
               .slice()
               .sort((a, b) => new Date(a.starts_at).getTime() - new Date(b.starts_at).getTime())
@@ -1689,7 +1986,7 @@ export const CourtScheduleTab: React.FC = () => {
             </button>
           </div>
         ) : (
-          <div className="overflow-x-auto border border-[#CBE9D3] rounded-[14px] bg-white select-none">
+          <div className="no-print overflow-x-auto border border-[#CBE9D3] rounded-[14px] bg-white select-none">
             <div className="min-w-[760px]">
               {/* Sticky Header Row */}
               <div
@@ -1880,7 +2177,7 @@ export const CourtScheduleTab: React.FC = () => {
                         const hasFlags = flags.length > 0;
 
                         const eventColor = m.event?.calendar_color || '#0EA5E9';
-                        const cardColors = getEventSurfaceColors(eventColor, hasFlags);
+                        const cardColors = getEventSurfaceColors(eventColor, false);
 
                         const catName = m.event?.category?.name;
                         const divName = m.event?.division?.name;
@@ -1943,20 +2240,20 @@ export const CourtScheduleTab: React.FC = () => {
                               }}
                               className="flex flex-col gap-0.5 pb-2.5"
                             >
-                              {/* Top Row: Event Category & Division + Time */}
-                              <div className="flex items-start justify-between gap-1.5">
-                                <span className="text-[10.5px] font-bold text-[#272838] break-words leading-tight min-w-0">
-                                  {catDivLabel}
-                                </span>
+                              {/* Top Stack: Time on top, Category & Division underneath */}
+                              <div className="flex flex-col gap-0.5">
                                 <div
-                                  className="flex items-center gap-1 shrink-0 font-mono-num text-[9.5px] font-semibold whitespace-nowrap"
+                                  className="flex items-center gap-1 font-mono-num text-[9.5px] font-semibold whitespace-nowrap leading-tight"
                                   style={{ color: cardColors.accentTextColor }}
                                 >
-                                  {it.is_locked && <Lock className="h-2.5 w-2.5" />}
+                                  {it.is_locked && <Lock className="h-2.5 w-2.5 shrink-0" />}
                                   <span>
                                     {formatDisplayTime(startMs)}–{formatDisplayTime(endMs)}
                                   </span>
                                 </div>
+                                <span className="text-[10.5px] font-bold text-[#272838] break-words leading-tight">
+                                  {catDivLabel}
+                                </span>
                               </div>
 
                               {/* Sub-line: Match #, Pool/Stage, Best-of-N, Status & Duration */}
@@ -2397,6 +2694,21 @@ export const CourtScheduleTab: React.FC = () => {
                 </span>
               </label>
 
+              <label className="flex items-start gap-2.5 rounded-[12px] border border-[#CBE9D3] bg-[#F8FDF9] p-3 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={draftPreventThreeConsecutive}
+                  onChange={(e) => setDraftPreventThreeConsecutive(e.target.checked)}
+                  className="mt-0.5 h-4 w-4 accent-[#127475]"
+                />
+                <span>
+                  <strong className="block text-[#272838]">No 3 consecutive games</strong>
+                  <span className="text-[11px] text-[#565A70]">
+                    Ensure players get a full rest break after 2 consecutive matches instead of playing 3 or more in a row.
+                  </span>
+                </span>
+              </label>
+
               <div className="grid grid-cols-3 gap-2.5">
                 <div>
                   <label className="block font-semibold text-[#565A70] mb-1">
@@ -2443,6 +2755,21 @@ export const CourtScheduleTab: React.FC = () => {
                   {Math.max(0, draftMinRest) + Math.max(0, draftTransferMin)}m
                 </strong>{' '}
                 · Long wait flag: <strong className="font-mono-num">&gt;{Math.max(0, draftMaxWait)}m</strong>
+                {draftPreventThreeConsecutive && (
+                  <>
+                    {' '}
+                    · Break after 2 consecutive:{' '}
+                    <strong className="font-mono-num">
+                      {Math.round(
+                        getConsecutiveBreakMs(
+                          Math.max(0, draftMinRest) * 60_000,
+                          Math.max(0, draftTransferMin) * 60_000
+                        ) / 60_000
+                      )}
+                      m
+                    </strong>
+                  </>
+                )}
               </div>
             </div>
 
@@ -2470,6 +2797,409 @@ export const CourtScheduleTab: React.FC = () => {
               >
                 Save &amp; Auto-Schedule
               </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Dedicated Landscape Print Sheet (rendered during native browser print) */}
+      {activeCourts.length > 0 && filteredScheduleItems.length > 0 && (
+        <div className="print-only space-y-4 text-[#272838]">
+          <div className="flex items-end justify-between gap-4 border-b-2 border-[#272838] pb-2">
+            <div>
+              <h1 className="font-display text-lg font-bold tracking-tight">
+                {activeTournament?.name ?? 'Tournament'} — Court Schedule
+              </h1>
+              <p className="text-[11px] text-[#565A70]">
+                {activeTournament?.venue_name || activeTournament?.venue_address || 'Venue TBA'}
+                {activeScheduleVersion
+                  ? ` · v${activeScheduleVersion.version_number} (${activeScheduleVersion.status})`
+                  : ''}
+              </p>
+            </div>
+            <span className="text-[11px] text-[#565A70]">
+              Printed {new Date().toLocaleDateString()}
+            </span>
+          </div>
+
+          {visibleLegendEvents.length > 0 && (
+            <div className="flex flex-wrap gap-x-4 gap-y-1 text-[10.5px]">
+              {visibleLegendEvents.map((ev) => (
+                <span key={ev.id} className="inline-flex items-center gap-1.5">
+                  <span
+                    className="h-2.5 w-2.5 rounded-full inline-block"
+                    style={{ backgroundColor: ev.calendar_color || '#0EA5E9' }}
+                  />
+                  <span className="font-semibold">
+                    {[ev.category?.name, ev.division?.name].filter(Boolean).join(' · ') ||
+                      ev.label}
+                  </span>
+                </span>
+              ))}
+            </div>
+          )}
+
+          {printableDays.map((day) => (
+            <div key={day.dateStr} className="space-y-2">
+              <div className="flex items-baseline justify-between">
+                <h2 className="text-xs font-bold">{day.dateLabel}</h2>
+                <span className="text-[10.5px] text-[#565A70]">
+                  {day.itemsCount} match{day.itemsCount === 1 ? '' : 'es'}
+                </span>
+              </div>
+              {day.blocks.length > 0 && (
+                <div className="flex flex-wrap gap-1.5 text-[10px]">
+                  {day.blocks.map((b) => (
+                    <span
+                      key={b.id}
+                      className="rounded border border-[#CBE9D3] bg-[#E4FFE6] px-2 py-0.5 font-semibold"
+                    >
+                      {b.label || b.block_type} ·{' '}
+                      {formatDisplayTime(new Date(b.starts_at).getTime())}–
+                      {formatDisplayTime(new Date(b.ends_at).getTime())}
+                    </span>
+                  ))}
+                </div>
+              )}
+              <table className="w-full border-collapse table-fixed text-[10.5px]">
+                <thead>
+                  <tr className="bg-[#272838] text-white">
+                    <th className="w-[70px] border border-[#3B3C55] px-2 py-1.5 text-left font-mono-num">
+                      Time
+                    </th>
+                    {activeCourts.map((c) => (
+                      <th
+                        key={c.id}
+                        className="border border-[#3B3C55] px-2 py-1.5 text-left"
+                      >
+                        {c.name}
+                      </th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody>
+                  {day.timeRows.map(({ startMs, courtMap }) => (
+                    <tr key={startMs} className="print-break-inside-avoid">
+                      <td className="border border-[#CBE9D3] bg-[#F8FDF9] px-2 py-1.5 font-mono-num font-bold align-top">
+                        {formatDisplayTime(startMs)}
+                      </td>
+                      {activeCourts.map((court) => {
+                        const cellItems = courtMap.get(court.id) ?? [];
+                        return (
+                          <td
+                            key={court.id}
+                            className="border border-[#CBE9D3] p-1 align-top"
+                          >
+                            {cellItems.length === 0 ? (
+                              <span className="text-[#A9ABC2]">—</span>
+                            ) : (
+                              <div className="space-y-1">
+                                {cellItems.map((it) => {
+                                  const m = matchMap.get(it.match_id);
+                                  if (!m) return null;
+                                  const sMs = new Date(it.planned_start_at).getTime();
+                                  const eMs = new Date(it.planned_end_at).getTime();
+                                  const eventColor = m.event?.calendar_color || '#0EA5E9';
+                                  const cardColors = getEventSurfaceColors(eventColor, false);
+                                  const catDiv =
+                                    [m.event?.category?.name, m.event?.division?.name]
+                                      .filter(Boolean)
+                                      .join(' · ') ||
+                                    m.event?.label ||
+                                    'Event';
+                                  const isSeriesGame =
+                                    seriesEventIds.has(m.event_id) && m.stage === 'Gold';
+                                  const stageLabel = isSeriesGame
+                                    ? `Game ${m.round_number}/5`
+                                    : m.stage === 'Round Robin'
+                                      ? 'RR'
+                                      : m.stage;
+                                  const sA = resolveMatchSide(
+                                    m.participantA,
+                                    poolMap,
+                                    matchMap,
+                                    true
+                                  );
+                                  const sB = resolveMatchSide(
+                                    m.participantB,
+                                    poolMap,
+                                    matchMap,
+                                    true
+                                  );
+                                  return (
+                                    <div
+                                      key={it.id}
+                                      className="border px-1.5 py-1 print-break-inside-avoid"
+                                      style={{
+                                        backgroundColor: cardColors.backgroundColor,
+                                        borderColor: cardColors.borderColor,
+                                        borderLeftWidth: '4px',
+                                        borderLeftColor: cardColors.bandColor,
+                                      }}
+                                    >
+                                      <div className="flex flex-col gap-0.5">
+                                        <span
+                                          className="font-mono-num text-[9px] font-semibold leading-tight"
+                                          style={{ color: cardColors.accentTextColor }}
+                                        >
+                                          {formatDisplayTime(sMs)}–{formatDisplayTime(eMs)}
+                                        </span>
+                                        <span className="font-bold text-[10px] leading-tight">
+                                          {catDiv}
+                                        </span>
+                                      </div>
+                                      <div className="text-[9px] text-[#565A70]">
+                                        {[
+                                          `#${m.match_number}`,
+                                          m.pool?.name,
+                                          stageLabel,
+                                        ]
+                                          .filter(Boolean)
+                                          .join(' · ')}
+                                      </div>
+                                      <div className="text-[10px] font-semibold leading-tight mt-0.5">
+                                        {sA.names.join(' / ')}
+                                      </div>
+                                      <div className="text-[10px] text-[#565A70] leading-tight">
+                                        vs {sB.names.join(' / ')}
+                                      </div>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            )}
+                          </td>
+                        );
+                      })}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {/* Print Preview & Download Modal (shown when preview iframe blocks native window.print()) */}
+      {printModalOpen && (
+        <div className="no-print fixed inset-0 z-50 flex items-center justify-center bg-[#1B1C28]/75 p-4 backdrop-blur-sm">
+          <div className="w-full max-w-5xl max-h-[90vh] flex flex-col rounded-[20px] bg-white border border-[#CBE9D3] overflow-hidden">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#CBE9D3] bg-[#F8FDF9] px-5 py-3.5">
+              <div>
+                <h3 className="font-display text-base font-bold text-[#272838]">
+                  Printable Court Schedule
+                </h3>
+                <p className="text-xs text-[#565A70]">
+                  {printBlockedNotice
+                    ? 'This embedded preview blocks browser print popups. Download the printable sheet below or press Print in a standalone tab.'
+                    : 'Review your formatted Court × Time sheet before printing or saving as PDF.'}
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                {scheduleDates.length > 1 && (
+                  <div className="inline-flex rounded-[9px] bg-[#E4FFE6] p-0.5 border border-[#CBE9D3] text-[11px]">
+                    <button
+                      type="button"
+                      onClick={() => setPrintScope('day')}
+                      className={`h-7 rounded-[7px] px-2.5 font-semibold cursor-pointer ${
+                        printScope === 'day'
+                          ? 'bg-[#272838] text-[#E4FF1A]'
+                          : 'text-[#272838]'
+                      }`}
+                    >
+                      Selected Day
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setPrintScope('all')}
+                      className={`h-7 rounded-[7px] px-2.5 font-semibold cursor-pointer ${
+                        printScope === 'all'
+                          ? 'bg-[#272838] text-[#E4FF1A]'
+                          : 'text-[#272838]'
+                      }`}
+                    >
+                      All Days ({scheduleDates.length})
+                    </button>
+                  </div>
+                )}
+
+                <button
+                  type="button"
+                  onClick={handleDownloadPrintableHtml}
+                  className="inline-flex h-9 items-center gap-1.5 rounded-[10px] bg-[#E4FF1A] px-3.5 text-xs font-semibold text-[#272838] cursor-pointer"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  Download Printable Sheet (.html)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const ok = attemptNativePrint();
+                    if (!ok) {
+                      setNotice(
+                        'Browser print dialog is blocked in this embedded preview frame. Use "Download Printable Sheet (.html)" and open the file to print or save as PDF.'
+                      );
+                    }
+                  }}
+                  className="inline-flex h-9 items-center gap-1.5 rounded-[10px] bg-[#272838] px-3.5 text-xs font-semibold text-[#E4FF1A] cursor-pointer"
+                >
+                  <Printer className="h-3.5 w-3.5" />
+                  Print / Save PDF
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPrintModalOpen(false)}
+                  aria-label="Close print preview"
+                  className="inline-flex h-9 w-9 items-center justify-center rounded-[10px] border border-[#CBE9D3] bg-white text-[#272838] cursor-pointer"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+            </div>
+
+            <div className="overflow-auto p-5 space-y-4">
+              {printableDays.map((day) => (
+                <div key={day.dateStr} className="space-y-2">
+                  <div className="flex items-baseline justify-between">
+                    <h4 className="text-sm font-bold text-[#272838]">{day.dateLabel}</h4>
+                    <span className="text-xs text-[#565A70]">
+                      {day.itemsCount} match{day.itemsCount === 1 ? '' : 'es'}
+                    </span>
+                  </div>
+                  <div className="overflow-x-auto border border-[#CBE9D3] rounded-[12px]">
+                    <table className="w-full min-w-[680px] border-collapse table-fixed text-xs">
+                      <thead>
+                        <tr className="bg-[#272838] text-white">
+                          <th className="w-[74px] border border-[#3B3C55] px-2.5 py-2 text-left font-mono-num">
+                            Time
+                          </th>
+                          {activeCourts.map((c) => (
+                            <th
+                              key={c.id}
+                              className="border border-[#3B3C55] px-2.5 py-2 text-left"
+                            >
+                              {c.name}
+                            </th>
+                          ))}
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {day.timeRows.length === 0 ? (
+                          <tr>
+                            <td
+                              colSpan={activeCourts.length + 1}
+                              className="px-4 py-6 text-center text-[#565A70]"
+                            >
+                              No scheduled matches for this date.
+                            </td>
+                          </tr>
+                        ) : (
+                          day.timeRows.map(({ startMs, courtMap }) => (
+                            <tr key={startMs}>
+                              <td className="border border-[#CBE9D3] bg-[#F8FDF9] px-2.5 py-2 font-mono-num font-bold align-top">
+                                {formatDisplayTime(startMs)}
+                              </td>
+                              {activeCourts.map((court) => {
+                                const cellItems = courtMap.get(court.id) ?? [];
+                                return (
+                                  <td
+                                    key={court.id}
+                                    className="border border-[#CBE9D3] p-1.5 align-top"
+                                  >
+                                    {cellItems.length === 0 ? (
+                                      <span className="text-[#A9ABC2]">—</span>
+                                    ) : (
+                                      <div className="space-y-1.5">
+                                        {cellItems.map((it) => {
+                                          const m = matchMap.get(it.match_id);
+                                          if (!m) return null;
+                                          const sMs = new Date(it.planned_start_at).getTime();
+                                          const eMs = new Date(it.planned_end_at).getTime();
+                                          const eventColor = m.event?.calendar_color || '#0EA5E9';
+                                          const cardColors = getEventSurfaceColors(
+                                            eventColor,
+                                            false
+                                          );
+                                          const catDiv =
+                                            [m.event?.category?.name, m.event?.division?.name]
+                                              .filter(Boolean)
+                                              .join(' · ') ||
+                                            m.event?.label ||
+                                            'Event';
+                                          const isSeriesGame =
+                                            seriesEventIds.has(m.event_id) && m.stage === 'Gold';
+                                          const stageLabel = isSeriesGame
+                                            ? `Game ${m.round_number}/5`
+                                            : m.stage === 'Round Robin'
+                                              ? 'RR'
+                                              : m.stage;
+                                          const sA = resolveMatchSide(
+                                            m.participantA,
+                                            poolMap,
+                                            matchMap,
+                                            true
+                                          );
+                                          const sB = resolveMatchSide(
+                                            m.participantB,
+                                            poolMap,
+                                            matchMap,
+                                            true
+                                          );
+                                          return (
+                                            <div
+                                              key={it.id}
+                                              className="border px-2 py-1"
+                                              style={{
+                                                backgroundColor: cardColors.backgroundColor,
+                                                borderColor: cardColors.borderColor,
+                                                borderLeftWidth: '4px',
+                                                borderLeftColor: cardColors.bandColor,
+                                              }}
+                                            >
+                                              <div className="flex flex-col gap-0.5">
+                                                <span
+                                                  className="font-mono-num text-[9.5px] font-semibold leading-tight"
+                                                  style={{ color: cardColors.accentTextColor }}
+                                                >
+                                                  {formatDisplayTime(sMs)}–
+                                                  {formatDisplayTime(eMs)}
+                                                </span>
+                                                <span className="font-bold text-[11px] leading-tight">
+                                                  {catDiv}
+                                                </span>
+                                              </div>
+                                              <div className="text-[9.5px] text-[#565A70]">
+                                                {[
+                                                  `#${m.match_number}`,
+                                                  m.pool?.name,
+                                                  stageLabel,
+                                                ]
+                                                  .filter(Boolean)
+                                                  .join(' · ')}
+                                              </div>
+                                              <div className="text-[11px] font-semibold leading-tight mt-0.5">
+                                                {sA.names.join(' / ')}
+                                              </div>
+                                              <div className="text-[11px] text-[#565A70] leading-tight">
+                                                vs {sB.names.join(' / ')}
+                                              </div>
+                                            </div>
+                                          );
+                                        })}
+                                      </div>
+                                    )}
+                                  </td>
+                                );
+                              })}
+                            </tr>
+                          ))
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              ))}
             </div>
           </div>
         </div>

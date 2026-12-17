@@ -52,6 +52,7 @@ export const TournamentSetupTab: React.FC = () => {
   const [transferMin, setTransferMin] = useState(5);
   const [restMin, setRestMin] = useState(10);
   const [preventSimultaneous, setPreventSimultaneous] = useState(true);
+  const [preventThreeConsecutive, setPreventThreeConsecutive] = useState(true);
   const [awardMode, setAwardMode] = useState<'Per Event' | 'End of Tournament' | 'Specific Time'>(
     'Per Event'
   );
@@ -110,6 +111,7 @@ export const TournamentSetupTab: React.FC = () => {
         settings
       );
       setPreventSimultaneous(constraintCfg.preventSimultaneousMatches);
+      setPreventThreeConsecutive(constraintCfg.preventThreeConsecutiveGames);
       const defaultDate = activeTournament.end_date || activeTournament.start_date;
       const cfg = readAwardingTimeConfig(
         activeTournament.id,
@@ -240,6 +242,7 @@ export const TournamentSetupTab: React.FC = () => {
 
     saveScheduleConstraintConfig(activeTournament.id, {
       preventSimultaneousMatches: preventSimultaneous,
+      preventThreeConsecutiveGames: preventThreeConsecutive,
     });
 
     saveAwardingTimeConfig(activeTournament.id, {
@@ -256,6 +259,7 @@ export const TournamentSetupTab: React.FC = () => {
           generation_settings: {
             ...(activeScheduleVersion.generation_settings || {}),
             prevent_simultaneous_matches: preventSimultaneous,
+            prevent_three_consecutive_games: preventThreeConsecutive,
             min_rest_minutes: safeRestMin,
             court_transfer_minutes: safeTransferMin,
             max_wait_minutes: safeMaxWait,
@@ -673,18 +677,29 @@ export const TournamentSetupTab: React.FC = () => {
             <div>
               <div className="label-caps text-[#127475]">Player Conflict &amp; Rest Constraints</div>
               <p className="text-xs text-[#565A70] mt-0.5">
-                Configure rest gaps, court transfers, wait warnings, and simultaneous match protection for Auto-Schedule &amp; conflict checks.
+                Configure rest gaps, court transfers, wait warnings, simultaneous match protection, and consecutive game limits for Auto-Schedule &amp; conflict checks.
               </p>
             </div>
-            <label className="inline-flex items-center gap-2.5 rounded-full bg-white border border-[#CBE9D3] px-4 py-2 text-xs font-semibold text-[#272838] cursor-pointer">
-              <input
-                type="checkbox"
-                checked={preventSimultaneous}
-                onChange={(e) => setPreventSimultaneous(e.target.checked)}
-                className="h-4 w-4 accent-[#127475]"
-              />
-              No simultaneous matches
-            </label>
+            <div className="flex flex-wrap items-center gap-2">
+              <label className="inline-flex items-center gap-2.5 rounded-full bg-white border border-[#CBE9D3] px-4 py-2 text-xs font-semibold text-[#272838] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={preventSimultaneous}
+                  onChange={(e) => setPreventSimultaneous(e.target.checked)}
+                  className="h-4 w-4 accent-[#127475]"
+                />
+                No simultaneous matches
+              </label>
+              <label className="inline-flex items-center gap-2.5 rounded-full bg-white border border-[#CBE9D3] px-4 py-2 text-xs font-semibold text-[#272838] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={preventThreeConsecutive}
+                  onChange={(e) => setPreventThreeConsecutive(e.target.checked)}
+                  className="h-4 w-4 accent-[#127475]"
+                />
+                No 3 consecutive games
+              </label>
+            </div>
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">

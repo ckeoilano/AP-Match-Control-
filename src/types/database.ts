@@ -115,6 +115,7 @@ export interface TournamentSettings extends BaseRecord {
   allow_multiple_events: boolean;
   require_score_signature: boolean;
   prevent_simultaneous_matches?: boolean;
+  prevent_three_consecutive_games?: boolean;
 }
 
 export interface Category extends BaseRecord {

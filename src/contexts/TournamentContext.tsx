@@ -1,5 +1,5 @@
-import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
-import { supabase } from '../lib/supabase';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { isSupabaseConfigured, supabase } from '../lib/supabase';
 import {
   calculatePoolStandings,
   readScheduleConstraintConfig,
@@ -256,6 +256,7 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       setSettings({
         ...rawSettings,
         prevent_simultaneous_matches: constraintCfg.preventSimultaneousMatches,
+        prevent_three_consecutive_games: constraintCfg.preventThreeConsecutiveGames,
       });
     } else {
       setSettings(null);
@@ -437,6 +438,18 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     }
   }, [activeSlug, fetchTournamentData]);
 
+  const realtimeRefreshTimerRef = useRef<number | null>(null);
+
+  const scheduleRealtimeRefresh = useCallback(() => {
+    if (realtimeRefreshTimerRef.current !== null) {
+      window.clearTimeout(realtimeRefreshTimerRef.current);
+    }
+    realtimeRefreshTimerRef.current = window.setTimeout(() => {
+      realtimeRefreshTimerRef.current = null;
+      void refreshActiveTournament();
+    }, 150);
+  }, [refreshActiveTournament]);
+
   // Realtime channel scoped per tournament
   useEffect(() => {
     if (!activeTournament) {
@@ -450,72 +463,110 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'pools', filter: `tournament_id=eq.${tid}` },
-        () => refreshActiveTournament()
+        scheduleRealtimeRefresh
       )
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'matches', filter: `tournament_id=eq.${tid}` },
-        () => refreshActiveTournament()
+        scheduleRealtimeRefresh
       )
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'match_games' },
-        () => refreshActiveTournament()
+        scheduleRealtimeRefresh
       )
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'player_calls', filter: `tournament_id=eq.${tid}` },
-        () => refreshActiveTournament()
+        scheduleRealtimeRefresh
       )
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'courts', filter: `tournament_id=eq.${tid}` },
-        () => refreshActiveTournament()
+        scheduleRealtimeRefresh
       )
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'umpires', filter: `tournament_id=eq.${tid}` },
-        () => refreshActiveTournament()
+        scheduleRealtimeRefresh
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'match_umpires', filter: `tournament_id=eq.${tid}` },
+        scheduleRealtimeRefresh
       )
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'score_verifications' },
-        () => refreshActiveTournament()
+        scheduleRealtimeRefresh
       )
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'match_challenges' },
-        () => refreshActiveTournament()
+        scheduleRealtimeRefresh
       )
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'check_ins', filter: `tournament_id=eq.${tid}` },
-        () => refreshActiveTournament()
+        scheduleRealtimeRefresh
       )
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'schedule_items' },
-        () => refreshActiveTournament()
+        scheduleRealtimeRefresh
       )
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'schedule_blocks' },
-        () => refreshActiveTournament()
+        scheduleRealtimeRefresh
       )
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'event_awards' },
-        () => refreshActiveTournament()
+        scheduleRealtimeRefresh
       )
       .subscribe((status) => {
         setRealtimeConnected(status === 'SUBSCRIBED');
       });
 
     return () => {
+      if (realtimeRefreshTimerRef.current !== null) {
+        window.clearTimeout(realtimeRefreshTimerRef.current);
+        realtimeRefreshTimerRef.current = null;
+      }
       supabase.removeChannel(channel);
       setRealtimeConnected(false);
     };
-  }, [activeTournament, refreshActiveTournament]);
+  }, [activeTournament, scheduleRealtimeRefresh]);
+
+  // Fallback sync when phone wakes up or when WebSockets are blocked on venue Wi-Fi
+  useEffect(() => {
+    if (!activeTournament) return;
+
+    const handleWake = () => {
+      if (document.visibilityState === 'visible') {
+        void refreshActiveTournament();
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleWake);
+    window.addEventListener('focus', handleWake);
+
+    let pollId: number | null = null;
+    if (isSupabaseConfigured && !realtimeConnected) {
+      pollId = window.setInterval(() => {
+        if (document.visibilityState === 'visible') {
+          void refreshActiveTournament();
+        }
+      }, 10000);
+    }
+
+    return () => {
+      document.removeEventListener('visibilitychange', handleWake);
+      window.removeEventListener('focus', handleWake);
+      if (pollId !== null) window.clearInterval(pollId);
+    };
+  }, [activeTournament, realtimeConnected, refreshActiveTournament]);
 
   const flushOfflineQueue = useCallback(async () => {
     try {

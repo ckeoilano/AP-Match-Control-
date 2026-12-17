@@ -488,7 +488,13 @@ export const TournamentPublicPage: React.FC<TournamentPublicPageProps> = ({
                               {m.court?.name ?? 'Unassigned'}
                             </td>
                             <td className="px-3 py-2.5">
-                              <div className="font-semibold">{m.event?.label ?? 'Event'}</div>
+                              <div className="flex items-center gap-1.5 font-semibold">
+                                <span
+                                  className="inline-block h-2.5 w-2.5 rounded-full shrink-0"
+                                  style={{ backgroundColor: m.event?.calendar_color || '#0EA5E9' }}
+                                />
+                                <span>{m.event?.label ?? 'Event'}</span>
+                              </div>
                               <div className="text-[11px] text-[#565A70]">
                                 {seriesEventIds.has(m.event_id) && m.stage === 'Gold'
                                   ? `Gold · Game ${m.round_number}/5${m.round_number >= 4 ? ' (If Needed)' : ''}`
