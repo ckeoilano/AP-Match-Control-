@@ -453,6 +453,7 @@ export interface HydratedEvent extends TournamentEvent {
 
 export interface HydratedMatch extends Match {
   event?: HydratedEvent;
+  match_format?: MatchFormat;
   pool?: Pool;
   court?: Court;
   participantA?: MatchParticipant & { entry?: HydratedEntry };

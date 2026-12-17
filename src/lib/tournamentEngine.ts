@@ -27,6 +27,7 @@ export interface GeneratedMatchSpec {
   stage: 'Round Robin' | 'Semifinal' | 'Bronze' | 'Gold';
   roundNumber: number;
   matchNumber: number;
+  recommendedBestOf?: number;
   sideA: {
     sourceType: 'Direct Entry' | 'Pool Rank' | 'Winner of Match' | 'Loser of Match';
     entryId?: string;
@@ -50,28 +51,62 @@ export interface AutoPoolPlanSummary {
 }
 
 /**
- * Automatically chooses a fair pool split & playoff cut based on entry count:
- * - 2-3 entries: 1 pool, top 2 to Gold Final
- * - 4-7 entries: 1 pool, top 4 to Semifinals
- * - 8-14 entries: 2 balanced pools, top 2 per pool to cross-pool Semifinals
+ * Resolves default Round Robin legs (1x Single vs 2x Double) per pool:
+ * - When pools are uneven (e.g. 7 entries split 4 & 3), 3-entry pools default to 2x Double RR
+ *   so every player plays comparable games, while 4+ entry pools stay 1x Single RR.
+ */
+export function resolveDefaultPoolRrLegs(poolSizes: number[]): Array<1 | 2> {
+  const hasLargerPool = poolSizes.some((s) => s >= 4);
+  return poolSizes.map((size) => (poolSizes.length >= 2 && size === 3 && hasLargerPool ? 2 : 1));
+}
+
+/**
+ * Automatically chooses pool splits & playoff format based on entry count:
+ * - 2 entries: 1 pool, Best-of-5 Championship Final
+ * - 3 entries: 1 pool, Single RR + Top 2 Gold Final
+ * - 4-5 entries: 1 pool, Single RR + Top 4 Semifinals (1v4, 2v3) + Gold & Bronze
+ * - 6 entries: 1 pool, Single RR + Top 2 Gold Final + 3rd vs 4th Bronze
+ * - 7 entries: 2 pools (4 Single RR & 3 Double RR) + Top 2 per pool Crossover Semifinals
+ * - 8-14 entries (incl. 9 -> 5 & 4): 2 pools (both Single RR) + Top 2 per pool Crossover Semifinals
  * - 15+ entries: 4 balanced pools, pool winners (#1 each) to Semifinals
  */
 export function computeAutoPoolPlan(entryCount: number): AutoPoolPlanSummary {
   if (entryCount < 2) {
     return { poolCount: 0, qualifiersPerPool: 0, description: 'Needs at least 2 entries' };
   }
-  if (entryCount <= 3) {
+  if (entryCount === 2) {
     return {
       poolCount: 1,
       qualifiersPerPool: 2,
-      description: `1 pool of ${entryCount} · Top 2 advance to Gold Final`,
+      description: '1 pool of 2 · Best-of-5 Championship Final',
     };
   }
-  if (entryCount <= 7) {
+  if (entryCount === 3) {
+    return {
+      poolCount: 1,
+      qualifiersPerPool: 2,
+      description: '1 pool of 3 · Single RR · Top 2 to Gold Final',
+    };
+  }
+  if (entryCount <= 5) {
     return {
       poolCount: 1,
       qualifiersPerPool: 4,
-      description: `1 pool of ${entryCount} · Top 4 advance to Semifinals`,
+      description: `1 pool of ${entryCount} · Single RR · Top 4 Semifinals (1v4, 2v3) + Gold & Bronze`,
+    };
+  }
+  if (entryCount === 6) {
+    return {
+      poolCount: 1,
+      qualifiersPerPool: 4,
+      description: '1 pool of 6 · Single RR · Top 2 Gold Final · 3rd vs 4th Bronze',
+    };
+  }
+  if (entryCount === 7) {
+    return {
+      poolCount: 2,
+      qualifiersPerPool: 2,
+      description: '2 pools (4 Single RR & 3 Double RR) · Top 2 Crossover Semifinals',
     };
   }
   if (entryCount <= 14) {
@@ -81,13 +116,13 @@ export function computeAutoPoolPlan(entryCount: number): AutoPoolPlanSummary {
     return {
       poolCount: 2,
       qualifiersPerPool: 2,
-      description: `2 balanced pools (${sizes}) · Top 2 per pool advance to Semifinals`,
+      description: `2 balanced pools (${sizes}, Single RR) · Top 2 Crossover Semifinals`,
     };
   }
   return {
     poolCount: 4,
     qualifiersPerPool: 1,
-    description: `4 balanced pools · Pool winners advance to Semifinals`,
+    description: '4 balanced pools · Pool winners advance to Semifinals',
   };
 }
 
@@ -97,17 +132,20 @@ export function computeAutoPoolPlan(entryCount: number): AutoPoolPlanSummary {
  */
 export function buildPoolsForEntries(
   entries: HydratedEntry[],
-  maxPoolSize?: number
+  maxPoolSize?: number,
+  exactPoolCount?: number
 ): GeneratedPoolPlan[] {
   const count = entries.length;
   if (count === 0) return [];
 
   const poolCount =
-    typeof maxPoolSize === 'number' && maxPoolSize >= 2
-      ? count <= maxPoolSize
-        ? 1
-        : Math.ceil(count / maxPoolSize)
-      : Math.max(1, computeAutoPoolPlan(count).poolCount);
+    typeof exactPoolCount === 'number' && exactPoolCount >= 1
+      ? Math.min(count, Math.max(1, Math.floor(exactPoolCount)))
+      : typeof maxPoolSize === 'number' && maxPoolSize >= 2
+        ? count <= maxPoolSize
+          ? 1
+          : Math.ceil(count / maxPoolSize)
+        : Math.max(1, computeAutoPoolPlan(count).poolCount);
 
   const sorted = [...entries].sort((a, b) => {
     const seedA = a.seed ?? 9999;
@@ -122,8 +160,12 @@ export function buildPoolsForEntries(
     entries: [],
   }));
 
-  // Snake seeding across pools to keep strength balanced
+  // Snake seeding across pools (for 7 entries in 2 pools, assign Pool A = 4 and Pool B = 3)
   sorted.forEach((entry, idx) => {
+    if (sorted.length === 7 && poolCount === 2 && idx === 6) {
+      pools[0].entries.push(entry);
+      return;
+    }
     const cycle = Math.floor(idx / poolCount);
     const offset = idx % poolCount;
     const targetIdx = cycle % 2 === 0 ? offset : poolCount - 1 - offset;
@@ -146,13 +188,38 @@ export function buildDrawMatches(
   qualifiersPerPool: number,
   hasBronzeMatch: boolean,
   startingMatchNumber = 1,
-  roundRobinLegs: 1 | 2 = 1
+  roundRobinLegs?: 1 | 2 | Array<1 | 2>
 ): GeneratedMatchSpec[] {
   const specs: GeneratedMatchSpec[] = [];
   let matchNo = startingMatchNumber;
 
-  // 1. Round Robin per pool (1 leg for Single RR, 2 legs for Double RR)
+  const totalEntriesAcrossPools = pools.reduce((sum, p) => sum + p.entries.length, 0);
+
+  // Special case: 2 entries -> Best-of-5 Championship Gold Final directly
+  if (totalEntriesAcrossPools === 2) {
+    const allTwo = pools.flatMap((p) => p.entries);
+    if (allTwo.length === 2) {
+      specs.push({
+        tempId: 'gold-1',
+        poolIndex: null,
+        stage: 'Gold',
+        roundNumber: 1,
+        matchNumber: matchNo++,
+        recommendedBestOf: 5,
+        sideA: { sourceType: 'Direct Entry', entryId: allTwo[0].id },
+        sideB: { sourceType: 'Direct Entry', entryId: allTwo[1].id },
+      });
+    }
+    return specs;
+  }
+
+  const defaultLegs = resolveDefaultPoolRrLegs(pools.map((p) => p.entries.length));
+
+  // 1. Round Robin per pool (each pool independently chooses 1x Single RR or 2x Double RR)
   pools.forEach((pool, poolIndex) => {
+    const legs: 1 | 2 = Array.isArray(roundRobinLegs)
+      ? (roundRobinLegs[poolIndex] ?? defaultLegs[poolIndex] ?? 1)
+      : (roundRobinLegs ?? defaultLegs[poolIndex] ?? 1);
     const list: (HydratedEntry | null)[] = [...pool.entries];
     if (list.length < 2) return;
     if (list.length % 2 === 1) list.push(null);
@@ -161,7 +228,7 @@ export function buildDrawMatches(
     const totalRounds = n - 1;
     const half = n / 2;
 
-    for (let leg = 1; leg <= roundRobinLegs; leg++) {
+    for (let leg = 1; leg <= legs; leg++) {
       const working = [...list];
 
       for (let round = 1; round <= totalRounds; round++) {
@@ -190,13 +257,37 @@ export function buildDrawMatches(
     }
   });
 
-  // 2. Playoffs: auto-mapped across 1, 2, 3, or 4+ pools
-  const totalQualifiers =
+  // 2. Playoffs
+  const rawQualifiers =
     pools.length === 1
       ? Math.min(pools[0].entries.length, Math.max(2, qualifiersPerPool || 4))
       : pools.length * Math.max(1, qualifiersPerPool || 2);
+  const totalQualifiers = Math.min(totalEntriesAcrossPools, rawQualifiers);
 
-  if (pools.length === 1 && totalQualifiers >= 4) {
+  if (pools.length === 1 && totalEntriesAcrossPools >= 6) {
+    // 6+ entries in a single pool: Top 2 -> Gold Final, 3rd vs 4th -> Bronze Medal Match
+    if (hasBronzeMatch) {
+      specs.push({
+        tempId: 'bronze-1',
+        poolIndex: null,
+        stage: 'Bronze',
+        roundNumber: 2,
+        matchNumber: matchNo++,
+        sideA: { sourceType: 'Pool Rank', sourcePoolIndex: 0, sourceRank: 3 },
+        sideB: { sourceType: 'Pool Rank', sourcePoolIndex: 0, sourceRank: 4 },
+      });
+    }
+    specs.push({
+      tempId: 'gold-1',
+      poolIndex: null,
+      stage: 'Gold',
+      roundNumber: 2,
+      matchNumber: matchNo++,
+      sideA: { sourceType: 'Pool Rank', sourcePoolIndex: 0, sourceRank: 1 },
+      sideB: { sourceType: 'Pool Rank', sourcePoolIndex: 0, sourceRank: 2 },
+    });
+  } else if (pools.length === 1 && totalQualifiers >= 4) {
+    // 4-5 entries in a single pool: 1v4 and 2v3 Semifinals -> Gold (W vs W) & Bronze (L vs L)
     const sf1Id = `sf-1`;
     const sf2Id = `sf-2`;
     specs.push({
@@ -329,7 +420,7 @@ export function buildDrawMatches(
       sideA: { sourceType: 'Winner of Match', sourceMatchTempId: sf1Id },
       sideB: { sourceType: 'Winner of Match', sourceMatchTempId: sf2Id },
     });
-  } else if (pools.length >= 1 && (pools[0]?.entries.length ?? 0) >= 2) {
+  } else if (pools.length >= 1 && totalEntriesAcrossPools >= 2) {
     // Direct Gold final for small draws (2-3 entries)
     specs.push({
       tempId: 'gold-1',
@@ -535,7 +626,9 @@ export function getAwardingConfigStorageKey(tournamentId: string): string {
 export function scheduleBlocksToAwardingSlots(
   blocks: ScheduleBlock[],
   fallbackDate: string,
-  fallbackDuration = 15
+  fallbackDuration = 15,
+  existingSlots?: AwardingSlotConfig[],
+  labelOverrides?: Record<string, string>
 ): AwardingSlotConfig[] {
   return blocks
     .filter((b) => b.block_type === 'Awarding')
@@ -555,9 +648,23 @@ export function scheduleBlocksToAwardingSlots(
             String(st.getDate()).padStart(2, '0'),
           ].join('-');
       const localTime = Number.isNaN(st.getTime()) ? '17:00' : st.toTimeString().slice(0, 5);
+      const matchedSlot =
+        existingSlots?.find((s) => s.id === b.id) ??
+        existingSlots?.find(
+          (s) =>
+            s.date === localDate &&
+            s.time === localTime &&
+            (s.eventId ?? null) === (b.event_id ?? null)
+        ) ??
+        existingSlots?.[idx];
+      const resolvedLabel =
+        (b.id ? labelOverrides?.[b.id] : undefined) ||
+        b.label ||
+        matchedSlot?.label ||
+        'Awarding Ceremony';
       return {
         id: b.id || `award-slot-${idx + 1}`,
-        label: b.label || 'Awarding Ceremony',
+        label: resolvedLabel,
         date: localDate,
         time: localTime,
         durationMin: durMin,
@@ -715,6 +822,7 @@ export function generateAutomatedSchedule(params: {
   settings: TournamentSettings;
   courts: Court[];
   events: HydratedEvent[];
+  entries?: HydratedEntry[];
   matches: HydratedMatch[];
   scheduleVersionId: string;
   awardingSpecificTime?: string | null;
@@ -726,6 +834,7 @@ export function generateAutomatedSchedule(params: {
     settings,
     courts,
     events,
+    entries,
     matches,
     scheduleVersionId,
     awardingSpecificTime,
@@ -746,7 +855,49 @@ export function generateAutomatedSchedule(params: {
 
   const eventMap = new Map(events.map((e) => [e.id, e]));
 
-  // Order matches: Round Robin by round -> Semifinal -> Bronze -> Gold
+  // Count players & entries per event so events with the fewest players queue first
+  const eventPlayerSets = new Map<string, Set<string>>();
+  const eventEntrySets = new Map<string, Set<string>>();
+  const eventMatchCounts = new Map<string, number>();
+
+  if (entries) {
+    for (const ent of entries) {
+      if (ent.status !== 'Approved') continue;
+      if (!eventEntrySets.has(ent.event_id)) eventEntrySets.set(ent.event_id, new Set());
+      eventEntrySets.get(ent.event_id)!.add(ent.id);
+
+      if (!eventPlayerSets.has(ent.event_id)) eventPlayerSets.set(ent.event_id, new Set());
+      const pSet = eventPlayerSets.get(ent.event_id)!;
+      if (ent.players && ent.players.length > 0) {
+        ent.players.forEach((p) => pSet.add(p.id));
+      } else {
+        pSet.add(ent.id);
+      }
+    }
+  }
+
+  for (const m of matches) {
+    if (m.status === 'Cancelled') continue;
+    eventMatchCounts.set(m.event_id, (eventMatchCounts.get(m.event_id) ?? 0) + 1);
+    if (!eventEntrySets.has(m.event_id)) eventEntrySets.set(m.event_id, new Set());
+    if (!eventPlayerSets.has(m.event_id)) eventPlayerSets.set(m.event_id, new Set());
+    const eSet = eventEntrySets.get(m.event_id)!;
+    const pSet = eventPlayerSets.get(m.event_id)!;
+    [m.participantA, m.participantB].forEach((part) => {
+      if (!part?.entry) return;
+      eSet.add(part.entry.id);
+      if (part.entry.players && part.entry.players.length > 0) {
+        part.entry.players.forEach((p) => pSet.add(p.id));
+      } else if (part.entry_id) {
+        pSet.add(part.entry_id);
+      }
+    });
+  }
+
+  const getEventPlayerCount = (eventId: string) =>
+    eventPlayerSets.get(eventId)?.size || eventEntrySets.get(eventId)?.size || 9999;
+
+  // Order matches: fewest players in event first -> stage (RR -> SF -> Bronze -> Gold) -> round -> match #
   const stageWeight: Record<Match['stage'], number> = {
     'Round Robin': 1,
     Semifinal: 2,
@@ -757,6 +908,20 @@ export function generateAutomatedSchedule(params: {
   const orderedMatches = [...matches]
     .filter((m) => m.status !== 'Cancelled')
     .sort((a, b) => {
+      const playersA = getEventPlayerCount(a.event_id);
+      const playersB = getEventPlayerCount(b.event_id);
+      if (playersA !== playersB) return playersA - playersB;
+
+      const entriesA = eventEntrySets.get(a.event_id)?.size ?? 9999;
+      const entriesB = eventEntrySets.get(b.event_id)?.size ?? 9999;
+      if (entriesA !== entriesB) return entriesA - entriesB;
+
+      const matchesA = eventMatchCounts.get(a.event_id) ?? 9999;
+      const matchesB = eventMatchCounts.get(b.event_id) ?? 9999;
+      if (matchesA !== matchesB) return matchesA - matchesB;
+
+      if (a.event_id !== b.event_id) return a.event_id.localeCompare(b.event_id);
+
       if (stageWeight[a.stage] !== stageWeight[b.stage]) {
         return stageWeight[a.stage] - stageWeight[b.stage];
       }
@@ -764,9 +929,10 @@ export function generateAutomatedSchedule(params: {
       return a.match_number - b.match_number;
     });
 
-  // Track court free times and player occupied intervals
-  const courtFreeAt = new Map<string, number>();
-  activeCourts.forEach((c) => courtFreeAt.set(c.id, dayStart.getTime()));
+  // Track occupied intervals per court (including 5-min turnover) and per player
+  const turnoverMs = 5 * 60_000;
+  const courtIntervals = new Map<string, Array<{ start: number; endWithTurnover: number }>>();
+  activeCourts.forEach((c) => courtIntervals.set(c.id, []));
 
   const playerIntervals = new Map<string, Array<{ start: number; end: number; courtId: string }>>();
   const matchAssignedEnd = new Map<string, number>();
@@ -792,14 +958,28 @@ export function generateAutomatedSchedule(params: {
 
   for (const match of orderedMatches) {
     const ev = eventMap.get(match.event_id);
-    const durationMs = (ev?.estimated_match_minutes ?? 25) * 60_000;
+    const baseEventMin = ev?.estimated_match_minutes ?? 25;
+    const evBestOf = ev?.match_format?.best_of ?? 1;
+    const matchBestOf = match.match_format?.best_of ?? evBestOf;
+    const scaledMinutes =
+      matchBestOf > evBestOf
+        ? Math.max(
+            baseEventMin,
+            Math.round(
+              baseEventMin *
+                ((matchBestOf === 5 ? 3 : matchBestOf === 3 ? 2 : matchBestOf) /
+                  Math.max(1, evBestOf === 3 ? 2 : evBestOf))
+            )
+          )
+        : baseEventMin;
+    const durationMs = scaledMinutes * 60_000;
     const playerIds = getMatchPlayerIds(match);
 
     // Dependency earliest start: playoffs wait for pool play or feeding matches
     let dependencyMinStart = dayStart.getTime();
     if (match.stage !== 'Round Robin') {
-      const rrEnd = eventRoundRobinMaxEnd.get(match.event_id) ?? dayStart.getTime();
-      dependencyMinStart = Math.max(dependencyMinStart, rrEnd + minRestMs);
+      const rrEnd = eventRoundRobinMaxEnd.get(match.event_id);
+      if (rrEnd) dependencyMinStart = Math.max(dependencyMinStart, rrEnd + minRestMs);
     }
     if (match.participantA?.source_match_id) {
       const fedEnd = matchAssignedEnd.get(match.participantA.source_match_id);
@@ -810,20 +990,30 @@ export function generateAutomatedSchedule(params: {
       if (fedEnd) dependencyMinStart = Math.max(dependencyMinStart, fedEnd + minRestMs);
     }
 
-    // Pick best court minimizing wait and idle gaps
+    // Pick best court & earliest conflict-free interval (allows filling earlier gaps cleanly)
     let bestCourt = activeCourts[0];
     let bestStart = Number.MAX_SAFE_INTEGER;
     let bestFlags: string[] = [];
 
     for (const court of activeCourts) {
-      let candidateStart = Math.max(courtFreeAt.get(court.id) ?? dayStart.getTime(), dependencyMinStart);
-      const flags: string[] = [];
+      let candidateStart = dependencyMinStart;
+      const cBookings = courtIntervals.get(court.id) ?? [];
 
-      // Check every player's existing bookings for overlap + rest + court transfer
       let safety = 0;
-      while (safety < 20) {
+      while (safety < 40) {
         safety++;
         let bumped = false;
+
+        // Check court intervals (including 5-min turnover buffer)
+        const candidateEndWithTurnover = candidateStart + durationMs + turnoverMs;
+        for (const cb of cBookings) {
+          if (candidateStart < cb.endWithTurnover && candidateEndWithTurnover > cb.start) {
+            candidateStart = Math.max(candidateStart, cb.endWithTurnover);
+            bumped = true;
+          }
+        }
+
+        // Check every player's existing bookings for overlap + rest + court transfer
         for (const pid of playerIds) {
           const bookings = playerIntervals.get(pid) ?? [];
           for (const b of bookings) {
@@ -838,10 +1028,12 @@ export function generateAutomatedSchedule(params: {
         if (!bumped) break;
       }
 
-      // Check wait time since player's previous match
+      const flags: string[] = [];
       for (const pid of playerIds) {
         const bookings = playerIntervals.get(pid) ?? [];
-        const prev = bookings.filter((b) => b.end <= candidateStart).sort((x, y) => y.end - x.end)[0];
+        const prev = bookings
+          .filter((b) => b.end <= candidateStart)
+          .sort((x, y) => y.end - x.end)[0];
         if (prev) {
           const gap = candidateStart - prev.end;
           if (gap > maxWaitMs && !flags.includes('Long wait')) {
@@ -862,7 +1054,11 @@ export function generateAutomatedSchedule(params: {
     }
 
     const bestEnd = bestStart + durationMs;
-    courtFreeAt.set(bestCourt.id, bestEnd + 5 * 60_000); // 5 min court turnover buffer
+    const courtList = courtIntervals.get(bestCourt.id) ?? [];
+    courtList.push({ start: bestStart, endWithTurnover: bestEnd + turnoverMs });
+    courtList.sort((a, b) => a.start - b.start);
+    courtIntervals.set(bestCourt.id, courtList);
+
     matchAssignedEnd.set(match.id, bestEnd);
 
     if (match.stage === 'Round Robin') {

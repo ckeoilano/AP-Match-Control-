@@ -1,7 +1,20 @@
 import React, { useEffect, useState } from 'react';
-import { Check, Copy, Calendar, ClipboardCheck, Plus, Settings, ShieldCheck, Tv, Users } from 'lucide-react';
+import {
+  Check,
+  ChevronDown,
+  Copy,
+  Calendar,
+  ClipboardCheck,
+  Plus,
+  Settings,
+  ShieldCheck,
+  Shuffle,
+  Tv,
+  Users,
+} from 'lucide-react';
 import { Navbar } from '../components/Navbar';
 import { DatabaseSetupNotice } from '../components/DatabaseSetupNotice';
+import { CourtScheduleTab } from '../components/admin/CourtScheduleTab';
 import { DrawsAndScheduleTab } from '../components/admin/DrawsAndScheduleTab';
 import { MatchControlTab } from '../components/admin/MatchControlTab';
 import { PlayersImportTab } from '../components/admin/PlayersImportTab';
@@ -32,14 +45,16 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ slug, in
     logActivity,
   } = useTournament();
 
-  const [tab, setTab] = useState<'setup' | 'players' | 'draws' | 'control'>(
+  const [tab, setTab] = useState<'setup' | 'players' | 'draws' | 'schedule' | 'control'>(
     initialTab === 'players'
       ? 'players'
       : initialTab === 'draws'
         ? 'draws'
-        : initialTab === 'control'
-          ? 'control'
-          : 'setup'
+        : initialTab === 'schedule'
+          ? 'schedule'
+          : initialTab === 'control'
+            ? 'control'
+            : 'setup'
   );
 
   const [showCreateModal, setShowCreateModal] = useState(false);
@@ -209,44 +224,48 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ slug, in
       {dbError && <DatabaseSetupNotice error={dbError} onRetry={loadTournaments} />}
 
       {/* Admin Workspace Header Bar */}
-      <div className="no-print mx-auto max-w-[1180px] px-4 md:px-5 pt-6">
-        <div className="rounded-[28px] bg-[#272838] text-white p-6 flex flex-col md:flex-row md:items-center justify-between gap-4">
-          <div className="flex flex-wrap items-center gap-3">
-            <select
-              value={activeTournament?.slug ?? ''}
-              onChange={(e) => {
-                const nextSlug = e.target.value;
-                if (nextSlug) {
-                  loadTournamentBySlug(nextSlug);
-                  navigate(`/t/${nextSlug}/admin`);
-                }
-              }}
-              className="h-10 rounded-full bg-[#1B1C28] border border-[#3B3C55] px-4 text-sm font-semibold text-white"
-            >
-              {accessibleTournaments.length === 0 && <option value="">No tournaments yet</option>}
-              {accessibleTournaments.map((t) => (
-                <option key={t.id} value={t.slug}>
-                  {t.name} ({t.status})
-                </option>
-              ))}
-            </select>
+      <div className="no-print mx-auto max-w-[1180px] px-4 pt-3.5">
+        <div className="rounded-[18px] bg-[#272838] text-white px-4 py-3 flex flex-col md:flex-row md:items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="relative">
+              <select
+                aria-label="Select tournament"
+                value={activeTournament?.slug ?? ''}
+                onChange={(e) => {
+                  const nextSlug = e.target.value;
+                  if (nextSlug) {
+                    loadTournamentBySlug(nextSlug);
+                    navigate(`/t/${nextSlug}/admin`);
+                  }
+                }}
+                className="h-9 appearance-none rounded-[10px] bg-[#1B1C28] border border-[#3B3C55] pl-3 pr-8 text-xs font-semibold text-white cursor-pointer"
+              >
+                {accessibleTournaments.length === 0 && <option value="">No tournaments yet</option>}
+                {accessibleTournaments.map((t) => (
+                  <option key={t.id} value={t.slug}>
+                    {t.name} · {t.status}
+                  </option>
+                ))}
+              </select>
+              <ChevronDown className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-[#A9ABC2]" />
+            </div>
 
             <button
               type="button"
               onClick={() => setShowCreateModal(true)}
-              className="inline-flex h-10 items-center gap-1.5 rounded-full bg-[#E4FF1A] px-5 text-xs font-semibold text-[#272838] cursor-pointer"
+              className="inline-flex h-9 items-center gap-1.5 rounded-[10px] bg-[#E4FF1A] px-3.5 text-xs font-semibold text-[#272838] cursor-pointer"
             >
-              <Plus className="h-4 w-4" />
+              <Plus className="h-3.5 w-3.5" />
               New Tournament
             </button>
           </div>
 
           {activeTournament && (
-            <div className="flex flex-wrap items-center gap-2 text-xs">
+            <div className="flex flex-wrap items-center gap-1.5 text-xs">
               <button
                 type="button"
                 onClick={() => navigate(`${base}/board`)}
-                className="inline-flex h-9 items-center gap-1.5 rounded-full border border-[#3B3C55] px-4 font-medium hover:border-[#E4FF1A] cursor-pointer"
+                className="inline-flex h-8 items-center gap-1.5 rounded-[9px] border border-[#3B3C55] px-3 font-medium hover:border-[#E4FF1A] cursor-pointer"
               >
                 <Tv className="h-3.5 w-3.5 text-[#E4FF1A]" />
                 TV Board
@@ -254,16 +273,16 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ slug, in
               <button
                 type="button"
                 onClick={() => navigate(`${base}/umpire`)}
-                className="inline-flex h-9 items-center gap-1.5 rounded-full border border-[#3B3C55] px-4 font-medium hover:border-[#E4FF1A] cursor-pointer"
+                className="inline-flex h-8 items-center rounded-[9px] border border-[#3B3C55] px-3 font-medium hover:border-[#E4FF1A] cursor-pointer"
               >
                 Umpire Console
               </button>
               <button
                 type="button"
                 onClick={() => navigate(`${base}/checkin`)}
-                className="inline-flex h-9 items-center gap-1.5 rounded-full border border-[#3B3C55] px-4 font-medium hover:border-[#E4FF1A] cursor-pointer"
+                className="inline-flex h-8 items-center rounded-[9px] border border-[#3B3C55] px-3 font-medium hover:border-[#E4FF1A] cursor-pointer"
               >
-                Booth Check-In
+                Check-In
               </button>
             </div>
           )}
@@ -272,43 +291,44 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ slug, in
 
       {/* Live Operational KPI Bento Row */}
       {activeTournament && (
-        <div className="no-print mx-auto max-w-[1180px] px-4 md:px-5 pt-5 grid grid-cols-2 md:grid-cols-5 gap-4">
-          <div className="rounded-[24px] bg-[#E4FFE6] p-5 border border-[#CBE9D3]">
+        <div className="no-print mx-auto max-w-[1180px] px-4 pt-3 grid grid-cols-2 md:grid-cols-5 gap-2.5">
+          <div className="rounded-[18px] bg-[#E4FFE6] px-4 py-3 border border-[#CBE9D3]">
             <div className="label-caps text-[#127475]">Check-Ins</div>
-            <div className="stat-num text-4xl mt-2">{checkIns.length}</div>
+            <div className="stat-num text-2xl mt-1">{checkIns.length}</div>
           </div>
-          <div className="rounded-[24px] bg-[#272838] p-5 text-white">
+          <div className="rounded-[18px] bg-[#272838] px-4 py-3 text-white">
             <div className="label-caps text-[#B1E4E3]">Ongoing / Courts</div>
-            <div className="stat-num text-4xl mt-2 text-[#E4FF1A]">
+            <div className="stat-num text-2xl mt-1 text-[#E4FF1A]">
               {ongoingMatches}/{activeCourtsCount}
             </div>
           </div>
-          <div className="rounded-[24px] bg-white p-5 border border-[#CBE9D3]">
+          <div className="rounded-[18px] bg-white px-4 py-3 border border-[#CBE9D3]">
             <div className="label-caps text-[#565A70]">Progress</div>
-            <div className="stat-num text-4xl mt-2">
+            <div className="stat-num text-2xl mt-1">
               {completedMatches}/{matches.length}
             </div>
           </div>
-          <div className="rounded-[24px] bg-white p-5 border border-[#CBE9D3]">
+          <div className="rounded-[18px] bg-white px-4 py-3 border border-[#CBE9D3]">
             <div className="label-caps text-[#565A70]">Pending Sign</div>
-            <div className="stat-num text-4xl mt-2">{pendingSigCount}</div>
+            <div className="stat-num text-2xl mt-1">{pendingSigCount}</div>
           </div>
-          <div className="rounded-[24px] bg-[#E4FFE6] p-5 border border-[#CBE9D3]">
+          <div className="rounded-[18px] bg-[#E4FFE6] px-4 py-3 border border-[#CBE9D3]">
             <div className="label-caps text-[#565A70]">Disputes</div>
-            <div className="stat-num text-4xl mt-2 text-red-600">{disputeCount}</div>
+            <div className="stat-num text-2xl mt-1 text-red-600">{disputeCount}</div>
           </div>
         </div>
       )}
 
-      {/* Pill Navigation Tabs */}
+      {/* Segmented Navigation Tabs */}
       {activeTournament && (
-        <div className="no-print mx-auto max-w-[1180px] px-4 md:px-5 pt-6">
-          <div className="inline-flex flex-wrap items-center gap-1 rounded-full bg-[#E4FFE6] p-1.5 border border-[#CBE9D3]">
+        <div className="no-print mx-auto max-w-[1180px] px-4 pt-3">
+          <div className="inline-flex flex-wrap items-center gap-1 rounded-[12px] bg-[#E4FFE6] p-1 border border-[#CBE9D3]">
             {[
-              { id: 'setup', label: 'Setup & Rules', icon: Settings },
-              { id: 'players', label: 'Players & Excel Import', icon: Users },
-              { id: 'draws', label: 'Lineups & Calendar Schedule', icon: Calendar },
-              { id: 'control', label: 'Match Control & Umpires', icon: ClipboardCheck },
+              { id: 'setup', label: 'Setup', icon: Settings },
+              { id: 'players', label: 'Players', icon: Users },
+              { id: 'draws', label: 'Draws & Lineups', icon: Shuffle },
+              { id: 'schedule', label: 'Court Schedule', icon: Calendar },
+              { id: 'control', label: 'Match Control', icon: ClipboardCheck },
             ].map((item) => {
               const Icon = item.icon;
               const active = tab === item.id;
@@ -317,7 +337,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ slug, in
                   key={item.id}
                   type="button"
                   onClick={() => setTab(item.id as typeof tab)}
-                  className={`inline-flex h-10 items-center gap-2 rounded-full px-5 text-xs font-semibold whitespace-nowrap cursor-pointer transition-colors ${
+                  className={`inline-flex h-8 items-center gap-1.5 rounded-[9px] px-3.5 text-xs font-semibold whitespace-nowrap cursor-pointer transition-colors ${
                     active ? 'bg-[#272838] text-[#E4FF1A]' : 'text-[#272838] hover:bg-white/70'
                   }`}
                 >
@@ -330,7 +350,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ slug, in
         </div>
       )}
 
-      <main className="mx-auto max-w-[1180px] px-4 md:px-5 py-8 pb-20">
+      <main className="mx-auto max-w-[1180px] px-4 py-4 pb-12">
         {!activeTournament ? (
           <div className="rounded-[28px] bg-[#E4FFE6] p-10 text-center border border-[#CBE9D3] space-y-4">
             <h2 className="font-display text-4xl font-semibold tracking-[-0.04em]">
@@ -353,6 +373,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ slug, in
             {tab === 'setup' && <TournamentSetupTab />}
             {tab === 'players' && <PlayersImportTab />}
             {tab === 'draws' && <DrawsAndScheduleTab />}
+            {tab === 'schedule' && <CourtScheduleTab />}
             {tab === 'control' && <MatchControlTab />}
           </>
         )}

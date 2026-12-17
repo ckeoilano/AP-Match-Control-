@@ -252,7 +252,7 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     const poolIds = poolRows.map((p) => p.id);
     const matchIds = matchRows.map((m) => m.id);
     const eventIds = evRows.map((e) => e.id);
-    const activeSv = svRows.find((s) => s.status === 'Published') ?? svRows[0];
+    const activeSv = svRows[0];
 
     const fetchInChunks = async <T,>(
       table: string,
@@ -310,7 +310,59 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     setMatchChallenges(chRows);
     setAwards(awRows);
     setScheduleItems((siRes.data as ScheduleItem[]) ?? []);
-    setScheduleBlocks((sbRes.data as ScheduleBlock[]) ?? []);
+    const rawBlocks = (sbRes.data as ScheduleBlock[]) ?? [];
+    const savedAwardSlots = Array.isArray(activeSv?.generation_settings?.awarding_slots)
+      ? (activeSv.generation_settings.awarding_slots as Array<{
+          id?: string;
+          label?: string;
+          date?: string;
+          time?: string;
+          eventId?: string | null;
+        }>)
+      : [];
+    const catMap = new Map(((catRes.data as Category[]) ?? []).map((c) => [c.id, c.name]));
+    const divMap = new Map(((divRes.data as Division[]) ?? []).map((d) => [d.id, d.name]));
+    const ageMap = new Map(((ageRes.data as AgeBracket[]) ?? []).map((a) => [a.id, a.name]));
+    const evLabelMap = new Map(
+      evRows.map((ev) => [
+        ev.id,
+        [catMap.get(ev.category_id), divMap.get(ev.division_id), ageMap.get(ev.age_bracket_id)]
+          .filter(Boolean)
+          .join(' · '),
+      ])
+    );
+    const enrichedBlocks = rawBlocks
+      .slice()
+      .sort((a, b) => new Date(a.starts_at).getTime() - new Date(b.starts_at).getTime())
+      .map((b, idx) => {
+        if (b.label) return b;
+        const st = new Date(b.starts_at);
+        const localDate = Number.isNaN(st.getTime())
+          ? ''
+          : [
+              st.getFullYear(),
+              String(st.getMonth() + 1).padStart(2, '0'),
+              String(st.getDate()).padStart(2, '0'),
+            ].join('-');
+        const localTime = Number.isNaN(st.getTime()) ? '' : st.toTimeString().slice(0, 5);
+        const matchedSlot =
+          savedAwardSlots.find((s) => s.id === b.id) ??
+          savedAwardSlots.find(
+            (s) =>
+              s.date === localDate &&
+              s.time === localTime &&
+              (s.eventId ?? null) === (b.event_id ?? null)
+          ) ??
+          savedAwardSlots[idx];
+        const eventLabel = b.event_id ? evLabelMap.get(b.event_id) : undefined;
+        return {
+          ...b,
+          label:
+            matchedSlot?.label ||
+            (eventLabel ? `Awarding: ${eventLabel}` : 'Awarding Ceremony'),
+        };
+      });
+    setScheduleBlocks(enrichedBlocks);
 
     const playerIds = Array.from(new Set(epRows.map((ep) => ep.player_id)));
     const plRows = await fetchInChunks<Player>('players', 'id', playerIds);
@@ -574,11 +626,12 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
   }, [rawEntries, entryPlayers, players, importEntryNames]);
 
   const activeScheduleVersion = useMemo<ScheduleVersion | null>(() => {
-    return scheduleVersions.find((s) => s.status === 'Published') ?? scheduleVersions[0] ?? null;
+    return scheduleVersions[0] ?? null;
   }, [scheduleVersions]);
 
   const matches = useMemo<HydratedMatch[]>(() => {
     const evMap = new Map(events.map((e) => [e.id, e]));
+    const fmtMap = new Map(matchFormats.map((f) => [f.id, f]));
     const poolMap = new Map(pools.map((p) => [p.id, p]));
     const courtMap = new Map(courts.map((c) => [c.id, c]));
     const entryMap = new Map(entries.map((e) => [e.id, e]));
@@ -597,10 +650,12 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       const mu = matchUmpires.find((x) => x.match_id === m.id && !x.released_at);
       const call = playerCalls.find((c) => c.match_id === m.id && !c.acknowledged_at);
       const sched = schedMap.get(m.id);
+      const ev = evMap.get(m.event_id);
 
       return {
         ...m,
-        event: evMap.get(m.event_id),
+        event: ev,
+        match_format: (m.match_format_id ? fmtMap.get(m.match_format_id) : undefined) ?? ev?.match_format,
         pool: m.pool_id ? poolMap.get(m.pool_id) : undefined,
         court: m.court_id
           ? courtMap.get(m.court_id)
@@ -624,6 +679,7 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
   }, [
     rawMatches,
     events,
+    matchFormats,
     pools,
     courts,
     entries,

@@ -19,6 +19,7 @@ import {
 } from '../../lib/excelImport';
 import { supabase } from '../../lib/supabase';
 import type { HydratedEntry, PlayerImport } from '../../types/database';
+import { EntryPlayers } from '../MatchupDisplay';
 
 export const PlayersImportTab: React.FC = () => {
   const { profile } = useAuth();
@@ -519,31 +520,16 @@ export const PlayersImportTab: React.FC = () => {
   };
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-4">
       {/* Excel Import Card */}
-      <div className="rounded-[28px] bg-[#E4FFE6] p-7 border border-[#CBE9D3] space-y-5">
-        <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
-          <div>
-            <div className="label-caps text-[#127475]">Bulk Roster</div>
-            <h2 className="font-display text-3xl font-semibold tracking-[-0.04em] mt-1">
-              Excel roster &amp; <span className="font-serif-accent">pairs</span> import
-            </h2>
-            <p className="text-xs text-[#565A70] mt-1">
-              Download the tournament template, upload your spreadsheet, fix flagged errors inline,
-              and confirm import.
-            </p>
-          </div>
-          <div className="flex flex-wrap gap-3">
-            <button
-              type="button"
-              onClick={() => downloadPlayerImportTemplate(activeTournament.name, events)}
-              className="inline-flex h-11 items-center gap-2 rounded-full border border-[#272838] bg-white px-5 text-xs font-semibold text-[#272838] cursor-pointer"
-            >
-              <Download className="h-4 w-4" />
-              Download Excel Template
-            </button>
-            <label className="inline-flex h-11 items-center gap-2 rounded-full bg-[#E4FF1A] px-6 text-xs font-semibold text-[#272838] cursor-pointer">
-              <Upload className="h-4 w-4" />
+      <div className="rounded-[20px] bg-[#E4FFE6] p-4 sm:p-5 border border-[#CBE9D3] space-y-3.5">
+        <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+          <h2 className="font-display text-xl sm:text-2xl font-semibold tracking-[-0.03em] text-[#272838]">
+            Roster Import
+          </h2>
+          <div className="flex flex-wrap gap-2">
+            <label className="inline-flex h-9 items-center gap-1.5 rounded-[10px] bg-[#E4FF1A] px-4 text-xs font-semibold text-[#272838] cursor-pointer">
+              <Upload className="h-3.5 w-3.5" />
               <span>Upload .XLSX / .CSV</span>
               <input
                 ref={fileInputRef}
@@ -555,15 +541,23 @@ export const PlayersImportTab: React.FC = () => {
             </label>
             <button
               type="button"
+              onClick={() => downloadPlayerImportTemplate(activeTournament.name, events)}
+              className="inline-flex h-9 items-center gap-1.5 rounded-[10px] border border-[#272838] bg-white px-3.5 text-xs font-semibold text-[#272838] cursor-pointer"
+            >
+              <Download className="h-3.5 w-3.5" />
+              Template
+            </button>
+            <button
+              type="button"
               disabled={
                 importing ||
                 (previewRows.length === 0 && !importFileName && !errorMsg && !importSummary)
               }
               onClick={handleClearImport}
-              className="inline-flex h-11 items-center gap-2 rounded-full border border-[#CBE9D3] bg-white px-5 text-xs font-semibold text-[#272838] hover:border-red-300 hover:text-red-600 disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
+              className="inline-flex h-9 items-center gap-1.5 rounded-[10px] border border-[#CBE9D3] bg-white px-3 text-xs font-semibold text-[#272838] hover:border-red-300 hover:text-red-600 disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
             >
-              <X className="h-4 w-4" />
-              Clear Import
+              <X className="h-3.5 w-3.5" />
+              Clear
             </button>
           </div>
         </div>
@@ -702,16 +696,14 @@ export const PlayersImportTab: React.FC = () => {
       {/* Quick Add Entry */}
       <form
         onSubmit={handleManualAddEntry}
-        className="rounded-[28px] bg-white p-7 border border-[#CBE9D3] space-y-5"
+        className="rounded-[20px] bg-white p-4 sm:p-5 border border-[#CBE9D3] space-y-3.5"
       >
-        <h3 className="font-display text-2xl font-semibold tracking-[-0.03em]">
-          Add player or <span className="font-serif-accent">doubles</span> entry
-        </h3>
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3">
+        <h3 className="font-display text-lg font-semibold tracking-[-0.02em]">Add Entry</h3>
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-2.5">
           <select
             value={manualEventId}
             onChange={(e) => setManualEventId(e.target.value)}
-            className="lg:col-span-2 h-10 rounded-full border border-[#CBE9D3] px-4 text-xs bg-white"
+            className="lg:col-span-2 h-9 rounded-[10px] border border-[#CBE9D3] px-3 text-xs bg-white"
           >
             {events.map((ev) => (
               <option key={ev.id} value={ev.id}>
@@ -725,7 +717,7 @@ export const PlayersImportTab: React.FC = () => {
             value={manualP1First}
             onChange={(e) => setManualP1First(e.target.value)}
             placeholder="P1 First Name"
-            className="h-10 rounded-full border border-[#CBE9D3] px-4 text-xs"
+            className="h-9 rounded-[10px] border border-[#CBE9D3] px-3 text-xs"
           />
           <input
             type="text"
@@ -733,58 +725,58 @@ export const PlayersImportTab: React.FC = () => {
             value={manualP1Last}
             onChange={(e) => setManualP1Last(e.target.value)}
             placeholder="P1 Last Name"
-            className="h-10 rounded-full border border-[#CBE9D3] px-4 text-xs"
+            className="h-9 rounded-[10px] border border-[#CBE9D3] px-3 text-xs"
           />
           <input
             type="text"
             value={manualP2First}
             onChange={(e) => setManualP2First(e.target.value)}
             placeholder="P2 First (Doubles)"
-            className="h-10 rounded-full border border-[#CBE9D3] px-4 text-xs"
+            className="h-9 rounded-[10px] border border-[#CBE9D3] px-3 text-xs"
           />
           <input
             type="text"
             value={manualP2Last}
             onChange={(e) => setManualP2Last(e.target.value)}
             placeholder="P2 Last (Doubles)"
-            className="h-10 rounded-full border border-[#CBE9D3] px-4 text-xs"
+            className="h-9 rounded-[10px] border border-[#CBE9D3] px-3 text-xs"
           />
         </div>
-        <div className="flex flex-wrap items-center gap-3">
+        <div className="flex flex-wrap items-center gap-2.5">
           <input
             type="text"
             value={manualTeamName}
             onChange={(e) => setManualTeamName(e.target.value)}
             placeholder="Optional Team Name"
-            className="h-10 w-64 rounded-full border border-[#CBE9D3] px-4 text-xs"
+            className="h-9 w-64 rounded-[10px] border border-[#CBE9D3] px-3 text-xs"
           />
           <button
             type="submit"
-            className="h-10 rounded-full bg-[#272838] px-6 text-xs font-semibold text-[#E4FF1A] cursor-pointer"
+            className="h-9 rounded-[10px] bg-[#272838] px-4 text-xs font-semibold text-[#E4FF1A] cursor-pointer"
           >
-            Add Approved Entry
+            Add Entry
           </button>
         </div>
       </form>
 
       {/* Active Entries & Partner/Event Editor */}
-      <div className="rounded-[28px] bg-white p-7 border border-[#CBE9D3] space-y-5">
-        <div className="flex items-center justify-between">
-          <h3 className="font-display text-2xl font-semibold tracking-[-0.03em]">
-            Registered entries <span className="font-serif-accent">({entries.length})</span>
+      <div className="rounded-[20px] bg-white p-4 sm:p-5 border border-[#CBE9D3] space-y-3.5">
+        <div className="flex items-baseline gap-2.5">
+          <h3 className="font-display text-lg font-semibold tracking-[-0.02em]">
+            Registered Entries
           </h3>
-          <span className="label-caps text-[#565A70]">Roster Ledger</span>
+          <span className="text-xs text-[#565A70] tabular-nums">{entries.length} total</span>
         </div>
-        <div className="overflow-x-auto rounded-[18px] border border-[#CBE9D3]">
+        <div className="overflow-x-auto rounded-[16px] border border-[#CBE9D3]">
           <table className="w-full text-left text-xs">
             <thead className="bg-[#E4FFE6]/60 border-b border-[#CBE9D3] label-caps text-[#565A70]">
               <tr>
-                <th className="py-3 px-4">Ref</th>
-                <th className="py-3 px-3">Pair / Player</th>
-                <th className="py-3 px-3">Event</th>
-                <th className="py-3 px-3">Seed</th>
-                <th className="py-3 px-3">Source</th>
-                <th className="py-3 px-4 text-right">Actions</th>
+                <th className="py-2.5 px-3">Ref</th>
+                <th className="py-2.5 px-3">Pair / Player</th>
+                <th className="py-2.5 px-3">Event</th>
+                <th className="py-2.5 px-3">Seed</th>
+                <th className="py-2.5 px-3">Source</th>
+                <th className="py-2.5 px-3 text-right">Actions</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-[#CBE9D3]">
@@ -792,12 +784,14 @@ export const PlayersImportTab: React.FC = () => {
                 const ev = events.find((x) => x.id === ent.event_id);
                 return (
                   <tr key={ent.id}>
-                    <td className="py-3 px-4 font-mono-num font-semibold">{ent.reference_code}</td>
-                    <td className="py-3 px-3 font-semibold">{ent.label}</td>
-                    <td className="py-3 px-3">{ev?.label ?? 'Unassigned'}</td>
-                    <td className="py-3 px-3 font-mono-num">{ent.seed ?? '—'}</td>
-                    <td className="py-3 px-3 text-[#565A70]">{ent.source}</td>
-                    <td className="py-3 px-4 text-right">
+                    <td className="py-2 px-3 font-mono-num font-semibold">{ent.reference_code}</td>
+                    <td className="py-2 px-3 font-semibold">
+                      <EntryPlayers entry={ent} layout="stacked" />
+                    </td>
+                    <td className="py-2 px-3">{ev?.label ?? 'Unassigned'}</td>
+                    <td className="py-2 px-3 font-mono-num">{ent.seed ?? '—'}</td>
+                    <td className="py-2 px-3 text-[#565A70]">{ent.source}</td>
+                    <td className="py-2 px-3 text-right">
                       <div className="inline-flex items-center gap-3">
                         <button
                           type="button"

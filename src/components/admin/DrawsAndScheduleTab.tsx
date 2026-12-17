@@ -1,14 +1,10 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
-  AlertTriangle,
-  Award,
-  CalendarPlus,
+  Check,
   CheckCircle2,
-  Clock,
-  Edit3,
-  Printer,
+  ChevronDown,
+  Play,
   Shuffle,
-  Sparkles,
   Trash2,
 } from 'lucide-react';
 import { useAuth } from '../../contexts/AuthContext';
@@ -16,55 +12,37 @@ import { useTournament } from '../../contexts/TournamentContext';
 import {
   buildAutoPoolsForEntries,
   buildDrawMatches,
+  buildPoolsForEntries,
   computeAutoPoolPlan,
-  detectScheduleFlags,
-  generateAutomatedSchedule,
-  parseTimeOnDate,
-  readAwardingTimeConfig,
-  saveAwardingTimeConfig,
-  scheduleBlocksToAwardingSlots,
+  resolveDefaultPoolRrLegs,
 } from '../../lib/tournamentEngine';
 import { supabase } from '../../lib/supabase';
-import type { HydratedMatch, ScheduleBlock, ScheduleItem } from '../../types/database';
+import type { HydratedEntry } from '../../types/database';
+import { EntryPlayers } from '../MatchupDisplay';
+import { PlayoffBracketTree } from '../PlayoffBracketTree';
+import { RoundRobinPoolMatchups } from '../RoundRobinPoolMatchups';
 
 export const DrawsAndScheduleTab: React.FC = () => {
   const { profile } = useAuth();
   const {
     activeTournament,
-    settings,
     events,
+    matchFormats,
     entries,
     pools,
     poolEntries,
     matches,
-    courts,
-    activeScheduleVersion,
-    scheduleItems,
-    scheduleBlocks,
     refreshActiveTournament,
     logActivity,
   } = useTournament();
 
   const [selectedEventId, setSelectedEventId] = useState<string>('');
-  const [doubleRoundRobin, setDoubleRoundRobin] = useState(false);
+  const [poolRrLegs, setPoolRrLegs] = useState<Record<string, 1 | 2>>({});
+  const [openMoveMenuId, setOpenMoveMenuId] = useState<string | null>(null);
+  const [movingEntryId, setMovingEntryId] = useState<string | null>(null);
+  const [dirtyMatchEventIds, setDirtyMatchEventIds] = useState<Record<string, boolean>>({});
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
-  const [dragMatchId, setDragMatchId] = useState<string | null>(null);
-  const [editingItem, setEditingItem] = useState<ScheduleItem | null>(null);
-  const [editCourtId, setEditCourtId] = useState('');
-  const [editStartTime, setEditStartTime] = useState('');
-  const [editOverrideReason, setEditOverrideReason] = useState('');
-  const [editLocked, setEditLocked] = useState(false);
-
-  const [awardModal, setAwardModal] = useState<{
-    id?: string;
-    label: string;
-    date: string;
-    time: string;
-    durationMin: number;
-    courtId: string;
-    eventId: string;
-  } | null>(null);
 
   const effectiveEventId =
     selectedEventId || (events.length > 1 ? 'all' : events[0]?.id ?? '');
@@ -86,27 +64,82 @@ export const DrawsAndScheduleTab: React.FC = () => {
     [entries, activeEvent]
   );
 
-  const activeCourts = useMemo(
-    () => courts.filter((c) => c.is_active).sort((a, b) => a.display_order - b.display_order),
-    [courts]
-  );
+  const rrStorageKey = activeTournament ? `arenapro_pool_rr_${activeTournament.id}` : '';
 
-  // Build 30-minute time slots for the visual calendar grid
-  const timeSlots = useMemo(() => {
-    const startHour = parseInt((settings?.day_start_time ?? '08:00').slice(0, 2), 10);
-    const endHour = parseInt((settings?.day_end_time ?? '19:00').slice(0, 2), 10);
-    const baseDate = activeTournament?.start_date || new Date().toISOString().slice(0, 10);
-    const slots: Date[] = [];
-    for (let h = startHour; h <= endHour; h++) {
-      for (const m of [0, 30]) {
-        if (h === endHour && m > 0) continue;
-        const d = new Date(`${baseDate}T00:00:00`);
-        d.setHours(h, m, 0, 0);
-        slots.push(d);
+  useEffect(() => {
+    if (!rrStorageKey) return;
+    try {
+      const saved = localStorage.getItem(rrStorageKey);
+      if (saved) {
+        const parsed = JSON.parse(saved) as Record<string, 1 | 2>;
+        setPoolRrLegs(parsed);
       }
+    } catch {
+      // ignore storage errors
     }
-    return slots;
-  }, [settings, activeTournament]);
+  }, [rrStorageKey]);
+
+  const inferredPoolLegs = useMemo(() => {
+    const map: Record<string, 1 | 2> = {};
+    for (const p of pools) {
+      const pMatches = matches.filter((m) => m.pool_id === p.id && m.stage === 'Round Robin');
+      if (pMatches.length === 0) continue;
+      const pairCounts = new Map<string, number>();
+      let hasDouble = false;
+      for (const m of pMatches) {
+        const a = m.participantA?.entry_id;
+        const b = m.participantB?.entry_id;
+        if (!a || !b) continue;
+        const key = a < b ? `${a}|${b}` : `${b}|${a}`;
+        const next = (pairCounts.get(key) ?? 0) + 1;
+        pairCounts.set(key, next);
+        if (next >= 2) {
+          hasDouble = true;
+          break;
+        }
+      }
+      if (hasDouble) map[p.id] = 2;
+    }
+    return map;
+  }, [pools, matches]);
+
+  const defaultRrLegsByPoolId = useMemo(() => {
+    const map: Record<string, 1 | 2> = {};
+    for (const ev of events) {
+      const evPools = pools
+        .filter((p) => p.event_id === ev.id)
+        .sort((a, b) => a.display_order - b.display_order);
+      if (evPools.length === 0) continue;
+      const sizes = evPools.map(
+        (p) => poolEntries.filter((pe) => pe.pool_id === p.id).length
+      );
+      const defaults = resolveDefaultPoolRrLegs(sizes);
+      evPools.forEach((p, idx) => {
+        map[p.id] = defaults[idx] ?? 1;
+      });
+    }
+    return map;
+  }, [events, pools, poolEntries]);
+
+  const getPoolRrLegs = (poolId: string): 1 | 2 =>
+    poolRrLegs[poolId] ?? inferredPoolLegs[poolId] ?? defaultRrLegsByPoolId[poolId] ?? 1;
+
+  const setSinglePoolRrLegs = (poolId: string, eventId: string, legs: 1 | 2) => {
+    setPoolRrLegs((prev) => {
+      const next = { ...prev, [poolId]: legs };
+      if (rrStorageKey) {
+        try {
+          localStorage.setItem(rrStorageKey, JSON.stringify(next));
+        } catch {
+          // ignore storage errors
+        }
+      }
+      return next;
+    });
+    if (matches.some((m) => m.event_id === eventId)) {
+      setDirtyMatchEventIds((prev) => ({ ...prev, [eventId]: true }));
+    }
+  };
 
   if (!activeTournament) return null;
 
@@ -202,9 +235,33 @@ export const DrawsAndScheduleTab: React.FC = () => {
     return { ok: true, clearedPools: oldPoolIds.length, clearedMatches: oldMatchIds.length };
   };
 
-  const generateDrawsForTargetEvents = async (
-    targetEvents: typeof events,
-    switchToAllView = false
+  const clearMatchesOnlyForEventIds = async (
+    targetIds: string[]
+  ): Promise<{ ok: true; clearedMatches: number } | { ok: false; error: string }> => {
+    const { data: dbMatches } = await supabase
+      .from('matches')
+      .select('id')
+      .in('event_id', targetIds);
+    const oldMatchIds = ((dbMatches as Array<{ id: string }>) ?? []).map((m) => m.id);
+
+    if (oldMatchIds.length > 0) {
+      await deleteMatchDependents(oldMatchIds);
+    }
+
+    const { error: delMatchesErr } = await supabase
+      .from('matches')
+      .delete()
+      .in('event_id', targetIds);
+    if (delMatchesErr) {
+      return { ok: false, error: `Unable to clear previous matches: ${delMatchesErr.message}` };
+    }
+    return { ok: true, clearedMatches: oldMatchIds.length };
+  };
+
+  // Step 1: Generate pools & assign entries ONLY (matches are generated separately in Step 2)
+  const handleGeneratePools = async (
+    targetEvents: typeof events = displayedEvents,
+    poolCountOverrideByEvent?: Record<string, number>
   ) => {
     if (targetEvents.length === 0) return;
 
@@ -214,9 +271,7 @@ export const DrawsAndScheduleTab: React.FC = () => {
     const skippedCount = targetEvents.length - readyEvents.length;
 
     if (readyEvents.length === 0) {
-      setNotice(
-        'Need at least 2 approved entries in an event to generate pools and brackets.'
-      );
+      setNotice('Need at least 2 approved entries in an event to generate pools.');
       return;
     }
 
@@ -232,23 +287,24 @@ export const DrawsAndScheduleTab: React.FC = () => {
         return;
       }
 
-      let nextMatchNum =
-        matches
-          .filter((m) => !targetIds.includes(m.event_id))
-          .reduce((max, m) => Math.max(max, m.match_number), 0) + 1;
-
       let totalPoolsCreated = 0;
-      let totalMatchesCreated = 0;
+      const nextPoolRrDefaults: Record<string, 1 | 2> = {};
 
       for (const ev of readyEvents) {
         const evEntries = entries.filter(
           (e) => e.event_id === ev.id && e.status === 'Approved'
         );
-        const autoPlan = computeAutoPoolPlan(evEntries.length);
-        const poolPlan = buildAutoPoolsForEntries(evEntries);
-        const createdPools: string[] = [];
+        const requestedCount = poolCountOverrideByEvent?.[ev.id];
+        const poolPlan =
+          typeof requestedCount === 'number' && requestedCount >= 1
+            ? buildPoolsForEntries(evEntries, undefined, requestedCount)
+            : buildAutoPoolsForEntries(evEntries);
+        const defaultLegsForPlan = resolveDefaultPoolRrLegs(
+          poolPlan.map((plan) => plan.entries.length)
+        );
 
-        for (const p of poolPlan) {
+        for (let pIdx = 0; pIdx < poolPlan.length; pIdx++) {
+          const p = poolPlan[pIdx];
           const { data: poolRow, error: poolErr } = await supabase
             .from('pools')
             .insert({
@@ -262,13 +318,15 @@ export const DrawsAndScheduleTab: React.FC = () => {
 
           if (poolErr || !poolRow?.id) {
             await clearDrawsForEventIds(targetIds);
-            setNotice(`Failed to create ${p.poolName} for ${ev.label}: ${poolErr?.message ?? 'Unknown error'}`);
+            setNotice(
+              `Failed to create ${p.poolName} for ${ev.label}: ${poolErr?.message ?? 'Unknown error'}`
+            );
             setBusy(false);
             return;
           }
 
-          createdPools.push(poolRow.id);
           totalPoolsCreated++;
+          nextPoolRrDefaults[poolRow.id] = defaultLegsForPlan[pIdx] ?? 1;
 
           const peRows = p.entries.map((ent, idx) => ({
             tournament_id: activeTournament.id,
@@ -287,27 +345,192 @@ export const DrawsAndScheduleTab: React.FC = () => {
           }
         }
 
+        await supabase.from('events').update({ status: 'Setup' }).eq('id', ev.id);
+      }
+
+      const removedPoolIds = new Set(
+        pools.filter((p) => targetIds.includes(p.event_id)).map((p) => p.id)
+      );
+      setPoolRrLegs((prev) => {
+        const next: Record<string, 1 | 2> = {};
+        Object.entries(prev).forEach(([k, v]) => {
+          if (!removedPoolIds.has(k)) next[k] = v;
+        });
+        Object.assign(next, nextPoolRrDefaults);
+        if (rrStorageKey) {
+          try {
+            localStorage.setItem(rrStorageKey, JSON.stringify(next));
+          } catch {
+            // ignore storage errors
+          }
+        }
+        return next;
+      });
+
+      setDirtyMatchEventIds((prev) => {
+        const next = { ...prev };
+        for (const id of targetIds) delete next[id];
+        return next;
+      });
+
+      await logActivity({
+        tournamentId: activeTournament.id,
+        actorUserId: profile?.id,
+        action: 'GENERATE_POOLS',
+        entityType: 'events',
+        entityId: readyEvents.length === 1 ? readyEvents[0].id : activeTournament.id,
+        newData: {
+          events: readyEvents.map((e) => e.label),
+          pools: totalPoolsCreated,
+        },
+      });
+
+      const skipText =
+        skippedCount > 0 ? ` (${skippedCount} event with <2 entries skipped)` : '';
+      setNotice(
+        `Generated ${totalPoolsCreated} pool(s) across ${readyEvents.length} event(s). Adjust pool assignments or Single/Double RR, then generate matches.${skipText}`
+      );
+      await refreshActiveTournament();
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : 'Unable to generate pools.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  // Step 2: Generate matches from existing pools using each pool's Single RR (1x) or Double RR (2x) setting
+  const handleGenerateMatches = async (targetEvents: typeof events = displayedEvents) => {
+    const eventsWithPools = targetEvents.filter((ev) =>
+      pools.some((p) => p.event_id === ev.id)
+    );
+    if (eventsWithPools.length === 0) {
+      setNotice('Generate pools first before generating matches.');
+      return;
+    }
+
+    setBusy(true);
+    setNotice(null);
+
+    try {
+      const targetIds = eventsWithPools.map((e) => e.id);
+      const cleared = await clearMatchesOnlyForEventIds(targetIds);
+      if (!cleared.ok) {
+        setNotice(cleared.error);
+        setBusy(false);
+        return;
+      }
+
+      const entryById = new Map<string, HydratedEntry>(entries.map((e) => [e.id, e]));
+
+      let nextMatchNum =
+        matches
+          .filter((m) => !targetIds.includes(m.event_id))
+          .reduce((max, m) => Math.max(max, m.match_number), 0) + 1;
+
+      let totalMatchesCreated = 0;
+      const bo5Cache = new Map<string, string>();
+
+      const resolveBestOf5FormatId = async (ev: (typeof eventsWithPools)[number]): Promise<string | null> => {
+        if (ev.match_format?.best_of === 5) return ev.match_format.id;
+        const baseType = ev.match_format?.scoring_type ?? 'Side-out';
+        const baseTarget = ev.match_format?.target_score ?? 11;
+        const baseWinBy = ev.match_format?.win_by ?? 2;
+        const baseCap = ev.match_format?.score_cap ?? 15;
+        const key = `${baseType}|${baseTarget}|${baseWinBy}|${baseCap}`;
+        if (bo5Cache.has(key)) return bo5Cache.get(key)!;
+
+        const existingExact = matchFormats.find(
+          (f) =>
+            f.best_of === 5 &&
+            f.scoring_type === baseType &&
+            f.target_score === baseTarget &&
+            f.win_by === baseWinBy
+        );
+        if (existingExact) {
+          bo5Cache.set(key, existingExact.id);
+          return existingExact.id;
+        }
+
+        const existingAnyBo5 = matchFormats.find((f) => f.best_of === 5);
+        if (existingAnyBo5 && !ev.match_format) {
+          bo5Cache.set(key, existingAnyBo5.id);
+          return existingAnyBo5.id;
+        }
+
+        const { data: createdFmt } = await supabase
+          .from('match_formats')
+          .insert({
+            tournament_id: activeTournament.id,
+            name: `${baseType} to ${baseTarget} (Best of 5)`,
+            scoring_type: baseType,
+            target_score: baseTarget,
+            win_by: baseWinBy,
+            score_cap: baseCap,
+            best_of: 5,
+          })
+          .select('id')
+          .single();
+
+        if (createdFmt?.id) {
+          bo5Cache.set(key, createdFmt.id);
+          return createdFmt.id;
+        }
+        return ev.match_format_id ?? null;
+      };
+
+      for (const ev of eventsWithPools) {
+        const evPools = pools
+          .filter((p) => p.event_id === ev.id)
+          .sort((a, b) => a.display_order - b.display_order);
+
+        const poolPlans = evPools.map((p) => {
+          const peList = poolEntries
+            .filter((pe) => pe.pool_id === p.id)
+            .sort((a, b) => a.position - b.position)
+            .map((pe) => entryById.get(pe.entry_id))
+            .filter((ent): ent is HydratedEntry => Boolean(ent));
+          return {
+            poolName: p.name,
+            displayOrder: p.display_order,
+            entries: peList,
+          };
+        });
+
+        const totalPoolEntries = poolPlans.reduce((sum, p) => sum + p.entries.length, 0);
+        if (totalPoolEntries < 2) continue;
+
+        const qualifiersPerPool =
+          evPools.length === 1
+            ? Math.min(totalPoolEntries, totalPoolEntries >= 4 ? 4 : 2)
+            : Math.max(1, Math.ceil(Math.min(4, totalPoolEntries) / evPools.length));
+        const legsPerPool = evPools.map((p) => getPoolRrLegs(p.id));
+
         const specs = buildDrawMatches(
-          poolPlan,
-          autoPlan.qualifiersPerPool,
+          poolPlans,
+          qualifiersPerPool,
           ev.has_bronze_match,
           nextMatchNum,
-          doubleRoundRobin ? 2 : 1
+          legsPerPool
         );
         nextMatchNum += specs.length;
 
         const tempToRealMatchId = new Map<string, string>();
         for (const spec of specs) {
+          const realPoolId = spec.poolIndex !== null ? evPools[spec.poolIndex]?.id ?? null : null;
+          const matchFormatId =
+            spec.recommendedBestOf === 5
+              ? await resolveBestOf5FormatId(ev)
+              : (ev.match_format_id ?? null);
           const { data: matchRow, error: matchErr } = await supabase
             .from('matches')
             .insert({
               tournament_id: activeTournament.id,
               event_id: ev.id,
-              pool_id: spec.poolIndex !== null ? createdPools[spec.poolIndex] ?? null : null,
+              pool_id: realPoolId,
               stage: spec.stage,
               round_number: spec.roundNumber,
               match_number: spec.matchNumber,
-              match_format_id: ev.match_format_id ?? null,
+              match_format_id: matchFormatId,
               status: 'Upcoming',
               version: 1,
             })
@@ -315,8 +538,10 @@ export const DrawsAndScheduleTab: React.FC = () => {
             .single();
 
           if (matchErr || !matchRow?.id) {
-            await clearDrawsForEventIds(targetIds);
-            setNotice(`Failed to create match #${spec.matchNumber}: ${matchErr?.message ?? 'Unknown error'}`);
+            await clearMatchesOnlyForEventIds(targetIds);
+            setNotice(
+              `Failed to create match #${spec.matchNumber}: ${matchErr?.message ?? 'Unknown error'}`
+            );
             setBusy(false);
             return;
           }
@@ -337,7 +562,7 @@ export const DrawsAndScheduleTab: React.FC = () => {
             source_type: item.s.sourceType,
             source_pool_id:
               item.s.sourcePoolIndex !== undefined
-                ? createdPools[item.s.sourcePoolIndex] ?? null
+                ? evPools[item.s.sourcePoolIndex]?.id ?? null
                 : null,
             source_rank: item.s.sourceRank ?? null,
             source_match_id: item.s.sourceMatchTempId
@@ -347,7 +572,7 @@ export const DrawsAndScheduleTab: React.FC = () => {
 
           const { error: mpErr } = await supabase.from('match_participants').insert(partRows);
           if (mpErr) {
-            await clearDrawsForEventIds(targetIds);
+            await clearMatchesOnlyForEventIds(targetIds);
             setNotice(`Failed to link participants for match #${spec.matchNumber}: ${mpErr.message}`);
             setBusy(false);
             return;
@@ -357,59 +582,60 @@ export const DrawsAndScheduleTab: React.FC = () => {
         await supabase.from('events').update({ status: 'Draw Ready' }).eq('id', ev.id);
       }
 
-      if (switchToAllView) {
-        setSelectedEventId('all');
-      }
+      setDirtyMatchEventIds((prev) => {
+        const next = { ...prev };
+        targetIds.forEach((id) => delete next[id]);
+        return next;
+      });
 
       await logActivity({
         tournamentId: activeTournament.id,
         actorUserId: profile?.id,
-        action: readyEvents.length > 1 ? 'GENERATE_ALL_DRAWS' : 'GENERATE_DRAW',
+        action: eventsWithPools.length > 1 ? 'GENERATE_ALL_MATCHES' : 'GENERATE_MATCHES',
         entityType: 'events',
-        entityId: readyEvents.length === 1 ? readyEvents[0].id : activeTournament.id,
+        entityId: eventsWithPools.length === 1 ? eventsWithPools[0].id : activeTournament.id,
         newData: {
-          events: readyEvents.map((e) => e.label),
-          pools: totalPoolsCreated,
+          events: eventsWithPools.map((e) => e.label),
           matches: totalMatchesCreated,
-          round_robin_mode: doubleRoundRobin ? 'Double Round Robin (2x)' : 'Single Round Robin (1x)',
         },
       });
 
-      const rrLabel = doubleRoundRobin
-        ? 'Double RR — 2× per opponent'
-        : 'Single RR — 1× per opponent';
-      const skipText =
-        skippedCount > 0 ? ` Skipped ${skippedCount} event(s) with fewer than 2 entries.` : '';
       setNotice(
-        readyEvents.length === 1
-          ? `Generated ${computeAutoPoolPlan(
-              entries.filter((e) => e.event_id === readyEvents[0].id && e.status === 'Approved')
-                .length
-            ).description} — ${totalMatchesCreated} matches (${rrLabel}) for ${readyEvents[0].label}.`
-          : `Generated ${totalPoolsCreated} pool(s) and ${totalMatchesCreated} matches across ${readyEvents.length} category/division event(s) (${rrLabel}).${skipText}`
+        `Generated ${totalMatchesCreated} match(es) across ${eventsWithPools.length} event(s) using each pool's RR setting.`
       );
       await refreshActiveTournament();
     } catch (err) {
-      setNotice(err instanceof Error ? err.message : 'Unable to generate pools and brackets.');
+      setNotice(err instanceof Error ? err.message : 'Unable to generate matches.');
     } finally {
       setBusy(false);
     }
   };
 
-  const handleGenerateDraws = async () => {
-    if (isAllEvents) {
-      await generateDrawsForTargetEvents(events, true);
-    } else if (activeEvent) {
-      await generateDrawsForTargetEvents([activeEvent], false);
+  const handleMoveEntryPool = async (
+    poolEntryId: string,
+    newPoolId: string,
+    eventId: string,
+    currentPoolId: string
+  ) => {
+    setOpenMoveMenuId(null);
+    if (newPoolId === currentPoolId) return;
+
+    setMovingEntryId(poolEntryId);
+    const nextPos = poolEntries.filter((pe) => pe.pool_id === newPoolId).length + 1;
+    const { error } = await supabase
+      .from('pool_entries')
+      .update({ pool_id: newPoolId, position: nextPos })
+      .eq('id', poolEntryId);
+
+    setMovingEntryId(null);
+    if (error) {
+      setNotice(`Could not move entry to selected pool: ${error.message}`);
+      return;
     }
-  };
 
-  const handleGenerateAllEvents = async () => {
-    await generateDrawsForTargetEvents(events, true);
-  };
-
-  const handleMoveEntryPool = async (poolEntryId: string, newPoolId: string) => {
-    await supabase.from('pool_entries').update({ pool_id: newPoolId }).eq('id', poolEntryId);
+    if (matches.some((m) => m.event_id === eventId)) {
+      setDirtyMatchEventIds((prev) => ({ ...prev, [eventId]: true }));
+    }
     await refreshActiveTournament();
   };
 
@@ -500,375 +726,10 @@ export const DrawsAndScheduleTab: React.FC = () => {
     }
   };
 
-  const handleAutoSchedule = async () => {
-    if (!settings) {
-      setNotice('Save tournament operating hours in Setup before generating a schedule.');
-      return;
-    }
-    if (activeCourts.length === 0 || matches.length === 0) {
-      setNotice('Ensure at least one active court and generated matches exist.');
-      return;
-    }
-    setBusy(true);
-
-    const awardCfg = readAwardingTimeConfig(
-      activeTournament.id,
-      activeTournament.end_date || activeTournament.start_date,
-      activeScheduleVersion?.generation_settings,
-      settings.awarding_minutes
-    );
-
-    const nextVerNum = (activeScheduleVersion?.version_number ?? 0) + 1;
-    const { data: svRow, error: svErr } = await supabase
-      .from('schedule_versions')
-      .insert({
-        tournament_id: activeTournament.id,
-        version_number: nextVerNum,
-        status: 'Draft',
-        generation_settings: {
-          max_wait_minutes: settings.max_wait_minutes,
-          min_rest_minutes: settings.min_rest_minutes,
-          court_transfer_minutes: settings.court_transfer_minutes,
-          awarding_use_specific_time: awardCfg.useSpecificTime,
-          awarding_date: awardCfg.awardingDate,
-          awarding_time: awardCfg.awardingTime,
-          awarding_slots: awardCfg.slots,
-        },
-      })
-      .select('*')
-      .single();
-
-    if (svErr || !svRow) {
-      setNotice(`Unable to create schedule version: ${svErr?.message ?? 'Unknown error'}`);
-      setBusy(false);
-      return;
-    }
-
-    const { items, blocks, flaggedCount } = generateAutomatedSchedule({
-      tournament: activeTournament,
-      settings,
-      courts: activeCourts,
-      events,
-      matches,
-      scheduleVersionId: svRow.id,
-      awardingSpecificTime: awardCfg.useSpecificTime ? awardCfg.awardingTime : null,
-      awardingDate: awardCfg.awardingDate,
-      awardingSlots: awardCfg.useSpecificTime ? awardCfg.slots : null,
-    });
-
-    if (items.length > 0) {
-      const { error: siErr } = await supabase
-        .from('schedule_items')
-        .insert(items.map((it) => ({ ...it, tournament_id: activeTournament.id })));
-      if (siErr) {
-        setNotice(`Failed to save schedule items: ${siErr.message}`);
-        setBusy(false);
-        return;
-      }
-      for (const it of items) {
-        await supabase.from('matches').update({ court_id: it.court_id }).eq('id', it.match_id);
-      }
-    }
-    if (blocks.length > 0) {
-      const { error: sbErr } = await supabase
-        .from('schedule_blocks')
-        .insert(blocks.map((b) => ({ ...b, tournament_id: activeTournament.id })));
-      if (sbErr) {
-        setNotice(`Failed to save schedule blocks: ${sbErr.message}`);
-        setBusy(false);
-        return;
-      }
-    }
-
-    await logActivity({
-      tournamentId: activeTournament.id,
-      actorUserId: profile?.id,
-      action: 'AUTO_SCHEDULE_GENERATED',
-      entityType: 'schedule_versions',
-      entityId: svRow.id,
-      newData: { version: nextVerNum, items: items.length, flagged: flaggedCount },
-    });
-
-    setNotice(
-      `Generated Schedule v${nextVerNum} (${items.length} matches). ${flaggedCount} match(es) flagged for wait/hour review.`
-    );
-    setBusy(false);
-    await refreshActiveTournament();
-  };
-
-  const handlePublishSchedule = async () => {
-    if (!activeScheduleVersion) return;
-    await supabase
-      .from('schedule_versions')
-      .update({ status: 'Superseded' })
-      .eq('tournament_id', activeTournament.id)
-      .eq('status', 'Published');
-
-    await supabase
-      .from('schedule_versions')
-      .update({
-        status: 'Published',
-        verified_by: profile?.id ?? null,
-        verified_at: new Date().toISOString(),
-        published_at: new Date().toISOString(),
-      })
-      .eq('id', activeScheduleVersion.id);
-
-    setNotice(`Schedule v${activeScheduleVersion.version_number} verified and published!`);
-    await refreshActiveTournament();
-  };
-
-  const handleDropMatchOnSlot = async (courtId: string, slotStart: Date) => {
-    if (!dragMatchId || !settings) return;
-    const item = scheduleItems.find((i) => i.match_id === dragMatchId);
-    if (!item) return;
-
-    const durMs =
-      new Date(item.planned_end_at).getTime() - new Date(item.planned_start_at).getTime();
-    const newStart = slotStart.toISOString();
-    const newEnd = new Date(slotStart.getTime() + durMs).toISOString();
-
-    const candidate: ScheduleItem = {
-      ...item,
-      court_id: courtId,
-      planned_start_at: newStart,
-      planned_end_at: newEnd,
-      estimated_start_at: newStart,
-      estimated_end_at: newEnd,
-    };
-
-    const flags = detectScheduleFlags(
-      candidate,
-      scheduleItems,
-      matches,
-      activeTournament,
-      settings
-    );
-
-    await supabase
-      .from('schedule_items')
-      .update({
-        court_id: courtId,
-        planned_start_at: newStart,
-        planned_end_at: newEnd,
-        estimated_start_at: newStart,
-        estimated_end_at: newEnd,
-        rule_flags: flags,
-      })
-      .eq('id', item.id);
-
-    await supabase.from('matches').update({ court_id: courtId }).eq('id', item.match_id);
-    setDragMatchId(null);
-    if (flags.length > 0) {
-      setNotice(`Moved match with rule warnings: ${flags.join(', ')}`);
-    }
-    await refreshActiveTournament();
-  };
-
-  const openScheduleEdit = (item: ScheduleItem) => {
-    setEditingItem(item);
-    setEditCourtId(item.court_id);
-    setEditStartTime(new Date(item.planned_start_at).toTimeString().slice(0, 5));
-    setEditOverrideReason(item.override_reason ?? '');
-    setEditLocked(item.is_locked);
-  };
-
-  const saveScheduleEdit = async () => {
-    if (!editingItem || !settings) return;
-    const baseDate = activeTournament.start_date || new Date().toISOString().slice(0, 10);
-    const [hh, mm] = editStartTime.split(':').map((n) => parseInt(n, 10));
-    const startD = new Date(`${baseDate}T00:00:00`);
-    startD.setHours(hh || 8, mm || 0, 0, 0);
-    const durMs =
-      new Date(editingItem.planned_end_at).getTime() -
-      new Date(editingItem.planned_start_at).getTime();
-    const endD = new Date(startD.getTime() + durMs);
-
-    const candidate: ScheduleItem = {
-      ...editingItem,
-      court_id: editCourtId,
-      planned_start_at: startD.toISOString(),
-      planned_end_at: endD.toISOString(),
-    };
-    const flags = detectScheduleFlags(
-      candidate,
-      scheduleItems,
-      matches,
-      activeTournament,
-      settings
-    );
-
-    await supabase
-      .from('schedule_items')
-      .update({
-        court_id: editCourtId,
-        planned_start_at: startD.toISOString(),
-        planned_end_at: endD.toISOString(),
-        estimated_start_at: startD.toISOString(),
-        estimated_end_at: endD.toISOString(),
-        is_locked: editLocked,
-        rule_flags: flags,
-        override_reason: editOverrideReason.trim() || null,
-        overridden_by: editOverrideReason.trim() ? profile?.id ?? null : null,
-      })
-      .eq('id', editingItem.id);
-
-    await supabase.from('matches').update({ court_id: editCourtId }).eq('id', editingItem.match_id);
-    setEditingItem(null);
-    await refreshActiveTournament();
-  };
-
-  const openNewAwardModal = () => {
-    const awardCount = scheduleBlocks.filter((b) => b.block_type === 'Awarding').length;
-    const awardCfg = readAwardingTimeConfig(
-      activeTournament.id,
-      activeTournament.end_date || activeTournament.start_date,
-      activeScheduleVersion?.generation_settings,
-      settings?.awarding_minutes ?? 15
-    );
-    setAwardModal({
-      label:
-        awardCount === 0
-          ? 'Tournament Grand Awarding Ceremony'
-          : `Awarding Ceremony ${awardCount + 1}`,
-      date: awardCfg.awardingDate || activeTournament.end_date || activeTournament.start_date,
-      time: awardCfg.awardingTime || '17:00',
-      durationMin: settings?.awarding_minutes ?? 15,
-      courtId: activeCourts[0]?.id ?? courts[0]?.id ?? '',
-      eventId: '',
-    });
-  };
-
-  const openEditAwardModal = (block: ScheduleBlock) => {
-    const st = new Date(block.starts_at);
-    const en = new Date(block.ends_at);
-    const durMin = Math.max(5, Math.round((en.getTime() - st.getTime()) / 60_000));
-    const localDate = [
-      st.getFullYear(),
-      String(st.getMonth() + 1).padStart(2, '0'),
-      String(st.getDate()).padStart(2, '0'),
-    ].join('-');
-    const localTime = st.toTimeString().slice(0, 5);
-    setAwardModal({
-      id: block.id,
-      label: block.label || 'Awarding Ceremony',
-      date: localDate,
-      time: localTime,
-      durationMin: durMin,
-      courtId: block.court_id ?? activeCourts[0]?.id ?? '',
-      eventId: block.event_id ?? '',
-    });
-  };
-
-  const syncAwardSlotsFromVersion = async (versionId: string) => {
-    const { data: latestBlocks } = await supabase
-      .from('schedule_blocks')
-      .select('*')
-      .eq('schedule_version_id', versionId)
-      .eq('block_type', 'Awarding');
-    const typedBlocks = (latestBlocks as ScheduleBlock[]) ?? [];
-    const fallbackDate = activeTournament.end_date || activeTournament.start_date;
-    const slots = scheduleBlocksToAwardingSlots(
-      typedBlocks,
-      fallbackDate,
-      settings?.awarding_minutes ?? 15
-    );
-    const hasSpecific = slots.length > 0;
-    if (hasSpecific) {
-      await supabase
-        .from('schedule_versions')
-        .update({
-          generation_settings: {
-            ...(activeScheduleVersion?.generation_settings || {}),
-            awarding_use_specific_time: true,
-            awarding_date: slots[0].date,
-            awarding_time: slots[0].time,
-            awarding_slots: slots,
-          },
-        })
-        .eq('id', versionId);
-
-      saveAwardingTimeConfig(activeTournament.id, {
-        useSpecificTime: true,
-        awardingDate: slots[0].date,
-        awardingTime: slots[0].time,
-        slots,
-      });
-    }
-  };
-
-  const saveAwardBlock = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!awardModal) return;
-
-    let versionId = activeScheduleVersion?.id;
-    if (!versionId) {
-      const { data: svRow } = await supabase
-        .from('schedule_versions')
-        .insert({
-          tournament_id: activeTournament.id,
-          version_number: 1,
-          status: 'Draft',
-          generation_settings: {
-            awarding_use_specific_time: true,
-            awarding_date: awardModal.date,
-            awarding_time: awardModal.time,
-          },
-        })
-        .select('id')
-        .single();
-      versionId = svRow?.id;
-    }
-    if (!versionId) return;
-
-    const startsAt = parseTimeOnDate(awardModal.date, awardModal.time);
-    const endsAt = new Date(startsAt.getTime() + (awardModal.durationMin || 15) * 60_000);
-
-    if (awardModal.id) {
-      await supabase
-        .from('schedule_blocks')
-        .update({
-          label: awardModal.label.trim() || 'Awarding Ceremony',
-          court_id: awardModal.courtId || null,
-          event_id: awardModal.eventId || null,
-          starts_at: startsAt.toISOString(),
-          ends_at: endsAt.toISOString(),
-        })
-        .eq('id', awardModal.id);
-    } else {
-      await supabase.from('schedule_blocks').insert({
-        tournament_id: activeTournament.id,
-        schedule_version_id: versionId,
-        block_type: 'Awarding',
-        label: awardModal.label.trim() || 'Awarding Ceremony',
-        court_id: awardModal.courtId || null,
-        event_id: awardModal.eventId || null,
-        starts_at: startsAt.toISOString(),
-        ends_at: endsAt.toISOString(),
-      });
-    }
-
-    await syncAwardSlotsFromVersion(versionId);
-    setNotice(`Awarding saved for ${awardModal.date} at ${awardModal.time}.`);
-    setAwardModal(null);
-    await refreshActiveTournament();
-  };
-
-  const deleteAwardBlock = async (id: string) => {
-    await supabase.from('schedule_blocks').delete().eq('id', id);
-    if (activeScheduleVersion?.id) {
-      await syncAwardSlotsFromVersion(activeScheduleVersion.id);
-    }
-    setAwardModal(null);
-    await refreshActiveTournament();
-  };
-
-  const matchMap = new Map<string, HydratedMatch>(matches.map((m) => [m.id, m]));
-
   return (
-    <div className="space-y-6">
+    <div className="space-y-4">
       {notice && (
-        <div className="no-print rounded-[18px] bg-[#127475] px-5 py-3.5 text-sm font-semibold text-white flex justify-between items-center">
+        <div className="no-print rounded-[16px] bg-[#127475] px-4 py-2.5 text-xs font-semibold text-white flex justify-between items-center">
           <span>{notice}</span>
           <button
             type="button"
@@ -880,137 +741,122 @@ export const DrawsAndScheduleTab: React.FC = () => {
         </div>
       )}
 
-      {/* Section 1: Lineup & Pool Generation */}
-      <section className="no-print rounded-[28px] bg-white p-7 border border-[#CBE9D3] space-y-6">
-        <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
-          <div>
-            <div className="label-caps text-[#127475]">Bracket Engine</div>
-            <h2 className="font-display text-3xl font-semibold tracking-[-0.04em] mt-1">
-              Lineups, <span className="font-serif-accent">pools</span> &amp; playoff brackets
-            </h2>
-            <p className="text-xs text-[#565A70] mt-1">
-              {isAllEvents
-                ? `Showing all ${events.length} category/division events. Pools and qualifiers balance automatically per event.`
-                : activeEvent && eventEntries.length >= 2
-                  ? `Auto-plan for ${eventEntries.length} entries: ${
-                      computeAutoPoolPlan(eventEntries.length).description
-                    }.`
-                  : 'Pools and qualifiers automatically balance fairly based on approved entries.'}
-            </p>
-          </div>
-          <div className="flex flex-wrap items-center gap-3">
-            <select
-              value={isAllEvents ? 'all' : activeEvent?.id ?? ''}
-              onChange={(e) => setSelectedEventId(e.target.value)}
-              className="h-10 rounded-full border border-[#CBE9D3] px-4 text-xs font-semibold bg-white"
-            >
-              {events.length > 1 && (
-                <option value="all">
-                  All Categories &amp; Divisions ({events.length} events)
-                </option>
-              )}
-              {events.map((ev) => (
-                <option key={ev.id} value={ev.id}>
-                  {ev.label} ({entries.filter((x) => x.event_id === ev.id).length} entries)
-                </option>
-              ))}
-            </select>
-            <div className="inline-flex h-10 items-center rounded-full bg-[#E4FFE6] p-1 border border-[#CBE9D3]">
-              <button
-                type="button"
-                onClick={() => setDoubleRoundRobin(false)}
-                className={`h-8 rounded-full px-3.5 text-xs font-semibold cursor-pointer transition-colors ${
-                  !doubleRoundRobin ? 'bg-[#272838] text-[#E4FF1A]' : 'text-[#272838]'
-                }`}
-              >
-                Single RR (1×)
-              </button>
-              <button
-                type="button"
-                onClick={() => setDoubleRoundRobin(true)}
-                className={`h-8 rounded-full px-3.5 text-xs font-semibold cursor-pointer transition-colors ${
-                  doubleRoundRobin ? 'bg-[#272838] text-[#E4FF1A]' : 'text-[#272838]'
-                }`}
-              >
-                Double RR (2×)
-              </button>
+      {/* Section 1: Pools & Matches */}
+      <section className="no-print rounded-[20px] bg-white p-4 sm:p-5 border border-[#CBE9D3] space-y-4">
+        {(() => {
+          const hasPoolsInScope = displayedEvents.some((ev) =>
+            pools.some((p) => p.event_id === ev.id)
+          );
+          const hasMatchesInScope = displayedEvents.some((ev) =>
+            matches.some((m) => m.event_id === ev.id)
+          );
+          const approvedInScope = isAllEvents
+            ? entries.filter((e) => e.status === 'Approved').length
+            : eventEntries.length;
+
+          return (
+            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+              <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+                <h2 className="font-display text-xl sm:text-2xl font-semibold tracking-[-0.03em] text-[#272838]">
+                  Pools &amp; Brackets
+                </h2>
+                <span className="text-xs text-[#565A70] tabular-nums">
+                  {isAllEvents
+                    ? `${events.length} divisions · ${approvedInScope} entries`
+                    : activeEvent && approvedInScope >= 2
+                      ? `${approvedInScope} entries · ${computeAutoPoolPlan(approvedInScope).description}`
+                      : `${approvedInScope} entries`}
+                </span>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                {/* Scope selector (form dropdown silhouette) */}
+                <div className="relative">
+                  <select
+                    aria-label="Filter division"
+                    value={isAllEvents ? 'all' : activeEvent?.id ?? ''}
+                    onChange={(e) => setSelectedEventId(e.target.value)}
+                    className="h-9 appearance-none rounded-[10px] border border-[#CBE9D3] bg-white pl-3 pr-8 text-xs font-semibold text-[#272838] hover:border-[#127475] cursor-pointer"
+                  >
+                    {events.length > 1 && (
+                      <option value="all">All Divisions ({events.length})</option>
+                    )}
+                    {events.map((ev) => (
+                      <option key={ev.id} value={ev.id}>
+                        {ev.label} ({entries.filter((x) => x.event_id === ev.id).length})
+                      </option>
+                    ))}
+                  </select>
+                  <ChevronDown className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-[#565A70]" />
+                </div>
+
+                {/* Step 1: Generate Pools */}
+                <button
+                  type="button"
+                  disabled={busy || (!activeEvent && !isAllEvents)}
+                  onClick={() => handleGeneratePools(displayedEvents)}
+                  className={`inline-flex h-9 items-center gap-1.5 rounded-[10px] px-3.5 text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-45 ${
+                    !hasPoolsInScope
+                      ? 'bg-[#E4FF1A] text-[#272838]'
+                      : 'border border-[#272838] bg-white text-[#272838] hover:bg-[#E4FFE6]'
+                  }`}
+                >
+                  <Shuffle className="h-3.5 w-3.5" />
+                  1. Generate Pools
+                </button>
+
+                {/* Step 2: Generate Matches */}
+                <button
+                  type="button"
+                  disabled={busy || !hasPoolsInScope}
+                  onClick={() => handleGenerateMatches(displayedEvents)}
+                  className={`inline-flex h-9 items-center gap-1.5 rounded-[10px] px-3.5 text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-45 ${
+                    hasPoolsInScope
+                      ? 'bg-[#E4FF1A] text-[#272838]'
+                      : 'border border-[#CBE9D3] bg-[#F8FDF9] text-[#565A70]'
+                  }`}
+                >
+                  <Play className="h-3.5 w-3.5" />
+                  2. Generate Matches
+                </button>
+
+                {/* Secondary: Verify */}
+                {(hasPoolsInScope || hasMatchesInScope) && (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() =>
+                      isAllEvents || !activeEvent
+                        ? handleVerifyAllDraws()
+                        : handleVerifyEventDraw(activeEvent.id, activeEvent.label)
+                    }
+                    className="inline-flex h-9 items-center gap-1.5 rounded-[10px] bg-[#272838] px-3.5 text-xs font-semibold text-[#E4FFE6] whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-45"
+                  >
+                    <CheckCircle2 className="h-3.5 w-3.5 text-[#E4FF1A]" />
+                    Verify
+                  </button>
+                )}
+
+                {/* Tertiary Destructive: Clear */}
+                {(hasPoolsInScope || hasMatchesInScope) && (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => handleClearLineups(displayedEvents, isAllEvents)}
+                    className="inline-flex h-9 items-center gap-1.5 rounded-[10px] border border-[#FCA5A5] bg-white px-3 text-xs font-semibold text-[#B91C1C] hover:bg-[#FEF2F2] whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-45"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    Clear
+                  </button>
+                )}
+              </div>
             </div>
-            <button
-              type="button"
-              disabled={busy || (!activeEvent && !isAllEvents)}
-              onClick={handleGenerateDraws}
-              className="inline-flex h-10 items-center gap-2 rounded-full bg-[#E4FF1A] px-5 text-xs font-semibold text-[#272838] cursor-pointer disabled:opacity-50"
-            >
-              <Shuffle className="h-4 w-4" />
-              {isAllEvents ? 'Generate Pools & Brackets' : 'Generate Pools & Bracket'}
-            </button>
-            {events.length > 1 && !isAllEvents && (
-              <button
-                type="button"
-                disabled={busy}
-                onClick={handleGenerateAllEvents}
-                className="inline-flex h-10 items-center gap-2 rounded-full border border-[#272838] bg-white px-5 text-xs font-semibold text-[#272838] hover:bg-[#E4FFE6] cursor-pointer disabled:opacity-50"
-              >
-                <Sparkles className="h-4 w-4 text-[#127475]" />
-                Generate All Categories &amp; Divisions
-              </button>
-            )}
-            {displayedEvents.some(
-              (ev) =>
-                pools.some((p) => p.event_id === ev.id) ||
-                matches.some((m) => m.event_id === ev.id)
-            ) && (
-              <>
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={() =>
-                    isAllEvents || !activeEvent
-                      ? handleVerifyAllDraws()
-                      : handleVerifyEventDraw(activeEvent.id, activeEvent.label)
-                  }
-                  className="inline-flex h-10 items-center gap-2 rounded-full bg-[#272838] px-5 text-xs font-semibold text-[#E4FFE6] cursor-pointer disabled:opacity-50"
-                >
-                  <CheckCircle2 className="h-4 w-4 text-[#E4FF1A]" />
-                  {isAllEvents ? 'Verify All Lineups' : 'Verify Lineup'}
-                </button>
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={() => handleClearLineups(displayedEvents, isAllEvents)}
-                  className="inline-flex h-10 items-center gap-2 rounded-full border border-[#FCA5A5] bg-white px-5 text-xs font-semibold text-[#B91C1C] hover:bg-[#FEF2F2] cursor-pointer disabled:opacity-50"
-                >
-                  <Trash2 className="h-4 w-4" />
-                  {isAllEvents ? 'Clear All Lineups' : 'Clear Lineup'}
-                </button>
-              </>
-            )}
-          </div>
-        </div>
+          );
+        })()}
 
         {/* Rendered Pools & Playoff Brackets per displayed event */}
         {(() => {
           const entryMap = new Map(entries.map((e) => [e.id, e]));
-          const poolLookup = new Map(pools.map((p) => [p.id, p]));
-          const formatSideLabel = (part?: HydratedMatch['participantA']) => {
-            if (!part) return 'TBD';
-            if (part.entry?.label) return part.entry.label;
-            if (part.source_type === 'Pool Rank') {
-              const pName = part.source_pool_id
-                ? poolLookup.get(part.source_pool_id)?.name ?? 'Pool'
-                : 'Pool';
-              return `${pName} #${part.source_rank ?? '?'}`;
-            }
-            if (part.source_type === 'Winner of Match' && part.source_match_id) {
-              const sm = matchMap.get(part.source_match_id);
-              return sm ? `Winner #${sm.match_number}` : 'Match Winner';
-            }
-            if (part.source_type === 'Loser of Match' && part.source_match_id) {
-              const sm = matchMap.get(part.source_match_id);
-              return sm ? `Loser #${sm.match_number}` : 'Match Loser';
-            }
-            return 'TBD';
-          };
 
           const eventsWithDraws = displayedEvents.filter(
             (ev) =>
@@ -1028,46 +874,40 @@ export const DrawsAndScheduleTab: React.FC = () => {
             const hasAnyTournamentDraws = pools.length > 0 || matches.length > 0;
 
             return (
-              <div className="rounded-[24px] bg-[#E4FFE6]/55 p-8 text-center text-xs text-[#565A70] border border-[#CBE9D3] space-y-3">
+              <div className="rounded-[16px] bg-[#E4FFE6]/55 p-5 text-center text-xs text-[#565A70] border border-[#CBE9D3] space-y-2.5">
                 {hasAnyTournamentDraws ? (
                   <>
                     <p>
-                      No pools or brackets for the selected scope yet,{' '}
-                      <strong className="text-[#272838]">
-                        but {matches.length} match(es) and {pools.length} pool(s) currently exist in
-                        this tournament
-                      </strong>{' '}
+                      {matches.length} match(es) and {pools.length} pool(s) exist in{' '}
                       {otherEventsWithDraws.length > 0
-                        ? `across ${otherEventsWithDraws.length} other category/division event(s).`
-                        : '(unlinked or leftover matches from earlier draws).'}
+                        ? `${otherEventsWithDraws.length} other division(s).`
+                        : 'other events.'}
                     </p>
-                    <div className="flex flex-wrap items-center justify-center gap-2.5 pt-1">
+                    <div className="flex flex-wrap items-center justify-center gap-2">
                       {!isAllEvents && otherEventsWithDraws.length > 0 && (
                         <button
                           type="button"
                           onClick={() => setSelectedEventId('all')}
-                          className="inline-flex h-9 items-center gap-1.5 rounded-full bg-[#272838] px-4 text-xs font-semibold text-[#E4FF1A] cursor-pointer"
+                          className="inline-flex h-8 items-center rounded-[10px] bg-[#272838] px-3.5 text-xs font-semibold text-[#E4FF1A] cursor-pointer"
                         >
-                          Show All Categories &amp; Divisions
+                          Show All Divisions
                         </button>
                       )}
                       <button
                         type="button"
                         disabled={busy}
                         onClick={() => handleClearLineups(events, true)}
-                        className="inline-flex h-9 items-center gap-1.5 rounded-full border border-[#FCA5A5] bg-white px-4 text-xs font-semibold text-[#B91C1C] hover:bg-[#FEF2F2] cursor-pointer disabled:opacity-50"
+                        className="inline-flex h-8 items-center gap-1.5 rounded-[10px] border border-[#FCA5A5] bg-white px-3 text-xs font-semibold text-[#B91C1C] hover:bg-[#FEF2F2] cursor-pointer disabled:opacity-50"
                       >
                         <Trash2 className="h-3.5 w-3.5" />
-                        Clear All Tournament Matches &amp; Lineups
+                        Clear Tournament
                       </button>
                     </div>
                   </>
                 ) : (
                   <p>
-                    No pools or brackets generated yet for the selected scope. Ensure your events
-                    have at least 2 approved entries, then click{' '}
-                    <strong>Generate Pools &amp; Bracket</strong> or{' '}
-                    <strong>Generate All Categories &amp; Divisions</strong>.
+                    Run <strong>1. Generate Pools</strong> to balance teams into pools, then{' '}
+                    <strong>2. Generate Matches</strong>.
                   </p>
                 )}
               </div>
@@ -1075,48 +915,94 @@ export const DrawsAndScheduleTab: React.FC = () => {
           }
 
           return (
-            <div className="space-y-6">
+            <div className="space-y-3.5">
               {eventsWithDraws.map((ev) => {
-                const evPools = pools.filter((p) => p.event_id === ev.id);
+                const evPools = pools
+                  .filter((p) => p.event_id === ev.id)
+                  .sort((a, b) => a.display_order - b.display_order);
                 const evMatches = matches
                   .filter((m) => m.event_id === ev.id)
                   .sort((a, b) => a.match_number - b.match_number);
                 const rrMatches = evMatches.filter((m) => m.stage === 'Round Robin');
                 const playoffMatches = evMatches.filter((m) => m.stage !== 'Round Robin');
+                const isDirty = Boolean(dirtyMatchEventIds[ev.id]);
+                const approvedCount = entries.filter(
+                  (e) => e.event_id === ev.id && e.status === 'Approved'
+                ).length;
+                const maxPoolCount = Math.max(1, Math.min(8, approvedCount));
+                const poolCountOptions = Array.from(
+                  { length: maxPoolCount },
+                  (_, idx) => idx + 1
+                );
 
                 return (
                   <div
                     key={ev.id}
-                    className="rounded-[24px] border border-[#CBE9D3] p-5 bg-[#FFFFFF] space-y-5"
+                    className="rounded-[18px] border border-[#CBE9D3] p-3.5 sm:p-4 bg-[#FFFFFF] space-y-3"
                   >
-                    <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#CBE9D3] pb-3.5">
-                      <div className="flex items-center gap-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-[#CBE9D3] pb-2.5">
+                      <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-0.5 min-w-0">
                         <span
-                          className="inline-block h-3 w-3 rounded-full shrink-0"
+                          className="inline-block h-2.5 w-2.5 rounded-full shrink-0 self-center"
                           style={{ backgroundColor: ev.calendar_color }}
                         />
-                        <h3 className="font-display text-xl font-semibold tracking-[-0.02em]">
+                        <h3 className="font-display text-base sm:text-lg font-semibold tracking-[-0.02em] text-[#272838]">
                           {ev.label}
                         </h3>
-                        <span className="rounded-full bg-[#E4FFE6] px-3 py-0.5 text-[11px] font-semibold text-[#127475] border border-[#CBE9D3]">
-                          {evPools.length} pool(s) · {evMatches.length} matches
+                        <span className="text-xs text-[#565A70] tabular-nums">
+                          {evPools.length} {evPools.length === 1 ? 'pool' : 'pools'} ·{' '}
+                          {evMatches.length} matches · {ev.status}
                         </span>
                       </div>
-                      <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {approvedCount >= 2 && (
+                          <div className="relative">
+                            <select
+                              aria-label={`Pool count for ${ev.label}`}
+                              disabled={busy}
+                              value={evPools.length || 1}
+                              onChange={(e) => {
+                                const nextCount = Number(e.target.value);
+                                if (nextCount >= 1 && nextCount !== evPools.length) {
+                                  handleGeneratePools([ev], { [ev.id]: nextCount });
+                                }
+                              }}
+                              className="h-8 appearance-none rounded-[10px] border border-[#CBE9D3] bg-white pl-2.5 pr-7 text-xs font-semibold text-[#272838] hover:border-[#127475] cursor-pointer disabled:opacity-50"
+                            >
+                              {poolCountOptions.map((n) => (
+                                <option key={n} value={n}>
+                                  {n} {n === 1 ? 'Pool' : 'Pools'}
+                                </option>
+                              ))}
+                            </select>
+                            <ChevronDown className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 h-3 w-3 text-[#565A70]" />
+                          </div>
+                        )}
+                        {evPools.length > 0 && (evMatches.length === 0 || isDirty) && (
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => handleGenerateMatches([ev])}
+                            className="inline-flex h-8 items-center gap-1.5 rounded-[10px] bg-[#E4FF1A] px-3 text-xs font-semibold text-[#272838] whitespace-nowrap cursor-pointer disabled:opacity-50"
+                          >
+                            <Play className="h-3 w-3" />
+                            {evMatches.length === 0 ? 'Generate Matches' : 'Update Matches'}
+                          </button>
+                        )}
                         <button
                           type="button"
                           disabled={busy}
                           onClick={() => handleVerifyEventDraw(ev.id, ev.label)}
-                          className="inline-flex h-8 items-center gap-1.5 rounded-full bg-[#272838] px-4 text-[11px] font-semibold text-[#E4FF1A] cursor-pointer disabled:opacity-50"
+                          className="inline-flex h-8 items-center gap-1.5 rounded-[10px] bg-[#272838] px-3 text-xs font-semibold text-[#E4FF1A] whitespace-nowrap cursor-pointer disabled:opacity-50"
                         >
                           <CheckCircle2 className="h-3.5 w-3.5" />
-                          {ev.status === 'Verified' ? 'Verified' : 'Verify Lineup'}
+                          {ev.status === 'Verified' ? 'Verified' : 'Verify'}
                         </button>
                         <button
                           type="button"
                           disabled={busy}
                           onClick={() => handleClearLineups([ev])}
-                          className="inline-flex h-8 items-center gap-1.5 rounded-full border border-[#FCA5A5] bg-white px-3.5 text-[11px] font-semibold text-[#B91C1C] hover:bg-[#FEF2F2] cursor-pointer disabled:opacity-50"
+                          className="inline-flex h-8 items-center gap-1 rounded-[10px] border border-[#FCA5A5] bg-white px-2.5 text-xs font-semibold text-[#B91C1C] hover:bg-[#FEF2F2] whitespace-nowrap cursor-pointer disabled:opacity-50"
                         >
                           <Trash2 className="h-3.5 w-3.5" />
                           Clear
@@ -1124,49 +1010,138 @@ export const DrawsAndScheduleTab: React.FC = () => {
                       </div>
                     </div>
 
-                    {/* Pools */}
+                    {/* Pools with per-pool Single/Double RR toggle & interactive Move dropdown */}
                     {evPools.length > 0 && (
-                      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
                         {evPools.map((pool) => {
-                          const items = poolEntries.filter((pe) => pe.pool_id === pool.id);
+                          const items = poolEntries
+                            .filter((pe) => pe.pool_id === pool.id)
+                            .sort((a, b) => a.position - b.position);
+                          const rrLegs = getPoolRrLegs(pool.id);
                           return (
                             <div
                               key={pool.id}
-                              className="rounded-[20px] border border-[#CBE9D3] p-4 bg-[#E4FFE6] space-y-2.5"
+                              className="rounded-[14px] border border-[#CBE9D3] p-3 bg-[#E4FFE6]/60 space-y-2"
                             >
-                              <div className="flex items-center justify-between">
-                                <h4 className="font-display text-base font-semibold tracking-[-0.02em]">
-                                  {pool.name}
-                                </h4>
-                                <span className="rounded-full bg-white px-3 py-0.5 text-[11px] font-semibold text-[#127475] border border-[#CBE9D3]">
-                                  {pool.verified_at ? 'Verified' : 'Draft'}
-                                </span>
+                              <div className="flex items-center justify-between gap-2">
+                                <div className="flex items-baseline gap-2 min-w-0">
+                                  <h4 className="font-display text-sm font-semibold tracking-[-0.02em] text-[#272838]">
+                                    {pool.name}
+                                  </h4>
+                                  <span className="text-[11px] text-[#565A70] tabular-nums">
+                                    {items.length} · {pool.verified_at ? 'Verified' : 'Draft'}
+                                  </span>
+                                </div>
+                                {evPools.length === 1 && items.length === 2 ? (
+                                  <span className="text-[11px] font-semibold text-[#127475] shrink-0">
+                                    Best of 5
+                                  </span>
+                                ) : (
+                                  <div
+                                    role="group"
+                                    aria-label={`${pool.name} round robin format`}
+                                    className="inline-flex items-center rounded-[8px] border border-[#CBE9D3] bg-white p-0.5 shrink-0"
+                                  >
+                                    <button
+                                      type="button"
+                                      onClick={() => setSinglePoolRrLegs(pool.id, ev.id, 1)}
+                                      className={`px-2 py-0.5 rounded-[6px] text-[10px] font-semibold cursor-pointer transition-colors ${
+                                        rrLegs === 1
+                                          ? 'bg-[#272838] text-[#E4FF1A]'
+                                          : 'text-[#565A70] hover:text-[#272838]'
+                                      }`}
+                                    >
+                                      1× Single
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => setSinglePoolRrLegs(pool.id, ev.id, 2)}
+                                      className={`px-2 py-0.5 rounded-[6px] text-[10px] font-semibold cursor-pointer transition-colors ${
+                                        rrLegs === 2
+                                          ? 'bg-[#272838] text-[#E4FF1A]'
+                                          : 'text-[#565A70] hover:text-[#272838]'
+                                      }`}
+                                    >
+                                      2× Double
+                                    </button>
+                                  </div>
+                                )}
                               </div>
                               <div className="divide-y divide-[#CBE9D3] text-xs">
-                                {items.map((pe) => {
+                                {items.map((pe, peIdx) => {
                                   const ent = entryMap.get(pe.entry_id);
+                                  const isMenuOpen = openMoveMenuId === pe.id;
+                                  const isMoving = movingEntryId === pe.id;
                                   return (
                                     <div
                                       key={pe.id}
-                                      className="py-2 flex items-center justify-between gap-2"
+                                      className="py-1.5 flex items-center justify-between gap-2"
                                     >
-                                      <span className="font-semibold">
-                                        {ent?.label ?? pe.entry_id}
-                                      </span>
+                                      <div className="flex items-center gap-2 min-w-0">
+                                        <span className="font-mono-num text-[10px] text-[#565A70] w-4 shrink-0">
+                                          {peIdx + 1}.
+                                        </span>
+                                        <EntryPlayers
+                                          entry={ent}
+                                          fallback={pe.entry_id}
+                                          layout="stacked"
+                                          className="text-xs font-semibold min-w-0"
+                                        />
+                                      </div>
                                       {evPools.length > 1 && (
-                                        <select
-                                          value={pool.id}
-                                          onChange={(e) =>
-                                            handleMoveEntryPool(pe.id, e.target.value)
-                                          }
-                                          className="h-7 rounded-full border border-[#CBE9D3] bg-white px-2.5 text-[11px]"
-                                        >
-                                          {evPools.map((targetPool) => (
-                                            <option key={targetPool.id} value={targetPool.id}>
-                                              {targetPool.name}
-                                            </option>
-                                          ))}
-                                        </select>
+                                        <div className="relative shrink-0">
+                                          <button
+                                            type="button"
+                                            disabled={isMoving}
+                                            onClick={() =>
+                                              setOpenMoveMenuId((prev) =>
+                                                prev === pe.id ? null : pe.id
+                                              )
+                                            }
+                                            aria-expanded={isMenuOpen}
+                                            className="inline-flex h-7 items-center gap-1 rounded-[8px] border border-[#CBE9D3] bg-white px-2 text-[11px] font-semibold text-[#272838] hover:border-[#127475] cursor-pointer disabled:opacity-50"
+                                          >
+                                            <span>{isMoving ? 'Moving…' : pool.name}</span>
+                                            <ChevronDown className="h-3 w-3 text-[#565A70]" />
+                                          </button>
+                                          {isMenuOpen && (
+                                            <>
+                                              <div
+                                                className="fixed inset-0 z-20"
+                                                onClick={() => setOpenMoveMenuId(null)}
+                                              />
+                                              <div className="absolute right-0 top-full mt-1 z-30 min-w-[128px] rounded-[10px] border border-[#CBE9D3] bg-white p-1 shadow-lg">
+                                                {evPools.map((targetPool) => {
+                                                  const isCurrent = targetPool.id === pool.id;
+                                                  return (
+                                                    <button
+                                                      key={targetPool.id}
+                                                      type="button"
+                                                      onClick={() =>
+                                                        handleMoveEntryPool(
+                                                          pe.id,
+                                                          targetPool.id,
+                                                          ev.id,
+                                                          pool.id
+                                                        )
+                                                      }
+                                                      className={`flex w-full items-center justify-between gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-[11px] font-semibold cursor-pointer ${
+                                                        isCurrent
+                                                          ? 'bg-[#E4FFE6] text-[#127475]'
+                                                          : 'text-[#272838] hover:bg-[#F4FAF5]'
+                                                      }`}
+                                                    >
+                                                      <span>{targetPool.name}</span>
+                                                      {isCurrent && (
+                                                        <Check className="h-3 w-3 shrink-0" />
+                                                      )}
+                                                    </button>
+                                                  );
+                                                })}
+                                              </div>
+                                            </>
+                                          )}
+                                        </div>
                                       )}
                                     </div>
                                   );
@@ -1178,59 +1153,22 @@ export const DrawsAndScheduleTab: React.FC = () => {
                       </div>
                     )}
 
-                    {/* Round Robin & Playoff Bracket */}
-                    {evMatches.length > 0 && (
-                      <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 pt-1">
-                        <div className="lg:col-span-2 rounded-[20px] border border-[#CBE9D3] p-4 space-y-3">
-                          <div className="flex items-center justify-between">
-                            <span className="label-caps text-[#127475]">
-                              Pool Round Robin Matchups ({rrMatches.length})
-                            </span>
-                          </div>
-                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
-                            {rrMatches.map((m) => (
-                              <div
-                                key={m.id}
-                                className="rounded-[14px] border border-[#CBE9D3] bg-[#FFFFFF] px-3.5 py-2.5 space-y-1"
-                              >
-                                <div className="flex items-center justify-between text-[11px] font-mono-num text-[#565A70]">
-                                  <span>
-                                    #{m.match_number} · {m.pool?.name ?? 'Pool'}
-                                  </span>
-                                  <span>Round {m.round_number}</span>
-                                </div>
-                                <div className="font-semibold text-[#272838] truncate">
-                                  {formatSideLabel(m.participantA)} vs{' '}
-                                  {formatSideLabel(m.participantB)}
-                                </div>
-                              </div>
-                            ))}
-                          </div>
-                        </div>
+                    {/* Pool Round Robin Matchups (separated per pool, displayed before Semifinals tree) */}
+                    {rrMatches.length > 0 && (
+                      <RoundRobinPoolMatchups
+                        pools={evPools}
+                        matches={rrMatches}
+                        allMatches={evMatches}
+                      />
+                    )}
 
-                        <div className="rounded-[20px] bg-[#272838] text-white p-4 space-y-3">
-                          <span className="label-caps text-[#E4FF1A]">
-                            Playoff Bracket ({playoffMatches.length})
-                          </span>
-                          <div className="space-y-2.5 text-xs">
-                            {playoffMatches.map((m) => (
-                              <div
-                                key={m.id}
-                                className="rounded-[14px] bg-[#1B1C28] border border-[#3B3C55] px-3.5 py-2.5 space-y-1"
-                              >
-                                <div className="flex items-center justify-between text-[11px] font-mono-num text-[#B1E4E3]">
-                                  <span>#{m.match_number}</span>
-                                  <span className="text-[#E4FF1A] font-semibold">{m.stage}</span>
-                                </div>
-                                <div className="font-semibold text-white">
-                                  {formatSideLabel(m.participantA)} vs{' '}
-                                  {formatSideLabel(m.participantB)}
-                                </div>
-                              </div>
-                            ))}
-                          </div>
-                        </div>
-                      </div>
+                    {/* Playoff Bracket Tree (Semifinals -> Gold & Bronze) */}
+                    {playoffMatches.length > 0 && (
+                      <PlayoffBracketTree
+                        matches={playoffMatches}
+                        pools={evPools}
+                        allMatches={evMatches}
+                      />
                     )}
                   </div>
                 );
@@ -1239,402 +1177,6 @@ export const DrawsAndScheduleTab: React.FC = () => {
           );
         })()}
       </section>
-
-      {/* Section 2: Calendar Schedule Editor */}
-      <section className="rounded-[28px] bg-white p-7 border border-[#CBE9D3] space-y-6">
-        <div className="no-print flex flex-col md:flex-row md:items-center justify-between gap-4">
-          <div>
-            <div className="label-caps text-[#127475]">Timeline</div>
-            <h2 className="font-display text-3xl font-semibold tracking-[-0.04em] mt-1">
-              Interactive <span className="font-serif-accent">court</span> calendar{' '}
-              {activeScheduleVersion
-                ? `· v${activeScheduleVersion.version_number} (${activeScheduleVersion.status})`
-                : ''}
-            </h2>
-            <p className="text-xs text-[#565A70] mt-1">
-              Drag and drop matches between courts and 30-minute slots. Click any match card to
-              edit details or log a rule override.
-            </p>
-          </div>
-          <div className="flex flex-wrap gap-2">
-            <button
-              type="button"
-              disabled={busy}
-              onClick={handleAutoSchedule}
-              className="inline-flex h-10 items-center gap-2 rounded-full bg-[#E4FF1A] px-5 text-xs font-semibold text-[#272838] cursor-pointer"
-            >
-              <Sparkles className="h-4 w-4" />
-              Auto-Generate Schedule
-            </button>
-            {activeScheduleVersion && activeScheduleVersion.status !== 'Published' && (
-              <button
-                type="button"
-                onClick={handlePublishSchedule}
-                className="inline-flex h-10 items-center gap-2 rounded-full bg-[#127475] px-5 text-xs font-semibold text-white cursor-pointer"
-              >
-                <CalendarPlus className="h-4 w-4" />
-                Verify &amp; Publish
-              </button>
-            )}
-            <button
-              type="button"
-              onClick={openNewAwardModal}
-              className="inline-flex h-10 items-center gap-2 rounded-full bg-[#272838] px-5 text-xs font-semibold text-[#E4FF1A] cursor-pointer"
-            >
-              <Clock className="h-4 w-4" />
-              + Add Awarding Time
-            </button>
-            <button
-              type="button"
-              onClick={() => window.print()}
-              className="inline-flex h-10 items-center gap-2 rounded-full border border-[#CBE9D3] px-5 text-xs font-semibold text-[#272838] cursor-pointer"
-            >
-              <Printer className="h-4 w-4" />
-              Print Schedule
-            </button>
-          </div>
-        </div>
-
-        {/* Awarding & Schedule Blocks Summary (editable anytime) */}
-        {scheduleBlocks.length > 0 && (
-          <div className="space-y-2">
-            <div className="label-caps text-[#565A70]">
-              Awarding Ceremonies ({scheduleBlocks.filter((b) => b.block_type === 'Awarding').length}) · Click any block to edit or remove
-            </div>
-            <div className="flex flex-wrap items-center gap-2.5 text-xs">
-              {scheduleBlocks
-                .slice()
-                .sort((a, b) => new Date(a.starts_at).getTime() - new Date(b.starts_at).getTime())
-                .map((b) => (
-                  <button
-                    key={b.id}
-                    type="button"
-                    onClick={() => openEditAwardModal(b)}
-                    title="Click to edit or remove ceremony time"
-                    className="inline-flex items-center gap-2 rounded-full bg-[#E4FFE6] px-4 py-1.5 border border-[#CBE9D3] font-semibold text-[#272838] hover:border-[#127475] cursor-pointer"
-                  >
-                    <Award className="h-3.5 w-3.5 text-[#127475]" />
-                    <span>{b.label || b.block_type}</span>
-                    <span className="font-mono-num text-[#127475]">
-                      {new Date(b.starts_at).toLocaleDateString([], {
-                        month: 'short',
-                        day: 'numeric',
-                      })}{' '}
-                      ·{' '}
-                      {new Date(b.starts_at).toLocaleTimeString([], {
-                        hour: '2-digit',
-                        minute: '2-digit',
-                      })}
-                      –
-                      {new Date(b.ends_at).toLocaleTimeString([], {
-                        hour: '2-digit',
-                        minute: '2-digit',
-                      })}
-                    </span>
-                    <Edit3 className="h-3 w-3 text-[#565A70]" />
-                  </button>
-                ))}
-            </div>
-          </div>
-        )}
-
-        {/* Court × Time Calendar Grid */}
-        {activeCourts.length === 0 || scheduleItems.length === 0 ? (
-          <div className="rounded-[24px] bg-[#E4FFE6] p-10 text-center text-sm text-[#565A70] border border-[#CBE9D3]">
-            Generate draws first, then click <strong>Auto-Generate Schedule</strong> to populate
-            the court timeline.
-          </div>
-        ) : (
-          <div className="overflow-x-auto border border-[#CBE9D3] rounded-[18px]">
-            <table className="w-full min-w-[760px] border-collapse text-xs">
-              <thead>
-                <tr className="bg-[#272838] text-[#E4FFE6]">
-                  <th className="w-24 p-3.5 text-left font-mono-num">Time</th>
-                  {activeCourts.map((c) => (
-                    <th key={c.id} className="p-3.5 text-left font-semibold border-l border-[#3B3C55]">
-                      {c.name}
-                    </th>
-                  ))}
-                </tr>
-              </thead>
-              <tbody>
-                {timeSlots.map((slot) => {
-                  const slotTs = slot.getTime();
-                  const slotEndTs = slotTs + 30 * 60_000;
-                  const slotLabel = slot.toLocaleTimeString([], {
-                    hour: '2-digit',
-                    minute: '2-digit',
-                  });
-
-                  return (
-                    <tr key={slotTs} className="border-t border-[#CBE9D3]">
-                      <td className="p-3 font-mono-num font-semibold text-[#565A70] align-top bg-[#E4FFE6]/50">
-                        {slotLabel}
-                      </td>
-                      {activeCourts.map((court) => {
-                        const cellItems = scheduleItems.filter((it) => {
-                          if (it.court_id !== court.id) return false;
-                          const st = new Date(it.planned_start_at).getTime();
-                          return st >= slotTs && st < slotEndTs;
-                        });
-
-                        return (
-                          <td
-                            key={court.id}
-                            onDragOver={(e) => e.preventDefault()}
-                            onDrop={() => handleDropMatchOnSlot(court.id, slot)}
-                            className="p-2 border-l border-[#CBE9D3] align-top min-h-[56px] hover:bg-[#E4FFE6]/35"
-                          >
-                            <div className="space-y-1.5">
-                              {cellItems.map((it) => {
-                                const m = matchMap.get(it.match_id);
-                                if (!m) return null;
-                                const hasFlags = it.rule_flags && it.rule_flags.length > 0;
-                                return (
-                                  <div
-                                    key={it.id}
-                                    draggable
-                                    onDragStart={() => setDragMatchId(m.id)}
-                                    onDoubleClick={() => openScheduleEdit(it)}
-                                    onClick={() => openScheduleEdit(it)}
-                                    style={{
-                                      backgroundColor: m.event?.calendar_color || '#127475',
-                                    }}
-                                    className="rounded-[14px] p-2.5 text-white cursor-grab active:cursor-grabbing print-break-inside-avoid"
-                                  >
-                                    <div className="flex items-center justify-between gap-1 font-mono-num text-[10px] opacity-90">
-                                      <span>
-                                        #{m.match_number} · {m.stage}
-                                      </span>
-                                      <span>
-                                        {new Date(it.planned_start_at).toLocaleTimeString([], {
-                                          hour: '2-digit',
-                                          minute: '2-digit',
-                                        })}
-                                      </span>
-                                    </div>
-                                    <div className="font-semibold text-[11px] leading-tight mt-0.5 truncate">
-                                      {m.participantA?.entry?.label ?? 'TBD'} vs{' '}
-                                      {m.participantB?.entry?.label ?? 'TBD'}
-                                    </div>
-                                    {hasFlags && (
-                                      <div className="mt-1.5 inline-flex items-center gap-1 rounded-full bg-[#E4FF1A] px-2 py-0.5 text-[10px] font-semibold text-[#272838]">
-                                        <AlertTriangle className="h-3 w-3" />
-                                        <span>{it.rule_flags.join(', ')}</span>
-                                      </div>
-                                    )}
-                                  </div>
-                                );
-                              })}
-                            </div>
-                          </td>
-                        );
-                      })}
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </section>
-
-      {/* Edit Schedule Item Modal */}
-      {editingItem && (
-        <div className="no-print fixed inset-0 z-50 flex items-center justify-center bg-[#1B1C28]/75 p-4 backdrop-blur-sm">
-          <div className="w-full max-w-md rounded-[28px] bg-white p-7 space-y-4 border border-[#CBE9D3]">
-            <h3 className="font-display text-2xl font-semibold tracking-[-0.03em]">
-              Edit match #{matchMap.get(editingItem.match_id)?.match_number}{' '}
-              <span className="font-serif-accent">slot</span>
-            </h3>
-            <div className="space-y-3 text-xs">
-              <div>
-                <label className="block label-caps text-[#565A70] mb-1.5">Court</label>
-                <select
-                  value={editCourtId}
-                  onChange={(e) => setEditCourtId(e.target.value)}
-                  className="h-10 w-full rounded-full border border-[#CBE9D3] px-4 bg-white"
-                >
-                  {activeCourts.map((c) => (
-                    <option key={c.id} value={c.id}>
-                      {c.name}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div>
-                <label className="block label-caps text-[#565A70] mb-1.5">
-                  Planned Start Time
-                </label>
-                <input
-                  type="time"
-                  value={editStartTime}
-                  onChange={(e) => setEditStartTime(e.target.value)}
-                  className="h-10 w-full rounded-full border border-[#CBE9D3] px-4"
-                />
-              </div>
-              <div>
-                <label className="block label-caps text-[#565A70] mb-1.5">
-                  Rule Override Reason
-                </label>
-                <input
-                  type="text"
-                  value={editOverrideReason}
-                  onChange={(e) => setEditOverrideReason(e.target.value)}
-                  placeholder="e.g. Player agreed to 25-min wait between events"
-                  className="h-10 w-full rounded-full border border-[#CBE9D3] px-4"
-                />
-              </div>
-              <label className="inline-flex items-center gap-2 font-medium cursor-pointer pt-1">
-                <input
-                  type="checkbox"
-                  checked={editLocked}
-                  onChange={(e) => setEditLocked(e.target.checked)}
-                  className="h-4 w-4 accent-[#127475]"
-                />
-                Lock slot (exclude from automatic cascade rescheduling)
-              </label>
-            </div>
-            <div className="flex justify-end gap-2 pt-2">
-              <button
-                type="button"
-                onClick={() => setEditingItem(null)}
-                className="h-10 rounded-full border border-[#CBE9D3] px-5 text-xs font-medium cursor-pointer"
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                onClick={saveScheduleEdit}
-                className="h-10 rounded-full bg-[#E4FF1A] px-5 text-xs font-semibold text-[#272838] cursor-pointer"
-              >
-                Save Slot
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Set / Edit Awarding Ceremony Time Modal */}
-      {awardModal && (
-        <div className="no-print fixed inset-0 z-50 flex items-center justify-center bg-[#1B1C28]/75 p-4 backdrop-blur-sm">
-          <form
-            onSubmit={saveAwardBlock}
-            className="w-full max-w-md rounded-[28px] bg-white p-7 space-y-4 border border-[#CBE9D3]"
-          >
-            <h3 className="font-display text-2xl font-semibold tracking-[-0.03em]">
-              Configure <span className="font-serif-accent">awarding</span> time
-            </h3>
-            <div className="space-y-3 text-xs">
-              <div>
-                <label className="block label-caps text-[#565A70] mb-1.5">Ceremony Title</label>
-                <input
-                  type="text"
-                  required
-                  value={awardModal.label}
-                  onChange={(e) => setAwardModal({ ...awardModal, label: e.target.value })}
-                  className="h-10 w-full rounded-full border border-[#CBE9D3] px-4"
-                />
-              </div>
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block label-caps text-[#565A70] mb-1.5">Date</label>
-                  <input
-                    type="date"
-                    required
-                    value={awardModal.date}
-                    onChange={(e) => setAwardModal({ ...awardModal, date: e.target.value })}
-                    className="h-10 w-full rounded-full border border-[#CBE9D3] px-4"
-                  />
-                </div>
-                <div>
-                  <label className="block label-caps text-[#565A70] mb-1.5">Start Time</label>
-                  <input
-                    type="time"
-                    required
-                    value={awardModal.time}
-                    onChange={(e) => setAwardModal({ ...awardModal, time: e.target.value })}
-                    className="h-10 w-full rounded-full border border-[#CBE9D3] px-4 font-mono-num"
-                  />
-                </div>
-              </div>
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block label-caps text-[#565A70] mb-1.5">Duration (min)</label>
-                  <input
-                    type="number"
-                    min={5}
-                    value={awardModal.durationMin}
-                    onChange={(e) =>
-                      setAwardModal({ ...awardModal, durationMin: Number(e.target.value) })
-                    }
-                    className="h-10 w-full rounded-full border border-[#CBE9D3] px-4 font-mono-num"
-                  />
-                </div>
-                <div>
-                  <label className="block label-caps text-[#565A70] mb-1.5">Court / Area</label>
-                  <select
-                    value={awardModal.courtId}
-                    onChange={(e) => setAwardModal({ ...awardModal, courtId: e.target.value })}
-                    className="h-10 w-full rounded-full border border-[#CBE9D3] px-4 bg-white"
-                  >
-                    <option value="">Main Podium</option>
-                    {courts.map((c) => (
-                      <option key={c.id} value={c.id}>
-                        {c.name}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              </div>
-              <div>
-                <label className="block label-caps text-[#565A70] mb-1.5">Event Scope</label>
-                <select
-                  value={awardModal.eventId}
-                  onChange={(e) => setAwardModal({ ...awardModal, eventId: e.target.value })}
-                  className="h-10 w-full rounded-full border border-[#CBE9D3] px-4 bg-white"
-                >
-                  <option value="">All Events (Grand Awarding)</option>
-                  {events.map((ev) => (
-                    <option key={ev.id} value={ev.id}>
-                      {ev.label}
-                    </option>
-                  ))}
-                </select>
-              </div>
-            </div>
-            <div className="flex items-center justify-between gap-2 pt-2">
-              {awardModal.id ? (
-                <button
-                  type="button"
-                  onClick={() => deleteAwardBlock(awardModal.id!)}
-                  className="inline-flex h-10 items-center gap-1.5 rounded-full border border-red-200 px-4 text-xs font-semibold text-red-600 cursor-pointer"
-                >
-                  <Trash2 className="h-3.5 w-3.5" />
-                  Remove
-                </button>
-              ) : (
-                <span />
-              )}
-              <div className="flex gap-2">
-                <button
-                  type="button"
-                  onClick={() => setAwardModal(null)}
-                  className="h-10 rounded-full border border-[#CBE9D3] px-5 text-xs font-medium cursor-pointer"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  className="h-10 rounded-full bg-[#E4FF1A] px-5 text-xs font-semibold text-[#272838] cursor-pointer"
-                >
-                  Save Awarding Time
-                </button>
-              </div>
-            </div>
-          </form>
-        </div>
-      )}
     </div>
   );
 };

@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { ArrowLeft, Bell, Radio } from 'lucide-react';
 import { useTournament } from '../contexts/TournamentContext';
 import { navigate, tournamentBasePath } from '../lib/routing';
+import { EntryPlayers } from '../components/MatchupDisplay';
 
 interface LiveBoardPageProps {
   slug: string;
@@ -127,9 +128,12 @@ export const LiveBoardPage: React.FC<LiveBoardPageProps> = ({ slug }) => {
             </div>
             <div className="flex flex-wrap gap-6 text-base font-semibold">
               {activeCalls.map(({ call, match, court }) => (
-                <div key={call.id}>
-                  {court?.name ?? 'Court'} · {match?.participantA?.entry?.label ?? 'TBD'} vs{' '}
-                  {match?.participantB?.entry?.label ?? 'TBD'} (Call {call.call_number})
+                <div key={call.id} className="inline-flex flex-wrap items-center gap-1.5">
+                  <span>{court?.name ?? 'Court'} ·</span>
+                  <EntryPlayers entry={match?.participantA?.entry} layout="inline" />
+                  <span className="text-[#127475]">•</span>
+                  <EntryPlayers entry={match?.participantB?.entry} layout="inline" />
+                  <span>(Call {call.call_number})</span>
                 </div>
               ))}
             </div>
@@ -184,9 +188,13 @@ export const LiveBoardPage: React.FC<LiveBoardPageProps> = ({ slug }) => {
 
                         <div className="flex items-center justify-between gap-4">
                           <div className="min-w-0">
-                            <div className="text-lg font-semibold text-white truncate">
-                              {liveMatch.participantA?.entry?.label ?? 'Side A'}
-                            </div>
+                            <EntryPlayers
+                              entry={liveMatch.participantA?.entry}
+                              fallback="Side A"
+                              layout="stacked"
+                              tone="dark"
+                              className="text-lg font-semibold text-white"
+                            />
                             {currentGame?.serving_side === 'A' && (
                               <div className="label-caps text-[#E4FF1A] mt-0.5">
                                 Serving · {currentGame.server_number}
@@ -202,9 +210,13 @@ export const LiveBoardPage: React.FC<LiveBoardPageProps> = ({ slug }) => {
 
                         <div className="flex items-center justify-between gap-4">
                           <div className="min-w-0">
-                            <div className="text-lg font-semibold text-white truncate">
-                              {liveMatch.participantB?.entry?.label ?? 'Side B'}
-                            </div>
+                            <EntryPlayers
+                              entry={liveMatch.participantB?.entry}
+                              fallback="Side B"
+                              layout="stacked"
+                              tone="dark"
+                              className="text-lg font-semibold text-white"
+                            />
                             {currentGame?.serving_side === 'B' && (
                               <div className="label-caps text-[#E4FF1A] mt-0.5">
                                 Serving · {currentGame.server_number}
@@ -233,12 +245,23 @@ export const LiveBoardPage: React.FC<LiveBoardPageProps> = ({ slug }) => {
                   </div>
 
                   {nextMatch && (
-                    <div className="px-6 py-3.5 bg-[#127475]/35 border-t border-[#3B3C55] text-xs">
-                      <span className="label-caps text-[#E4FF1A]">Next Up · </span>
-                      <span className="text-[#F4F7FB]">
-                        #{nextMatch.match_number} {nextMatch.participantA?.entry?.label ?? 'TBD'} vs{' '}
-                        {nextMatch.participantB?.entry?.label ?? 'TBD'}
-                      </span>
+                    <div className="px-5 py-3 bg-[#127475]/35 border-t border-[#3B3C55] text-xs flex flex-wrap items-center gap-1.5">
+                      <span className="label-caps text-[#E4FF1A]">Next Up · #{nextMatch.match_number}</span>
+                      <EntryPlayers
+                        entry={nextMatch.participantA?.entry}
+                        fallback="TBD"
+                        layout="inline"
+                        tone="dark"
+                        className="text-[#F4F7FB] font-semibold"
+                      />
+                      <span className="text-[#B1E4E3]">•</span>
+                      <EntryPlayers
+                        entry={nextMatch.participantB?.entry}
+                        fallback="TBD"
+                        layout="inline"
+                        tone="dark"
+                        className="text-[#F4F7FB] font-semibold"
+                      />
                     </div>
                   )}
                 </div>
@@ -249,18 +272,23 @@ export const LiveBoardPage: React.FC<LiveBoardPageProps> = ({ slug }) => {
       </main>
 
       {upcomingQueue.length > 0 && (
-        <footer className="border-t border-[#3B3C55] bg-[#272838] px-6 md:px-10 py-4">
-          <div className="label-caps text-[#B1E4E3] mb-2.5">Queued Matches</div>
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 text-xs">
+        <footer className="border-t border-[#3B3C55] bg-[#272838] px-6 md:px-10 py-3.5">
+          <div className="label-caps text-[#B1E4E3] mb-2">Queued Matches</div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 text-xs">
             {upcomingQueue.map((m) => (
               <div
                 key={m.id}
-                className="flex items-center justify-between rounded-[18px] bg-[#1B1C28] px-4 py-2.5 border border-[#3B3C55]"
+                className="flex items-center justify-between rounded-[14px] bg-[#1B1C28] px-3.5 py-2 border border-[#3B3C55]"
               >
-                <span className="font-medium truncate">
-                  #{m.match_number} · {m.participantA?.entry?.label ?? 'TBD'} vs{' '}
-                  {m.participantB?.entry?.label ?? 'TBD'}
-                </span>
+                <div className="min-w-0 space-y-0.5">
+                  <div className="text-[10px] font-mono-num text-[#B1E4E3]">#{m.match_number}</div>
+                  <div className="font-medium truncate">
+                    <EntryPlayers entry={m.participantA?.entry} fallback="TBD" layout="inline" tone="dark" />
+                  </div>
+                  <div className="font-medium truncate text-[#A9ABC2]">
+                    <EntryPlayers entry={m.participantB?.entry} fallback="TBD" layout="inline" tone="dark" />
+                  </div>
+                </div>
                 <span className="font-mono-num font-bold text-[#E4FF1A] ml-2 shrink-0">
                   {m.court?.name ?? 'Queue'}
                 </span>

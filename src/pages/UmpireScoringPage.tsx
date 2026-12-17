@@ -10,6 +10,7 @@ import {
   WifiOff,
 } from 'lucide-react';
 import { Navbar } from '../components/Navbar';
+import { EntryPlayers, MatchupCard } from '../components/MatchupDisplay';
 import { SignaturePadModal } from '../components/SignaturePadModal';
 import { useTournament } from '../contexts/TournamentContext';
 import { cascadeCourtEstimates } from '../lib/tournamentEngine';
@@ -31,6 +32,7 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
     settings,
     courts,
     umpires,
+    pools,
     matches,
     scheduleItems,
     offlineQueueCount,
@@ -53,6 +55,9 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
     mode: 'sign' | 'dispute';
   } | null>(null);
   const [resolutionNotes, setResolutionNotes] = useState<Record<string, string>>({});
+
+  const poolLookup = useMemo(() => new Map(pools.map((p) => [p.id, p])), [pools]);
+  const matchLookup = useMemo(() => new Map(matches.map((m) => [m.id, m])), [matches]);
 
   useEffect(() => {
     loadTournamentBySlug(slug);
@@ -87,10 +92,19 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
     );
   }, [activeMatch, activeGameNumber]);
 
-  const matchFormat = activeMatch?.event?.match_format;
+  const matchFormat = activeMatch?.match_format ?? activeMatch?.event?.match_format;
+  const bestOf = matchFormat?.best_of ?? 1;
   const targetScore = matchFormat?.target_score ?? 11;
   const winBy = matchFormat?.win_by ?? 2;
   const scoringType = matchFormat?.scoring_type ?? 'Side-out';
+
+  const gamesWonA = activeMatch
+    ? activeMatch.games.filter((g) => g.is_final && g.score_a > g.score_b).length
+    : 0;
+  const gamesWonB = activeMatch
+    ? activeMatch.games.filter((g) => g.is_final && g.score_b > g.score_a).length
+    : 0;
+  const gamesNeededToWin = Math.ceil(bestOf / 2);
 
   const openChallenges = useMemo(
     () =>
@@ -167,6 +181,37 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
       });
       setActiveGameNumber(1);
     }
+    await refreshActiveTournament();
+  };
+
+  const handleNextGame = async () => {
+    if (!activeMatch || bestOf <= 1) return;
+    const curNum = currentGame?.game_number ?? activeMatch.games.length;
+    if (curNum >= bestOf) return;
+
+    if (currentGame && !currentGame.is_final) {
+      await supabase
+        .from('match_games')
+        .update({ is_final: true })
+        .eq('match_id', activeMatch.id)
+        .eq('game_number', currentGame.game_number);
+    }
+
+    const nextNum = curNum + 1;
+    const existingNext = activeMatch.games.find((g) => g.game_number === nextNum);
+    if (!existingNext) {
+      await supabase.from('match_games').insert({
+        tournament_id: activeMatch.tournament_id,
+        match_id: activeMatch.id,
+        game_number: nextNum,
+        score_a: 0,
+        score_b: 0,
+        serving_side: nextNum % 2 === 1 ? 'A' : 'B',
+        server_number: 2,
+        is_final: false,
+      });
+    }
+    setActiveGameNumber(nextNum);
     await refreshActiveTournament();
   };
 
@@ -344,8 +389,8 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
     <div className="min-h-screen bg-[#1B1C28] text-[#F4F7FB]">
       <Navbar tournament={activeTournament} dark activeSection="umpire" />
 
-      <main className="mx-auto max-w-[1180px] px-4 md:px-5 py-8 space-y-6">
-        <div className="rounded-[28px] bg-[#272838] p-6 border border-[#3B3C55] flex flex-col md:flex-row md:items-center justify-between gap-4">
+      <main className="mx-auto max-w-[1180px] px-4 md:px-5 py-5 space-y-4">
+        <div className="rounded-[22px] bg-[#272838] p-4 sm:p-5 border border-[#3B3C55] flex flex-col md:flex-row md:items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-4">
             <div>
               <div className="label-caps text-[#B1E4E3]">Official Umpire Console</div>
@@ -422,7 +467,7 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
             <h2 className="font-display text-3xl md:text-4xl font-semibold tracking-[-0.04em]">
               Select a <span className="font-serif-accent">court</span> to officiate
             </h2>
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3.5">
               {courts
                 .filter((c) => c.is_active)
                 .map((court) => {
@@ -434,11 +479,11 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
                   return (
                     <div
                       key={court.id}
-                      className="rounded-[28px] bg-[#272838] p-6 border border-[#3B3C55] flex flex-col justify-between gap-5"
+                      className="rounded-[20px] bg-[#272838] p-4 border border-[#3B3C55] flex flex-col justify-between gap-3.5"
                     >
                       <div>
                         <div className="flex items-center justify-between">
-                          <h3 className="font-display text-2xl font-semibold tracking-[-0.03em]">
+                          <h3 className="font-display text-xl font-semibold tracking-[-0.03em]">
                             {court.name}
                           </h3>
                           <span className="label-caps text-[#B1E4E3]">
@@ -446,23 +491,25 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
                           </span>
                         </div>
                         {nextMatch ? (
-                          <div className="mt-3 space-y-1 text-sm">
+                          <div className="mt-2.5 space-y-1.5 text-sm">
                             <div className="label-caps text-[#E4FF1A]">
                               Match #{nextMatch.match_number} · {nextMatch.event?.label}
                             </div>
-                            <div className="font-semibold text-white">
-                              {nextMatch.participantA?.entry?.label ?? 'TBD'} vs{' '}
-                              {nextMatch.participantB?.entry?.label ?? 'TBD'}
-                            </div>
+                            <MatchupCard
+                              match={nextMatch}
+                              poolLookup={poolLookup}
+                              matchLookup={matchLookup}
+                              variant="dark"
+                            />
                           </div>
                         ) : (
-                          <p className="mt-3 text-xs text-[#A9ABC2]">No match queued.</p>
+                          <p className="mt-2.5 text-xs text-[#A9ABC2]">No match queued.</p>
                         )}
                       </div>
                       <button
                         type="button"
                         onClick={() => handleEnterCourt(court.id, nextMatch)}
-                        className="h-11 w-full rounded-full bg-[#E4FF1A] text-xs font-semibold text-[#272838] cursor-pointer"
+                        className="h-10 w-full rounded-full bg-[#E4FF1A] text-xs font-semibold text-[#272838] cursor-pointer"
                       >
                         {nextMatch ? 'Enter Court & Call Players' : 'Claim Court'}
                       </button>
@@ -472,16 +519,17 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
             </div>
           </section>
         ) : (
-          <section className="rounded-[28px] bg-[#272838] p-7 border border-[#3B3C55] space-y-6">
-            <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[#3B3C55] pb-5">
+          <section className="rounded-[22px] bg-[#272838] p-4 sm:p-5 border border-[#3B3C55] space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#3B3C55] pb-3.5">
               <div>
                 <div className="label-caps text-[#E4FF1A]">
                   {courts.find((c) => c.id === selectedCourtId)?.name ?? 'Court'} · Match #
                   {activeMatch.match_number} · {activeMatch.event?.label}
                 </div>
                 <div className="text-xs text-[#A9ABC2] mt-1">
-                  {scoringType} to {targetScore} (Win by {winBy}) · Best of{' '}
-                  {matchFormat?.best_of ?? 1} · Status: {activeMatch.status}
+                  {scoringType} to {targetScore} (Win by {winBy}) · Best of {bestOf} · Status:{' '}
+                  {activeMatch.status}
+                  {bestOf > 1 && ` · Games: ${gamesWonA} – ${gamesWonB}`}
                 </div>
               </div>
               <div className="flex flex-wrap gap-2">
@@ -494,6 +542,19 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
                     Start Match
                   </button>
                 )}
+                {bestOf > 1 &&
+                  activeMatch.status === 'In Progress' &&
+                  gamesWonA < gamesNeededToWin &&
+                  gamesWonB < gamesNeededToWin &&
+                  (currentGame?.game_number ?? 1) < bestOf && (
+                    <button
+                      type="button"
+                      onClick={handleNextGame}
+                      className="h-10 rounded-full bg-[#127475] px-4 text-xs font-semibold text-white cursor-pointer"
+                    >
+                      Start Game {(currentGame?.game_number ?? 1) + 1}
+                    </button>
+                  )}
                 <button
                   type="button"
                   onClick={() => {
@@ -507,8 +568,30 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
               </div>
             </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
-              <div className="rounded-[24px] bg-[#1B1C28] p-6 border border-[#3B3C55] space-y-4">
+            {bestOf > 1 && activeMatch.games.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                {activeMatch.games.map((g) => {
+                  const isActive = (currentGame?.game_number ?? 1) === g.game_number;
+                  return (
+                    <button
+                      key={g.game_number}
+                      type="button"
+                      onClick={() => setActiveGameNumber(g.game_number)}
+                      className={`px-3 py-1 rounded-[8px] text-xs font-semibold font-mono-num cursor-pointer ${
+                        isActive
+                          ? 'bg-[#E4FF1A] text-[#272838]'
+                          : 'bg-[#1B1C28] text-[#B1E4E3] border border-[#3B3C55]'
+                      }`}
+                    >
+                      G{g.game_number}: {g.score_a}–{g.score_b}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+              <div className="rounded-[18px] bg-[#1B1C28] p-4 border border-[#3B3C55] space-y-3">
                 <div className="flex items-center justify-between">
                   <span className="label-caps text-[#B1E4E3]">Side A</span>
                   {currentGame?.serving_side === 'A' && (
@@ -517,10 +600,15 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
                     </span>
                   )}
                 </div>
-                <div className="text-xl font-semibold text-white">
-                  {activeMatch.participantA?.entry?.label ?? 'Side A'}
+                <div className="text-lg font-semibold text-white">
+                  <EntryPlayers
+                    entry={activeMatch.participantA?.entry}
+                    fallback="Side A"
+                    layout="stacked"
+                    tone="dark"
+                  />
                 </div>
-                <div className="stat-num text-[76px] leading-none text-[#E4FF1A] text-center py-2">
+                <div className="stat-num text-[72px] leading-none text-[#E4FF1A] text-center py-1">
                   {currentGame?.score_a ?? 0}
                 </div>
                 <div className="grid grid-cols-3 gap-2">
@@ -529,21 +617,21 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
                     onClick={() =>
                       recordRallyAction('Point', 1, 0, 'A', currentGame?.server_number ?? 1)
                     }
-                    className="col-span-2 h-14 rounded-full bg-[#E4FF1A] text-base font-semibold text-[#272838] cursor-pointer"
+                    className="col-span-2 h-13 rounded-full bg-[#E4FF1A] text-base font-semibold text-[#272838] cursor-pointer"
                   >
                     +1 Point
                   </button>
                   <button
                     type="button"
                     onClick={() => recordRallyAction('Correction', -1, 0)}
-                    className="h-14 rounded-full bg-[#272838] border border-[#3B3C55] text-sm font-semibold text-white cursor-pointer"
+                    className="h-13 rounded-full bg-[#272838] border border-[#3B3C55] text-sm font-semibold text-white cursor-pointer"
                   >
                     -1
                   </button>
                 </div>
               </div>
 
-              <div className="rounded-[24px] bg-[#1B1C28] p-6 border border-[#3B3C55] space-y-4">
+              <div className="rounded-[18px] bg-[#1B1C28] p-4 border border-[#3B3C55] space-y-3">
                 <div className="flex items-center justify-between">
                   <span className="label-caps text-[#B1E4E3]">Side B</span>
                   {currentGame?.serving_side === 'B' && (
@@ -552,10 +640,15 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
                     </span>
                   )}
                 </div>
-                <div className="text-xl font-semibold text-white">
-                  {activeMatch.participantB?.entry?.label ?? 'Side B'}
+                <div className="text-lg font-semibold text-white">
+                  <EntryPlayers
+                    entry={activeMatch.participantB?.entry}
+                    fallback="Side B"
+                    layout="stacked"
+                    tone="dark"
+                  />
                 </div>
-                <div className="stat-num text-[76px] leading-none text-white text-center py-2">
+                <div className="stat-num text-[72px] leading-none text-white text-center py-1">
                   {currentGame?.score_b ?? 0}
                 </div>
                 <div className="grid grid-cols-3 gap-2">
@@ -648,22 +741,34 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
         )}
 
         {openChallenges.length > 0 && (
-          <section className="rounded-[28px] bg-[#272838] p-7 border border-[#E4FF1A]/40 space-y-4">
+          <section className="rounded-[22px] bg-[#272838] p-4 sm:p-5 border border-[#E4FF1A]/40 space-y-3">
             <div className="flex items-center gap-2 label-caps text-[#E4FF1A]">
               <Gavel className="h-4 w-4" />
               <span>Head Umpire Dispute Resolution ({openChallenges.length})</span>
             </div>
-            <div className="space-y-4">
+            <div className="space-y-3">
               {openChallenges.map(({ match, challenge }) => (
                 <div
                   key={challenge.id}
-                  className="rounded-[18px] bg-[#1B1C28] p-5 border border-[#3B3C55] space-y-3"
+                  className="rounded-[16px] bg-[#1B1C28] p-4 border border-[#3B3C55] space-y-2.5"
                 >
-                  <div className="flex items-center justify-between text-xs text-[#A9ABC2]">
-                    <span>
-                      Match #{match.match_number} · {match.participantA?.entry?.label} vs{' '}
-                      {match.participantB?.entry?.label}
-                    </span>
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#A9ABC2]">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-mono-num text-white">Match #{match.match_number}</span>
+                      <EntryPlayers
+                        entry={match.participantA?.entry}
+                        fallback="Side A"
+                        layout="inline"
+                        tone="dark"
+                      />
+                      <span className="text-[#565A70]">•</span>
+                      <EntryPlayers
+                        entry={match.participantB?.entry}
+                        fallback="Side B"
+                        layout="inline"
+                        tone="dark"
+                      />
+                    </div>
                     <span className="font-semibold text-amber-300">{challenge.status}</span>
                   </div>
                   <p className="text-sm text-white flex items-start gap-2">

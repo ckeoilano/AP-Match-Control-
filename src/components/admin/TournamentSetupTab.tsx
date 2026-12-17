@@ -112,7 +112,12 @@ export const TournamentSetupTab: React.FC = () => {
       const liveAwardBlocks = scheduleBlocks.filter((b) => b.block_type === 'Awarding');
       const hydratedSlots =
         cfg.useSpecificTime && liveAwardBlocks.length > 0
-          ? scheduleBlocksToAwardingSlots(liveAwardBlocks, defaultDate, settings.awarding_minutes)
+          ? scheduleBlocksToAwardingSlots(
+              liveAwardBlocks,
+              defaultDate,
+              settings.awarding_minutes,
+              cfg.slots
+            )
           : cfg.slots;
       setAwardMode(cfg.useSpecificTime ? 'Specific Time' : settings.awarding_mode);
       setAwardSlots(hydratedSlots);
@@ -261,11 +266,15 @@ export const TournamentSetupTab: React.FC = () => {
             event_id: slot.eventId || null,
             starts_at: ceremonyStart.toISOString(),
             ends_at: ceremonyEnd.toISOString(),
-            label: slot.label,
           };
         });
         if (blockRows.length > 0) {
-          await supabase.from('schedule_blocks').insert(blockRows);
+          const { error: sbErr } = await supabase.from('schedule_blocks').insert(blockRows);
+          if (sbErr?.message?.includes('tournament_id')) {
+            await supabase
+              .from('schedule_blocks')
+              .insert(blockRows.map((row) => ({ ...row, tournament_id: activeTournament.id })));
+          }
         }
       }
     }
@@ -417,7 +426,7 @@ export const TournamentSetupTab: React.FC = () => {
           : fmt.target_score <= 15
             ? 30
             : 35;
-    const multiplier = fmt.best_of === 3 ? 2 : Math.max(1, fmt.best_of || 1);
+    const multiplier = fmt.best_of === 5 ? 3 : fmt.best_of === 3 ? 2 : Math.max(1, fmt.best_of || 1);
     return perGame * multiplier;
   };
 
@@ -877,6 +886,7 @@ export const TournamentSetupTab: React.FC = () => {
               >
                 <option value={1}>1 Game</option>
                 <option value={3}>3 Games</option>
+                <option value={5}>5 Games</option>
               </select>
             </label>
           </div>

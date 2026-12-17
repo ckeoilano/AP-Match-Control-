@@ -6,6 +6,7 @@ import { useTournament } from '../../contexts/TournamentContext';
 import { tournamentBasePath } from '../../lib/routing';
 import { supabase } from '../../lib/supabase';
 import type { HydratedMatch, MatchStatus, MedalType } from '../../types/database';
+import { EntryPlayers, resolveMatchSide } from '../MatchupDisplay';
 
 export const MatchControlTab: React.FC = () => {
   const { profile } = useAuth();
@@ -207,49 +208,25 @@ export const MatchControlTab: React.FC = () => {
   const poolMap = new Map(pools.map((p) => [p.id, p]));
   const matchMap = new Map(matches.map((m) => [m.id, m]));
 
-  const formatSideLabel = (part?: HydratedMatch['participantA']) => {
-    if (!part) return 'TBD';
-    if (part.entry?.label) return part.entry.label;
-    if (part.source_type === 'Pool Rank') {
-      const pName = part.source_pool_id ? poolMap.get(part.source_pool_id)?.name ?? 'Pool' : 'Pool';
-      return `${pName} #${part.source_rank ?? '?'}`;
-    }
-    if (part.source_type === 'Winner of Match' && part.source_match_id) {
-      const sm = matchMap.get(part.source_match_id);
-      return sm ? `Winner #${sm.match_number}` : 'Match Winner';
-    }
-    if (part.source_type === 'Loser of Match' && part.source_match_id) {
-      const sm = matchMap.get(part.source_match_id);
-      return sm ? `Loser #${sm.match_number}` : 'Match Loser';
-    }
-    return 'TBD';
-  };
-
   const visibleMatches =
     filterEventId === 'all' ? matches : matches.filter((m) => m.event_id === filterEventId);
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-4">
       {/* Match Control Queue */}
-      <section className="rounded-[28px] bg-white p-7 border border-[#CBE9D3] space-y-5">
-        <div className="flex flex-wrap items-center justify-between gap-4">
-          <div>
-            <div className="label-caps text-[#127475]">Live Desk</div>
-            <h2 className="font-display text-3xl font-semibold tracking-[-0.04em] mt-1">
-              Match control &amp; <span className="font-serif-accent">calling</span>
-            </h2>
-            <p className="text-xs text-[#565A70] mt-1">
-              Call players to courts, reassign courts mid-event, or update match statuses in real
-              time.
-            </p>
-          </div>
+      <section className="rounded-[20px] bg-white p-4 sm:p-5 border border-[#CBE9D3] space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <h2 className="font-display text-xl sm:text-2xl font-semibold tracking-[-0.03em] text-[#272838]">
+            Match Control
+          </h2>
           {events.length > 0 && (
             <select
+              aria-label="Filter matches by division"
               value={filterEventId}
               onChange={(e) => setFilterEventId(e.target.value)}
-              className="h-10 rounded-full border border-[#CBE9D3] bg-white px-4 text-xs font-semibold"
+              className="h-9 rounded-[10px] border border-[#CBE9D3] bg-white px-3 text-xs font-semibold text-[#272838] cursor-pointer"
             >
-              <option value="all">All Categories &amp; Divisions ({matches.length})</option>
+              <option value="all">All Divisions ({matches.length})</option>
               {events.map((ev) => (
                 <option key={ev.id} value={ev.id}>
                   {ev.label} ({matches.filter((m) => m.event_id === ev.id).length})
@@ -279,23 +256,42 @@ export const MatchControlTab: React.FC = () => {
                   </td>
                 </tr>
               ) : (
-                visibleMatches.map((m) => (
+                visibleMatches.map((m) => {
+                  const sideA = resolveMatchSide(m.participantA, poolMap, matchMap);
+                  const sideB = resolveMatchSide(m.participantB, poolMap, matchMap);
+                  return (
                 <tr key={m.id}>
-                  <td className="py-3 px-4 font-mono-num font-semibold">#{m.match_number}</td>
-                  <td className="py-3 px-3">
+                  <td className="py-2 px-3 font-mono-num font-semibold">#{m.match_number}</td>
+                  <td className="py-2 px-3">
                     <div className="font-semibold">{m.event?.label ?? 'Unlinked Event'}</div>
                     <div className="text-[#565A70]">{m.stage}</div>
                   </td>
-                  <td className="py-3 px-3 font-semibold">
-                    {formatSideLabel(m.participantA)} vs {formatSideLabel(m.participantB)}
+                  <td className="py-2 px-3">
+                    <div className="space-y-1">
+                      <EntryPlayers
+                        names={sideA.names}
+                        isPlaceholder={sideA.isPlaceholder}
+                        layout="inline"
+                        className="font-semibold text-[#272838]"
+                      />
+                      <div className="border-t border-[#CBE9D3]/70 pt-1">
+                        <EntryPlayers
+                          names={sideB.names}
+                          isPlaceholder={sideB.isPlaceholder}
+                          layout="inline"
+                          className="font-semibold text-[#272838]"
+                        />
+                      </div>
+                    </div>
                   </td>
-                  <td className="py-3 px-3">
+                  <td className="py-2.5 px-3">
                     <select
+                      aria-label={`Court for match #${m.match_number}`}
                       value={m.court_id ?? m.schedule_item?.court_id ?? ''}
                       onChange={(e) =>
                         handleMatchMoveOrStatus(m.id, { court_id: e.target.value })
                       }
-                      className="h-9 rounded-full border border-[#CBE9D3] bg-white px-3 text-xs"
+                      className="h-8 rounded-[8px] border border-[#CBE9D3] bg-white px-2.5 text-xs cursor-pointer"
                     >
                       <option value="">Unassigned</option>
                       {courts.map((c) => (
@@ -305,15 +301,16 @@ export const MatchControlTab: React.FC = () => {
                       ))}
                     </select>
                   </td>
-                  <td className="py-3 px-3">
+                  <td className="py-2.5 px-3">
                     <select
+                      aria-label={`Status for match #${m.match_number}`}
                       value={m.status}
                       onChange={(e) =>
                         handleMatchMoveOrStatus(m.id, {
                           status: e.target.value as MatchStatus,
                         })
                       }
-                      className="h-9 rounded-full border border-[#CBE9D3] bg-white px-3 text-xs font-semibold"
+                      className="h-8 rounded-[8px] border border-[#CBE9D3] bg-white px-2.5 text-xs font-semibold cursor-pointer"
                     >
                       {[
                         'Upcoming',
@@ -332,11 +329,11 @@ export const MatchControlTab: React.FC = () => {
                       ))}
                     </select>
                   </td>
-                  <td className="py-3 px-4 text-right space-x-2 whitespace-nowrap">
+                  <td className="py-2.5 px-4 text-right space-x-1.5 whitespace-nowrap">
                     <button
                       type="button"
                       onClick={() => handleCallPlayers(m)}
-                      className="inline-flex h-8 items-center gap-1 rounded-full bg-[#E4FF1A] px-3.5 text-[11px] font-semibold text-[#272838] cursor-pointer"
+                      className="inline-flex h-8 items-center gap-1 rounded-[8px] bg-[#E4FF1A] px-3 text-[11px] font-semibold text-[#272838] cursor-pointer"
                     >
                       <Bell className="h-3 w-3" />
                       {m.active_call ? `Call #${m.active_call.call_number + 1}` : 'Call'}
@@ -345,14 +342,15 @@ export const MatchControlTab: React.FC = () => {
                       <button
                         type="button"
                         onClick={() => handleAcknowledgeCall(m.active_call!.id)}
-                        className="inline-flex h-8 items-center gap-1 rounded-full border border-[#CBE9D3] px-3 text-[11px] font-semibold cursor-pointer"
+                        className="inline-flex h-8 items-center gap-1 rounded-[8px] border border-[#CBE9D3] px-2.5 text-[11px] font-semibold cursor-pointer"
                       >
                         Arrived
                       </button>
                     )}
                   </td>
                 </tr>
-              ))
+                  );
+                })
               )}
             </tbody>
           </table>
@@ -360,31 +358,26 @@ export const MatchControlTab: React.FC = () => {
       </section>
 
       {/* Umpire Registry & Personal Links */}
-      <section className="rounded-[28px] bg-[#272838] text-white p-7 space-y-5">
-        <div className="flex flex-wrap items-center justify-between gap-4">
-          <div>
-            <div className="label-caps text-[#B1E4E3]">Officiating Crew</div>
-            <h3 className="font-display text-2xl font-semibold tracking-[-0.03em] mt-1">
-              Umpire roster &amp; <span className="font-serif-accent text-[#E4FF1A]">personal</span> links
-            </h3>
-          </div>
+      <section className="rounded-[20px] bg-[#272838] text-white p-4 sm:p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <h3 className="font-display text-xl font-semibold tracking-[-0.02em]">Umpires</h3>
         </div>
 
-        <form onSubmit={handleAddUmpire} className="flex flex-wrap items-center gap-3">
+        <form onSubmit={handleAddUmpire} className="flex flex-wrap items-center gap-2.5">
           <input
             type="text"
             required
             value={umpName}
             onChange={(e) => setUmpName(e.target.value)}
             placeholder="Umpire full name"
-            className="h-10 w-56 rounded-full bg-[#1B1C28] border border-[#3B3C55] px-4 text-xs text-white placeholder:text-[#A9ABC2]"
+            className="h-9 w-52 rounded-[10px] bg-[#1B1C28] border border-[#3B3C55] px-3 text-xs text-white placeholder:text-[#A9ABC2]"
           />
           <input
             type="text"
             value={umpPhone}
             onChange={(e) => setUmpPhone(e.target.value)}
             placeholder="Contact number"
-            className="h-10 w-44 rounded-full bg-[#1B1C28] border border-[#3B3C55] px-4 text-xs text-white placeholder:text-[#A9ABC2]"
+            className="h-9 w-40 rounded-[10px] bg-[#1B1C28] border border-[#3B3C55] px-3 text-xs text-white placeholder:text-[#A9ABC2]"
           />
           <label className="inline-flex items-center gap-2 text-xs font-medium cursor-pointer text-[#E4FFE6]">
             <input
@@ -397,32 +390,30 @@ export const MatchControlTab: React.FC = () => {
           </label>
           <button
             type="submit"
-            className="inline-flex h-10 items-center gap-1.5 rounded-full bg-[#E4FF1A] px-5 text-xs font-semibold text-[#272838] cursor-pointer"
+            className="inline-flex h-9 items-center gap-1.5 rounded-[10px] bg-[#E4FF1A] px-3.5 text-xs font-semibold text-[#272838] cursor-pointer"
           >
-            <UserPlus className="h-4 w-4" />
-            Register Umpire
+            <UserPlus className="h-3.5 w-3.5" />
+            Add Umpire
           </button>
         </form>
 
         <div className="divide-y divide-[#3B3C55] text-xs">
           {umpires.map((u) => (
-            <div key={u.id} className="py-3.5 flex flex-wrap items-center justify-between gap-3">
+            <div key={u.id} className="py-2.5 flex flex-wrap items-center justify-between gap-3">
               <div>
-                <span className="font-semibold text-sm text-white">{u.display_name}</span>
-                {u.is_head_umpire && (
-                  <span className="ml-2 rounded-full bg-[#B1E4E3] px-2.5 py-0.5 text-[11px] font-semibold text-[#272838]">
-                    Head Umpire
-                  </span>
-                )}
-                <div className="text-[#A9ABC2] mt-0.5">
-                  Status: <span className="font-semibold text-[#E4FFE6]">{u.status}</span>
+                <div className="flex items-baseline gap-2">
+                  <span className="font-semibold text-sm text-white">{u.display_name}</span>
+                  {u.is_head_umpire && (
+                    <span className="text-[11px] font-semibold text-[#E4FF1A]">Head Umpire</span>
+                  )}
                 </div>
+                <div className="text-[#A9ABC2] mt-0.5">{u.status}</div>
               </div>
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-1.5">
                 <button
                   type="button"
                   onClick={() => copyUmpireLink(u.id)}
-                  className="inline-flex h-9 items-center gap-1.5 rounded-full border border-[#3B3C55] px-4 font-semibold text-white hover:border-[#E4FF1A] cursor-pointer"
+                  className="inline-flex h-8 items-center gap-1.5 rounded-[9px] border border-[#3B3C55] px-3 font-semibold text-white hover:border-[#E4FF1A] cursor-pointer"
                 >
                   {copiedId === u.id ? (
                     <>
@@ -432,14 +423,14 @@ export const MatchControlTab: React.FC = () => {
                   ) : (
                     <>
                       <Copy className="h-3.5 w-3.5" />
-                      Personal Link
+                      Link
                     </>
                   )}
                 </button>
                 <button
                   type="button"
                   onClick={() => setQrUmpireId(u.id)}
-                  className="inline-flex h-9 items-center gap-1.5 rounded-full bg-[#B1E4E3] px-4 font-semibold text-[#272838] cursor-pointer"
+                  className="inline-flex h-8 items-center gap-1.5 rounded-[9px] bg-[#B1E4E3] px-3 font-semibold text-[#272838] cursor-pointer"
                 >
                   <QrCode className="h-3.5 w-3.5" />
                   QR
@@ -451,22 +442,22 @@ export const MatchControlTab: React.FC = () => {
       </section>
 
       {/* Winners Podium & Activity Log */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
         <form
           onSubmit={handleSaveAwards}
-          className="rounded-[28px] bg-[#E4FFE6] p-7 border border-[#CBE9D3] space-y-4"
+          className="rounded-[20px] bg-[#E4FFE6] p-4 sm:p-5 border border-[#CBE9D3] space-y-3"
         >
-          <div className="flex items-center gap-2.5">
-            <Award className="h-5 w-5 text-[#127475]" />
-            <h3 className="font-display text-2xl font-semibold tracking-[-0.03em]">
-              Confirm <span className="font-serif-accent">medal</span> winners
+          <div className="flex items-center gap-2">
+            <Award className="h-4 w-4 text-[#127475]" />
+            <h3 className="font-display text-xl font-semibold tracking-[-0.02em]">
+              Medal Winners
             </h3>
           </div>
-          <div className="space-y-3 text-xs">
+          <div className="space-y-2.5 text-xs">
             <select
               value={awardEventId || events[0]?.id || ''}
               onChange={(e) => setAwardEventId(e.target.value)}
-              className="h-10 w-full rounded-full border border-[#CBE9D3] px-4 bg-white font-semibold"
+              className="h-9 w-full rounded-[10px] border border-[#CBE9D3] px-3 bg-white font-semibold"
             >
               {events.map((ev) => (
                 <option key={ev.id} value={ev.id}>
@@ -477,7 +468,7 @@ export const MatchControlTab: React.FC = () => {
             <select
               value={goldEntryId}
               onChange={(e) => setGoldEntryId(e.target.value)}
-              className="h-10 w-full rounded-full border border-[#CBE9D3] px-4 bg-white"
+              className="h-9 w-full rounded-[10px] border border-[#CBE9D3] px-3 bg-white"
             >
               <option value="">Gold Medalist...</option>
               {entries
@@ -491,7 +482,7 @@ export const MatchControlTab: React.FC = () => {
             <select
               value={silverEntryId}
               onChange={(e) => setSilverEntryId(e.target.value)}
-              className="h-10 w-full rounded-full border border-[#CBE9D3] px-4 bg-white"
+              className="h-9 w-full rounded-[10px] border border-[#CBE9D3] px-3 bg-white"
             >
               <option value="">Silver Medalist...</option>
               {entries
@@ -505,7 +496,7 @@ export const MatchControlTab: React.FC = () => {
             <select
               value={bronzeEntryId}
               onChange={(e) => setBronzeEntryId(e.target.value)}
-              className="h-10 w-full rounded-full border border-[#CBE9D3] px-4 bg-white"
+              className="h-9 w-full rounded-[10px] border border-[#CBE9D3] px-3 bg-white"
             >
               <option value="">Bronze Medalist...</option>
               {entries
@@ -519,10 +510,10 @@ export const MatchControlTab: React.FC = () => {
           </div>
           <button
             type="submit"
-            className="inline-flex h-10 items-center gap-2 rounded-full bg-[#E4FF1A] px-6 text-xs font-semibold text-[#272838] cursor-pointer"
+            className="inline-flex h-9 items-center gap-1.5 rounded-[10px] bg-[#E4FF1A] px-4 text-xs font-semibold text-[#272838] cursor-pointer"
           >
-            <Plus className="h-4 w-4" />
-            Confirm Podium Awards ({awards.length} total)
+            <Plus className="h-3.5 w-3.5" />
+            Save Awards ({awards.length})
           </button>
         </form>
 

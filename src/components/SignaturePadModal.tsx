@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { X, Eraser, Check, AlertTriangle } from 'lucide-react';
+import { EntryPlayers } from './MatchupDisplay';
 import type { HydratedEntry, HydratedMatch } from '../types/database';
 
 interface SignaturePadModalProps {
@@ -129,20 +130,21 @@ export const SignaturePadModal: React.FC<SignaturePadModalProps> = ({
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#1B1C28]/75 p-4 backdrop-blur-sm">
-      <div className="w-full max-w-lg rounded-[28px] bg-white p-7 text-[#272838] border border-[#CBE9D3]">
-        <div className="flex items-start justify-between gap-4 border-b border-[#CBE9D3] pb-4">
+      <div className="w-full max-w-lg rounded-[24px] bg-white p-5 text-[#272838] border border-[#CBE9D3]">
+        <div className="flex items-start justify-between gap-4 border-b border-[#CBE9D3] pb-3.5">
           <div>
             <p className="label-caps text-[#127475]">
               Match #{match.match_number} · Side {side}
             </p>
-            <h3 className="font-display text-2xl font-semibold tracking-[-0.03em] mt-1">
+            <h3 className="font-display text-2xl font-semibold tracking-[-0.03em] mt-0.5">
               {mode === 'sign' ? 'Verify final ' : 'Submit score '}
               <span className="font-serif-accent">{mode === 'sign' ? 'score' : 'dispute'}</span>
             </h3>
-            <p className="text-sm text-[#565A70] mt-1">
-              {entry.label} · Recorded Score:{' '}
+            <div className="flex flex-wrap items-center gap-1.5 text-sm text-[#565A70] mt-1">
+              <EntryPlayers entry={entry} layout="inline" />
+              <span>· Recorded Score:</span>
               <span className="font-mono-num font-bold text-[#272838]">{scoreSummary}</span>
-            </p>
+            </div>
           </div>
           <button
             type="button"

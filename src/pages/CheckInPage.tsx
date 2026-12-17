@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { CheckCircle2, QrCode, Search, Trophy, UserCheck } from 'lucide-react';
 import { QRCodeSVG } from 'qrcode.react';
 import { Navbar } from '../components/Navbar';
+import { EntryPlayers } from '../components/MatchupDisplay';
 import { useTournament } from '../contexts/TournamentContext';
 import { navigate, tournamentBasePath } from '../lib/routing';
 import { supabase } from '../lib/supabase';
@@ -96,8 +97,8 @@ export const CheckInPage: React.FC<CheckInPageProps> = ({ slug, token }) => {
     <div className="min-h-screen bg-[#FFFFFF] text-[#272838]">
       <Navbar tournament={activeTournament} activeSection="checkin" />
 
-      <main className="mx-auto max-w-[1180px] px-4 md:px-5 py-10 grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
-        <div className="lg:col-span-7 rounded-[28px] bg-[#E4FFE6]/55 p-7 border border-[#CBE9D3] space-y-6">
+      <main className="mx-auto max-w-[1180px] px-4 md:px-5 py-6 grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
+        <div className="lg:col-span-7 rounded-[24px] bg-[#E4FFE6]/55 p-5 border border-[#CBE9D3] space-y-4">
           <div>
             <p className="label-caps text-[#127475]">Registration Booth Check-In</p>
             <h1 className="font-display text-4xl md:text-[52px] font-semibold leading-none tracking-[-0.04em] mt-2">
@@ -180,16 +181,17 @@ export const CheckInPage: React.FC<CheckInPageProps> = ({ slug, token }) => {
             </div>
           ) : (
             selectedPlayer && (
-              <div className="rounded-[18px] bg-white p-6 border border-[#CBE9D3] space-y-4">
+              <div className="rounded-[18px] bg-white p-4 sm:p-5 border border-[#CBE9D3] space-y-3">
                 <div className="label-caps text-[#127475]">Step 2 · Identity Confirmation</div>
-                <div className="font-display text-3xl font-semibold tracking-[-0.03em]">
+                <div className="font-display text-2xl sm:text-3xl font-semibold tracking-[-0.03em]">
                   {selectedPlayer.first_name} {selectedPlayer.last_name}
                 </div>
-                <div className="text-sm text-[#565A70] space-y-1">
+                <div className="text-sm text-[#565A70] space-y-1.5">
                   <div className="font-semibold text-[#272838]">Registered Entries:</div>
                   {selectedPlayerEntries.map((ent) => (
-                    <div key={ent.id} className="text-xs">
-                      {ent.label} · Code {ent.reference_code}
+                    <div key={ent.id} className="flex flex-wrap items-center gap-2 text-xs">
+                      <EntryPlayers entry={ent} layout="inline" />
+                      <span className="font-mono-num text-[#565A70]">· {ent.reference_code}</span>
                     </div>
                   ))}
                 </div>

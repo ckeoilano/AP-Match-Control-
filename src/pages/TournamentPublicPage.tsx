@@ -19,6 +19,9 @@ import { useTournament } from '../contexts/TournamentContext';
 import { buildTournamentSubdomainUrl, navigate, tournamentBasePath } from '../lib/routing';
 import { supabase } from '../lib/supabase';
 import type { HydratedEntry, HydratedMatch } from '../types/database';
+import { EntryPlayers, resolveMatchSide } from '../components/MatchupDisplay';
+import { PlayoffBracketTree } from '../components/PlayoffBracketTree';
+import { RoundRobinPoolMatchups } from '../components/RoundRobinPoolMatchups';
 
 interface TournamentPublicPageProps {
   slug: string;
@@ -50,14 +53,16 @@ export const TournamentPublicPage: React.FC<TournamentPublicPageProps> = ({
     refreshActiveTournament,
   } = useTournament();
 
-  const [tab, setTab] = useState<'schedule' | 'standings' | 'player' | 'winners'>(
+  const [tab, setTab] = useState<'schedule' | 'bracket' | 'standings' | 'player' | 'winners'>(
     initialSection === 'standings'
       ? 'standings'
-      : initialSection === 'winners'
-        ? 'winners'
-        : initialSection === 'player'
-          ? 'player'
-          : 'schedule'
+      : initialSection === 'bracket' || initialSection === 'lineups'
+        ? 'bracket'
+        : initialSection === 'winners'
+          ? 'winners'
+          : initialSection === 'player'
+            ? 'player'
+            : 'schedule'
   );
 
   const [catFilter, setCatFilter] = useState('all');
@@ -239,11 +244,11 @@ export const TournamentPublicPage: React.FC<TournamentPublicPageProps> = ({
     <div className="min-h-screen bg-[#FFFFFF] text-[#272838]">
       <Navbar tournament={activeTournament} activeSection={tab} />
 
-      {/* Framed 28px Tournament Hero */}
-      <section className="mx-auto max-w-[1180px] px-4 md:px-5 pt-6">
-        <div className="relative overflow-hidden rounded-[28px] bg-[#272838] text-white p-7 md:p-11 border border-[#272838]">
-          <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-8">
-            <div className="space-y-3">
+      {/* Framed 22px Tournament Hero */}
+      <section className="mx-auto max-w-[1180px] px-4 pt-4">
+        <div className="relative overflow-hidden rounded-[22px] bg-[#272838] text-white p-5 sm:p-7 border border-[#272838]">
+          <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-5">
+            <div className="space-y-2">
               <div className="flex flex-wrap items-center gap-3 label-caps text-[#B1E4E3]">
                 <span>{activeTournament.status}</span>
                 <span aria-hidden="true">·</span>
@@ -253,10 +258,10 @@ export const TournamentPublicPage: React.FC<TournamentPublicPageProps> = ({
                 <span aria-hidden="true">·</span>
                 <span>{activeTournament.time_zone}</span>
               </div>
-              <h1 className="font-display text-4xl sm:text-6xl font-semibold leading-[0.98] tracking-[-0.04em] text-white">
+              <h1 className="font-display text-3xl sm:text-5xl font-semibold leading-[0.98] tracking-[-0.04em] text-white">
                 {activeTournament.name}
               </h1>
-              <div className="flex flex-wrap items-center gap-5 text-sm text-[#A9ABC2] pt-1">
+              <div className="flex flex-wrap items-center gap-4 text-xs sm:text-sm text-[#A9ABC2] pt-0.5">
                 <span className="inline-flex items-center gap-1.5 tabular-nums">
                   <Calendar className="h-4 w-4 text-[#E4FF1A]" />
                   {activeTournament.start_date === activeTournament.end_date
@@ -272,11 +277,11 @@ export const TournamentPublicPage: React.FC<TournamentPublicPageProps> = ({
               </div>
             </div>
 
-            <div className="flex flex-wrap items-center gap-3 shrink-0">
+            <div className="flex flex-wrap items-center gap-2.5 shrink-0">
               <button
                 type="button"
                 onClick={() => navigate(`${base}/board`)}
-                className="inline-flex h-11 items-center gap-2 rounded-full bg-[#E4FF1A] px-5 text-xs font-semibold text-[#272838] cursor-pointer"
+                className="inline-flex h-10 items-center gap-2 rounded-full bg-[#E4FF1A] px-4 text-xs font-semibold text-[#272838] cursor-pointer"
               >
                 <Tv className="h-4 w-4" />
                 TV Live Board
@@ -284,7 +289,7 @@ export const TournamentPublicPage: React.FC<TournamentPublicPageProps> = ({
               <button
                 type="button"
                 onClick={() => navigate(`${base}/checkin`)}
-                className="inline-flex h-11 items-center gap-2 rounded-full bg-[#1B1C28] px-5 text-xs font-semibold text-white border border-[#3B3C55] cursor-pointer"
+                className="inline-flex h-10 items-center gap-2 rounded-full bg-[#1B1C28] px-4 text-xs font-semibold text-white border border-[#3B3C55] cursor-pointer"
               >
                 <ClipboardCheck className="h-4 w-4 text-[#E4FF1A]" />
                 Booth Check-In
@@ -293,7 +298,7 @@ export const TournamentPublicPage: React.FC<TournamentPublicPageProps> = ({
                 href={buildTournamentSubdomainUrl(activeTournament.subdomain)}
                 target="_blank"
                 rel="noreferrer"
-                className="inline-flex h-11 items-center gap-2 rounded-full border border-[#3B3C55] px-4 text-xs font-medium text-[#B1E4E3] hover:text-white"
+                className="inline-flex h-10 items-center gap-2 rounded-full border border-[#3B3C55] px-4 text-xs font-medium text-[#B1E4E3] hover:text-white"
               >
                 <ExternalLink className="h-3.5 w-3.5" />
                 Subdomain
@@ -305,18 +310,20 @@ export const TournamentPublicPage: React.FC<TournamentPublicPageProps> = ({
 
       {/* Active Player Calls Strip */}
       {activeCalls.length > 0 && (
-        <section className="mx-auto max-w-[1180px] px-4 md:px-5 pt-4">
-          <div className="rounded-[24px] bg-[#E4FF1A] text-[#272838] px-6 py-4 flex flex-wrap items-center gap-4">
+        <section className="mx-auto max-w-[1180px] px-4 pt-3">
+          <div className="rounded-[18px] bg-[#E4FF1A] text-[#272838] px-4 py-2.5 flex flex-wrap items-center gap-3">
             <div className="inline-flex items-center gap-2 label-caps font-semibold">
               <Bell className="h-4 w-4" />
               <span>Now Calling</span>
             </div>
-            <div className="flex flex-wrap gap-4 text-sm font-semibold">
+            <div className="flex flex-wrap gap-4 text-xs font-semibold">
               {activeCalls.map(({ call, match, court }) => (
-                <span key={call.id} className="tabular-nums">
-                  {court?.name ?? 'Court'} · Match #{match?.match_number}:{' '}
-                  {match?.participantA?.entry?.label ?? 'TBD'} vs{' '}
-                  {match?.participantB?.entry?.label ?? 'TBD'} (Call {call.call_number})
+                <span key={call.id} className="inline-flex flex-wrap items-center gap-1.5 tabular-nums">
+                  <span>{court?.name ?? 'Court'} · #{match?.match_number}:</span>
+                  <EntryPlayers entry={match?.participantA?.entry} layout="inline" />
+                  <span className="text-[#127475]">•</span>
+                  <EntryPlayers entry={match?.participantB?.entry} layout="inline" />
+                  <span>(Call {call.call_number})</span>
                 </span>
               ))}
             </div>
@@ -325,10 +332,11 @@ export const TournamentPublicPage: React.FC<TournamentPublicPageProps> = ({
       )}
 
       {/* Pill Navigation Tabs */}
-      <div className="mx-auto max-w-[1180px] px-4 md:px-5 pt-7">
-        <div className="inline-flex flex-wrap items-center gap-1 rounded-full bg-[#E4FFE6] p-1.5 border border-[#CBE9D3]">
+      <div className="mx-auto max-w-[1180px] px-4 pt-4">
+        <div className="inline-flex flex-wrap items-center gap-1 rounded-full bg-[#E4FFE6] p-1 border border-[#CBE9D3]">
           {[
             { id: 'schedule', label: 'Schedule', icon: Calendar },
+            { id: 'bracket', label: 'Lineups & Bracket', icon: Trophy },
             { id: 'standings', label: 'Standings', icon: Trophy },
             { id: 'player', label: 'My Matches & Verify', icon: History },
             { id: 'winners', label: 'Winners Podium', icon: Award },
@@ -340,7 +348,7 @@ export const TournamentPublicPage: React.FC<TournamentPublicPageProps> = ({
                 key={item.id}
                 type="button"
                 onClick={() => setTab(item.id as typeof tab)}
-                className={`inline-flex h-10 items-center gap-2 rounded-full px-5 text-xs font-semibold whitespace-nowrap cursor-pointer transition-colors ${
+                className={`inline-flex h-9 items-center gap-1.5 rounded-full px-4 text-xs font-semibold whitespace-nowrap cursor-pointer transition-colors ${
                   active
                     ? 'bg-[#272838] text-[#E4FF1A]'
                     : 'text-[#272838] hover:bg-white/70'
@@ -354,10 +362,10 @@ export const TournamentPublicPage: React.FC<TournamentPublicPageProps> = ({
         </div>
       </div>
 
-      <main className="mx-auto max-w-[1180px] px-4 md:px-5 py-8 pb-20">
+      <main className="mx-auto max-w-[1180px] px-4 py-4 pb-14">
         {tab === 'schedule' && (
-          <div className="space-y-5">
-            <div className="rounded-[24px] bg-[#E4FFE6]/55 p-5 border border-[#CBE9D3] grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
+          <div className="space-y-4">
+            <div className="rounded-[18px] bg-[#E4FFE6]/55 p-3.5 border border-[#CBE9D3] grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5">
               <div className="relative">
                 <Search className="absolute left-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-[#565A70]" />
                 <input
@@ -426,66 +434,75 @@ export const TournamentPublicPage: React.FC<TournamentPublicPageProps> = ({
                 </p>
               </div>
             ) : (
-              <div className="overflow-x-auto rounded-[28px] bg-white border border-[#CBE9D3]">
-                <table className="w-full text-left text-sm">
+              <div className="overflow-x-auto rounded-[20px] bg-white border border-[#CBE9D3]">
+                <table className="w-full text-left text-xs">
                   <thead className="border-b border-[#CBE9D3] bg-[#E4FFE6] label-caps text-[#272838]">
                     <tr>
-                      <th className="px-5 py-3.5">Match</th>
-                      <th className="px-4 py-3.5">Est. Time</th>
-                      <th className="px-4 py-3.5">Court</th>
-                      <th className="px-4 py-3.5">Event · Stage</th>
-                      <th className="px-4 py-3.5">Matchup</th>
-                      <th className="px-4 py-3.5">Score</th>
-                      <th className="px-5 py-3.5">Status</th>
+                      <th className="px-3.5 py-2.5">Match</th>
+                      <th className="px-3 py-2.5">Est. Time</th>
+                      <th className="px-3 py-2.5">Court</th>
+                      <th className="px-3 py-2.5">Event · Stage</th>
+                      <th className="px-3 py-2.5">Matchup</th>
+                      <th className="px-3 py-2.5">Score</th>
+                      <th className="px-3.5 py-2.5">Status</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-[#CBE9D3]">
-                    {filteredMatches.map((m) => {
-                      const scoreText =
-                        m.games.length > 0
-                          ? m.games.map((g) => `${g.score_a}-${g.score_b}`).join(', ')
-                          : '—';
-                      return (
-                        <tr key={m.id} className="hover:bg-[#E4FFE6]/35">
-                          <td className="px-5 py-3.5 font-mono-num font-bold">#{m.match_number}</td>
-                          <td className="px-4 py-3.5 font-mono-num">
-                            {formatTime(
-                              m.schedule_item?.estimated_start_at ??
-                                m.schedule_item?.planned_start_at
-                            )}
-                          </td>
-                          <td className="px-4 py-3.5 font-semibold">
-                            {m.court?.name ?? 'Unassigned'}
-                          </td>
-                          <td className="px-4 py-3.5">
-                            <div className="font-semibold">{m.event?.label ?? 'Event'}</div>
-                            <div className="text-xs text-[#565A70]">
-                              {m.stage}
-                              {m.pool ? ` · ${m.pool.name}` : ''}
-                            </div>
-                          </td>
-                          <td className="px-4 py-3.5">
-                            <div className="font-semibold">
-                              {m.participantA?.entry?.label ??
-                                (m.participantA?.source_type === 'Pool Rank'
-                                  ? `Pool Rank #${m.participantA.source_rank}`
-                                  : 'TBD')}
-                            </div>
-                            <div className="text-xs text-[#565A70]">
-                              vs{' '}
-                              {m.participantB?.entry?.label ??
-                                (m.participantB?.source_type === 'Pool Rank'
-                                  ? `Pool Rank #${m.participantB.source_rank}`
-                                  : 'TBD')}
-                            </div>
-                          </td>
-                          <td className="px-4 py-3.5 font-mono-num font-bold">{scoreText}</td>
-                          <td className="px-5 py-3.5 text-xs font-semibold text-[#127475]">
-                            {m.status}
-                          </td>
-                        </tr>
-                      );
-                    })}
+                    {(() => {
+                      const poolLookup = new Map(pools.map((p) => [p.id, p]));
+                      const matchLookup = new Map(matches.map((x) => [x.id, x]));
+                      return filteredMatches.map((m) => {
+                        const scoreText =
+                          m.games.length > 0
+                            ? m.games.map((g) => `${g.score_a}-${g.score_b}`).join(', ')
+                            : '—';
+                        const sideA = resolveMatchSide(m.participantA, poolLookup, matchLookup);
+                        const sideB = resolveMatchSide(m.participantB, poolLookup, matchLookup);
+                        return (
+                          <tr key={m.id} className="hover:bg-[#E4FFE6]/35">
+                            <td className="px-3.5 py-2.5 font-mono-num font-bold">#{m.match_number}</td>
+                            <td className="px-3 py-2.5 font-mono-num">
+                              {formatTime(
+                                m.schedule_item?.estimated_start_at ??
+                                  m.schedule_item?.planned_start_at
+                              )}
+                            </td>
+                            <td className="px-3 py-2.5 font-semibold">
+                              {m.court?.name ?? 'Unassigned'}
+                            </td>
+                            <td className="px-3 py-2.5">
+                              <div className="font-semibold">{m.event?.label ?? 'Event'}</div>
+                              <div className="text-[11px] text-[#565A70]">
+                                {m.stage}
+                                {m.pool ? ` · ${m.pool.name}` : ''}
+                              </div>
+                            </td>
+                            <td className="px-3 py-2.5">
+                              <div className="space-y-1">
+                                <EntryPlayers
+                                  names={sideA.names}
+                                  isPlaceholder={sideA.isPlaceholder}
+                                  layout="inline"
+                                  className="font-semibold text-[#272838]"
+                                />
+                                <div className="border-t border-[#CBE9D3]/70 pt-1">
+                                  <EntryPlayers
+                                    names={sideB.names}
+                                    isPlaceholder={sideB.isPlaceholder}
+                                    layout="inline"
+                                    className="font-semibold text-[#272838]"
+                                  />
+                                </div>
+                              </div>
+                            </td>
+                            <td className="px-3 py-2.5 font-mono-num font-bold">{scoreText}</td>
+                            <td className="px-3.5 py-2.5 text-xs font-semibold text-[#127475]">
+                              {m.status}
+                            </td>
+                          </tr>
+                        );
+                      });
+                    })()}
                   </tbody>
                 </table>
               </div>
@@ -540,8 +557,148 @@ export const TournamentPublicPage: React.FC<TournamentPublicPageProps> = ({
           </div>
         )}
 
+        {tab === 'bracket' && (
+          <div className="space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div>
+                <h2 className="font-display text-2xl sm:text-3xl font-semibold tracking-[-0.04em]">
+                  Lineups &amp; <span className="font-serif-accent">playoff</span> bracket
+                </h2>
+                <p className="text-xs text-[#565A70] mt-0.5">
+                  Pool rosters, round-robin matchups, and semifinal-to-final progression tree.
+                </p>
+              </div>
+              <select
+                value={standingsEventId}
+                onChange={(e) => setStandingsEventId(e.target.value)}
+                className="h-9 rounded-full border border-[#CBE9D3] bg-[#E4FFE6]/50 px-4 text-xs font-semibold"
+              >
+                <option value="all">All Events</option>
+                {events.map((ev) => (
+                  <option key={ev.id} value={ev.id}>
+                    {ev.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            {(() => {
+              const entryMap = new Map(entries.map((e) => [e.id, e]));
+              const visibleEvents = events.filter(
+                (ev) =>
+                  (standingsEventId === 'all' || ev.id === standingsEventId) &&
+                  (pools.some((p) => p.event_id === ev.id) ||
+                    matches.some((m) => m.event_id === ev.id))
+              );
+
+              if (visibleEvents.length === 0) {
+                return (
+                  <div className="rounded-[20px] bg-[#E4FFE6]/50 p-8 text-center border border-[#CBE9D3]">
+                    <p className="font-semibold text-sm">
+                      Lineups and brackets appear once draws are generated.
+                    </p>
+                  </div>
+                );
+              }
+
+              return visibleEvents.map((ev) => {
+                const evPools = pools
+                  .filter((p) => p.event_id === ev.id)
+                  .sort((a, b) => a.display_order - b.display_order);
+                const evMatches = matches
+                  .filter((m) => m.event_id === ev.id)
+                  .sort((a, b) => a.match_number - b.match_number);
+                const rrMatches = evMatches.filter((m) => m.stage === 'Round Robin');
+                const playoffMatches = evMatches.filter((m) => m.stage !== 'Round Robin');
+
+                return (
+                  <div
+                    key={ev.id}
+                    className="rounded-[20px] border border-[#CBE9D3] bg-white p-3.5 sm:p-4 space-y-3.5"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#CBE9D3] pb-2.5">
+                      <div className="flex items-center gap-2">
+                        <span
+                          className="inline-block h-2.5 w-2.5 rounded-full shrink-0"
+                          style={{ backgroundColor: ev.calendar_color }}
+                        />
+                        <h3 className="font-display text-lg font-semibold tracking-[-0.02em]">
+                          {ev.label}
+                        </h3>
+                      </div>
+                      <span className="text-xs text-[#565A70] tabular-nums">
+                        {evPools.length} {evPools.length === 1 ? 'pool' : 'pools'} ·{' '}
+                        {evMatches.length} matches
+                      </span>
+                    </div>
+
+                    {evPools.length > 0 && (
+                      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+                        {evPools.map((pool) => {
+                          const peList = poolEntries
+                            .filter((pe) => pe.pool_id === pool.id)
+                            .sort((a, b) => a.position - b.position);
+                          return (
+                            <div
+                              key={pool.id}
+                              className="rounded-[16px] border border-[#CBE9D3] bg-[#E4FFE6]/65 p-3 space-y-1.5"
+                            >
+                              <div className="flex items-center justify-between">
+                                <span className="font-display text-sm font-semibold">
+                                  {pool.name}
+                                </span>
+                                <span className="text-[10px] font-semibold text-[#127475] tabular-nums">
+                                  {peList.length} entries
+                                </span>
+                              </div>
+                              <div className="divide-y divide-[#CBE9D3] text-xs">
+                                {peList.map((pe, idx) => {
+                                  const ent = entryMap.get(pe.entry_id);
+                                  return (
+                                    <div key={pe.id} className="py-1.5 flex items-center gap-2">
+                                      <span className="font-mono-num text-[10px] text-[#565A70] w-4 shrink-0">
+                                        {idx + 1}.
+                                      </span>
+                                      <EntryPlayers
+                                        entry={ent}
+                                        fallback={pe.entry_id}
+                                        layout="stacked"
+                                        className="font-semibold text-xs"
+                                      />
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+
+                    {rrMatches.length > 0 && (
+                      <RoundRobinPoolMatchups
+                        pools={evPools}
+                        matches={rrMatches}
+                        allMatches={evMatches}
+                      />
+                    )}
+
+                    {playoffMatches.length > 0 && (
+                      <PlayoffBracketTree
+                        matches={playoffMatches}
+                        pools={evPools}
+                        allMatches={evMatches}
+                      />
+                    )}
+                  </div>
+                );
+              });
+            })()}
+          </div>
+        )}
+
         {tab === 'standings' && (
-          <div id="standings" className="space-y-6">
+          <div id="standings" className="space-y-4">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
               <div>
                 <h2 className="font-display text-3xl md:text-4xl font-semibold tracking-[-0.04em]">
@@ -618,11 +775,15 @@ export const TournamentPublicPage: React.FC<TournamentPublicPageProps> = ({
                                 const diff = row.points_for - row.points_against;
                                 return (
                                   <tr key={row.id}>
-                                    <td className="px-6 py-3 font-mono-num font-bold">
+                                    <td className="px-6 py-2.5 font-mono-num font-bold">
                                       #{row.rank}
                                     </td>
-                                    <td className="px-6 py-3 font-semibold">
-                                      {entry?.label ?? row.entry_id}
+                                    <td className="px-6 py-2.5 font-semibold">
+                                      <EntryPlayers
+                                        entry={entry}
+                                        fallback={row.entry_id}
+                                        layout="inline"
+                                      />
                                     </td>
                                     <td className="px-4 py-3 text-right font-mono-num">
                                       {row.played}
@@ -717,8 +878,10 @@ export const TournamentPublicPage: React.FC<TournamentPublicPageProps> = ({
                           <div className="label-caps text-[#127475]">
                             Match #{m.match_number} · {m.event?.label} · {m.stage}
                           </div>
-                          <div className="text-lg font-semibold">
-                            {myEntry?.label ?? 'You'} vs {oppEntry?.label ?? 'TBD'}
+                          <div className="flex flex-wrap items-center gap-2 text-base font-semibold">
+                            <EntryPlayers entry={myEntry} fallback="You" layout="inline" />
+                            <span className="text-xs font-mono-num text-[#127475] px-1">•</span>
+                            <EntryPlayers entry={oppEntry} fallback="TBD" layout="inline" />
                           </div>
                           <div className="text-sm text-[#565A70] tabular-nums">
                             {m.court?.name ?? 'Court TBD'} ·{' '}
@@ -860,25 +1023,37 @@ export const TournamentPublicPage: React.FC<TournamentPublicPageProps> = ({
                         {gold && (
                           <div className="flex items-center justify-between border-b border-[#3B3C55] pb-2.5">
                             <span className="label-caps text-[#E4FF1A]">Gold</span>
-                            <span className="font-semibold">
-                              {entryMap.get(gold.entry_id)?.label ?? 'Winner'}
-                            </span>
+                            <EntryPlayers
+                              entry={entryMap.get(gold.entry_id)}
+                              fallback="Winner"
+                              layout="inline"
+                              tone="dark"
+                              className="font-semibold justify-end"
+                            />
                           </div>
                         )}
                         {silver && (
                           <div className="flex items-center justify-between border-b border-[#3B3C55] pb-2.5">
                             <span className="label-caps text-[#B1E4E3]">Silver</span>
-                            <span className="font-semibold">
-                              {entryMap.get(silver.entry_id)?.label ?? 'Runner-up'}
-                            </span>
+                            <EntryPlayers
+                              entry={entryMap.get(silver.entry_id)}
+                              fallback="Runner-up"
+                              layout="inline"
+                              tone="dark"
+                              className="font-semibold justify-end"
+                            />
                           </div>
                         )}
                         {bronze && (
                           <div className="flex items-center justify-between">
                             <span className="label-caps text-amber-300">Bronze</span>
-                            <span className="font-semibold">
-                              {entryMap.get(bronze.entry_id)?.label ?? '3rd Place'}
-                            </span>
+                            <EntryPlayers
+                              entry={entryMap.get(bronze.entry_id)}
+                              fallback="3rd Place"
+                              layout="inline"
+                              tone="dark"
+                              className="font-semibold justify-end"
+                            />
                           </div>
                         )}
                       </div>
