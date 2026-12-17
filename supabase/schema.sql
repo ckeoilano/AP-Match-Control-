@@ -155,7 +155,10 @@ BEGIN
   END LOOP;
 END $$;
 
--- 7. Enable Supabase Realtime publication for live operational tables
+-- 7. Enable Supabase Realtime publication & full replica identity for live operational tables
+ALTER TABLE public.matches REPLICA IDENTITY FULL;
+ALTER TABLE public.match_games REPLICA IDENTITY FULL;
+
 DO $$
 DECLARE
   rt_tbl TEXT;

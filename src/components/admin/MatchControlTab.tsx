@@ -252,6 +252,7 @@ export const MatchControlTab: React.FC = () => {
                 <th className="py-3 px-4">Match</th>
                 <th className="py-3 px-3">Event</th>
                 <th className="py-3 px-3">Matchup</th>
+                <th className="py-3 px-3">Score</th>
                 <th className="py-3 px-3">Court</th>
                 <th className="py-3 px-3">Status</th>
                 <th className="py-3 px-4 text-right">Call Players</th>
@@ -260,7 +261,7 @@ export const MatchControlTab: React.FC = () => {
             <tbody className="divide-y divide-[#CBE9D3]">
               {visibleMatches.length === 0 ? (
                 <tr>
-                  <td colSpan={6} className="py-8 text-center text-[#565A70]">
+                  <td colSpan={7} className="py-8 text-center text-[#565A70]">
                     No matches generated yet for this selection.
                   </td>
                 </tr>
@@ -268,6 +269,12 @@ export const MatchControlTab: React.FC = () => {
                 visibleMatches.map((m) => {
                   const sideA = resolveMatchSide(m.participantA, poolMap, matchMap);
                   const sideB = resolveMatchSide(m.participantB, poolMap, matchMap);
+                  const scoreText =
+                    m.games.length > 0
+                      ? m.games.map((g) => `${g.score_a}–${g.score_b}`).join(' · ')
+                      : m.status === 'In Progress'
+                        ? '0–0'
+                        : '—';
                   return (
                 <tr key={m.id}>
                   <td className="py-2 px-3 font-mono-num font-semibold">#{m.match_number}</td>
@@ -291,6 +298,16 @@ export const MatchControlTab: React.FC = () => {
                           className="font-semibold text-[#272838]"
                         />
                       </div>
+                    </div>
+                  </td>
+                  <td className="py-2 px-3 font-mono-num font-bold whitespace-nowrap">
+                    <div className="flex items-center gap-1.5">
+                      <span>{scoreText}</span>
+                      {m.status === 'In Progress' && (
+                        <span className="rounded bg-[#127475] px-1.5 py-0.5 text-[9px] font-bold text-[#E4FF1A]">
+                          LIVE
+                        </span>
+                      )}
                     </div>
                   </td>
                   <td className="py-2.5 px-3">

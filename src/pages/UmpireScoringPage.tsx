@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -44,6 +44,7 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
     offlineQueueCount,
     loadTournamentBySlug,
     refreshActiveTournament,
+    publishLiveScorePatch,
     enqueueOrSendScoreEvent,
     flushOfflineQueue,
   } = useTournament();
@@ -61,6 +62,16 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
     mode: 'sign' | 'dispute';
   } | null>(null);
   const [resolutionNotes, setResolutionNotes] = useState<Record<string, string>>({});
+  const seqRef = useRef<number>(1);
+  const writeQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const liveGameRef = useRef<{
+    matchId: string;
+    gameNumber: number;
+    scoreA: number;
+    scoreB: number;
+    servingSide: 'A' | 'B';
+    serverNumber: 1 | 2;
+  } | null>(null);
 
   const poolLookup = useMemo(() => new Map(pools.map((p) => [p.id, p])), [pools]);
   const matchLookup = useMemo(() => new Map(matches.map((m) => [m.id, m])), [matches]);
@@ -115,6 +126,22 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
     );
   }, [activeMatch, activeGameNumber]);
 
+  useEffect(() => {
+    if (!activeMatch) {
+      liveGameRef.current = null;
+      return;
+    }
+    const gNum = currentGame?.game_number ?? activeGameNumber ?? 1;
+    liveGameRef.current = {
+      matchId: activeMatch.id,
+      gameNumber: gNum,
+      scoreA: currentGame?.score_a ?? 0,
+      scoreB: currentGame?.score_b ?? 0,
+      servingSide: currentGame?.serving_side ?? 'A',
+      serverNumber: currentGame?.server_number ?? 2,
+    };
+  }, [activeMatch, currentGame, activeGameNumber]);
+
   const matchFormat = activeMatch?.match_format ?? activeMatch?.event?.match_format;
   const bestOf = matchFormat?.best_of ?? 1;
   const targetScore = matchFormat?.target_score ?? 11;
@@ -147,6 +174,52 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
     await refreshActiveTournament();
   };
 
+  const persistMatchGameRow = async (params: {
+    tournamentId: string;
+    matchId: string;
+    gameNumber: number;
+    scoreA: number;
+    scoreB: number;
+    servingSide: 'A' | 'B';
+    serverNumber: 1 | 2;
+    isFinal: boolean;
+  }) => {
+    const basePayload = {
+      match_id: params.matchId,
+      game_number: params.gameNumber,
+      score_a: params.scoreA,
+      score_b: params.scoreB,
+      serving_side: params.servingSide,
+      server_number: params.serverNumber,
+      is_final: params.isFinal,
+    };
+
+    const { data: existing } = await supabase
+      .from('match_games')
+      .select('id')
+      .eq('match_id', params.matchId)
+      .eq('game_number', params.gameNumber)
+      .maybeSingle();
+
+    if (existing && typeof (existing as { id?: string }).id === 'string') {
+      const { error } = await supabase
+        .from('match_games')
+        .update(basePayload)
+        .eq('id', (existing as { id: string }).id);
+      return error;
+    }
+
+    const { error: insertErr } = await supabase.from('match_games').insert(basePayload);
+    if (insertErr && insertErr.code === '23502') {
+      const { error: retryErr } = await supabase.from('match_games').insert({
+        ...basePayload,
+        tournament_id: params.tournamentId,
+      });
+      return retryErr;
+    }
+    return insertErr;
+  };
+
   const handleEnterCourt = async (courtId: string, queuedMatch?: HydratedMatch) => {
     if (!activeTournament) return;
     setSelectedCourtId(courtId);
@@ -158,13 +231,18 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
     if (queuedMatch) {
       setActiveMatchId(queuedMatch.id);
       if (activeUmpire) {
-        await supabase.from('match_umpires').insert({
-          tournament_id: activeTournament.id,
+        const muPayload = {
           match_id: queuedMatch.id,
           umpire_id: activeUmpire.id,
           court_id: courtId,
           assigned_at: new Date().toISOString(),
-        });
+        };
+        const { error: muErr } = await supabase.from('match_umpires').insert(muPayload);
+        if (muErr && muErr.code === '23502') {
+          await supabase
+            .from('match_umpires')
+            .insert({ ...muPayload, tournament_id: activeTournament.id });
+        }
       }
       await supabase.from('player_calls').insert({
         tournament_id: activeTournament.id,
@@ -190,25 +268,39 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
 
   const handleStartMatch = async () => {
     if (!activeMatch || !selectedCourtId) return;
+    const startIso = activeMatch.actual_start_at ?? new Date().toISOString();
+    publishLiveScorePatch({
+      matchId: activeMatch.id,
+      gameNumber: 1,
+      scoreA: currentGame?.score_a ?? 0,
+      scoreB: currentGame?.score_b ?? 0,
+      servingSide: currentGame?.serving_side ?? 'A',
+      serverNumber: currentGame?.server_number ?? 2,
+      isFinal: false,
+      matchStatus: 'In Progress',
+      courtId: selectedCourtId,
+      actualStartAt: startIso,
+    });
+
     await supabase
       .from('matches')
       .update({
         status: 'In Progress',
         court_id: selectedCourtId,
-        actual_start_at: activeMatch.actual_start_at ?? new Date().toISOString(),
+        actual_start_at: startIso,
       })
       .eq('id', activeMatch.id);
 
     if (activeMatch.games.length === 0) {
-      await supabase.from('match_games').insert({
-        tournament_id: activeMatch.tournament_id,
-        match_id: activeMatch.id,
-        game_number: 1,
-        score_a: 0,
-        score_b: 0,
-        serving_side: 'A',
-        server_number: 2,
-        is_final: false,
+      await persistMatchGameRow({
+        tournamentId: activeMatch.tournament_id,
+        matchId: activeMatch.id,
+        gameNumber: 1,
+        scoreA: 0,
+        scoreB: 0,
+        servingSide: 'A',
+        serverNumber: 2,
+        isFinal: false,
       });
       setActiveGameNumber(1);
     }
@@ -221,6 +313,15 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
     if (curNum >= bestOf) return;
 
     if (currentGame && !currentGame.is_final) {
+      publishLiveScorePatch({
+        matchId: activeMatch.id,
+        gameNumber: currentGame.game_number,
+        scoreA: currentGame.score_a,
+        scoreB: currentGame.score_b,
+        servingSide: currentGame.serving_side,
+        serverNumber: currentGame.server_number,
+        isFinal: true,
+      });
       await supabase
         .from('match_games')
         .update({ is_final: true })
@@ -229,24 +330,34 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
     }
 
     const nextNum = curNum + 1;
+    const nextServSide = nextNum % 2 === 1 ? 'A' : 'B';
     const existingNext = activeMatch.games.find((g) => g.game_number === nextNum);
     if (!existingNext) {
-      await supabase.from('match_games').insert({
-        tournament_id: activeMatch.tournament_id,
-        match_id: activeMatch.id,
-        game_number: nextNum,
-        score_a: 0,
-        score_b: 0,
-        serving_side: nextNum % 2 === 1 ? 'A' : 'B',
-        server_number: 2,
-        is_final: false,
+      publishLiveScorePatch({
+        matchId: activeMatch.id,
+        gameNumber: nextNum,
+        scoreA: 0,
+        scoreB: 0,
+        servingSide: nextServSide,
+        serverNumber: 2,
+        isFinal: false,
+      });
+      await persistMatchGameRow({
+        tournamentId: activeMatch.tournament_id,
+        matchId: activeMatch.id,
+        gameNumber: nextNum,
+        scoreA: 0,
+        scoreB: 0,
+        servingSide: nextServSide,
+        serverNumber: 2,
+        isFinal: false,
       });
     }
     setActiveGameNumber(nextNum);
     await refreshActiveTournament();
   };
 
-  const recordRallyAction = async (
+  const recordRallyAction = (
     type: 'Point' | 'Side-out' | 'Undo' | 'Timeout' | 'Correction',
     deltaA: number,
     deltaB: number,
@@ -254,62 +365,130 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
     nextServerNumber?: 1 | 2
   ) => {
     if (!activeTournament || !activeMatch) return;
-    const gNum = currentGame?.game_number ?? 1;
-    const curA = currentGame?.score_a ?? 0;
-    const curB = currentGame?.score_b ?? 0;
-    const newA = Math.max(0, curA + deltaA);
-    const newB = Math.max(0, curB + deltaB);
-    const servSide = nextServingSide ?? currentGame?.serving_side ?? 'A';
-    const servNum = nextServerNumber ?? currentGame?.server_number ?? 1;
+    const gNum = currentGame?.game_number ?? activeGameNumber ?? 1;
+    const prev =
+      liveGameRef.current &&
+      liveGameRef.current.matchId === activeMatch.id &&
+      liveGameRef.current.gameNumber === gNum
+        ? liveGameRef.current
+        : {
+            matchId: activeMatch.id,
+            gameNumber: gNum,
+            scoreA: currentGame?.score_a ?? 0,
+            scoreB: currentGame?.score_b ?? 0,
+            servingSide: currentGame?.serving_side ?? ('A' as const),
+            serverNumber: currentGame?.server_number ?? (2 as const),
+          };
 
-    const { error: gameUpsertErr } = await supabase.from('match_games').upsert(
-      {
-        tournament_id: activeTournament.id,
-        match_id: activeMatch.id,
-        game_number: gNum,
-        score_a: newA,
-        score_b: newB,
-        serving_side: servSide,
-        server_number: servNum,
-        is_final: false,
-      },
-      { onConflict: 'match_id,game_number' }
-    );
-    if (gameUpsertErr) {
-      setStatusFeedback(`Score sync failed: ${gameUpsertErr.message}`);
-    }
+    const newA = Math.max(0, prev.scoreA + deltaA);
+    const newB = Math.max(0, prev.scoreB + deltaB);
+    const servSide = nextServingSide ?? prev.servingSide;
+    const servNum = nextServerNumber ?? prev.serverNumber;
 
-    const nextSeq = seqCounter + 1;
-    setSeqCounter(nextSeq);
+    liveGameRef.current = {
+      matchId: activeMatch.id,
+      gameNumber: gNum,
+      scoreA: newA,
+      scoreB: newB,
+      servingSide: servSide,
+      serverNumber: servNum,
+    };
 
-    await enqueueOrSendScoreEvent({
-      tournament_id: activeTournament.id,
-      match_id: activeMatch.id,
-      game_number: gNum,
-      sequence_number: nextSeq,
-      event_type: type,
-      score_a_after: newA,
-      score_b_after: newB,
-      recorded_by_umpire_id: activeUmpire?.id ?? null,
-      client_event_id: crypto.randomUUID(),
-      recorded_at: new Date().toISOString(),
+    const shouldPromoteToLive =
+      activeMatch.status === 'Upcoming' || activeMatch.status === 'Called';
+    const effectiveCourtId = selectedCourtId || activeMatch.court_id || undefined;
+    const startIso = activeMatch.actual_start_at ?? new Date().toISOString();
+
+    publishLiveScorePatch({
+      matchId: activeMatch.id,
+      gameNumber: gNum,
+      scoreA: newA,
+      scoreB: newB,
+      servingSide: servSide,
+      serverNumber: servNum,
+      isFinal: false,
+      ...(shouldPromoteToLive
+        ? {
+            matchStatus: 'In Progress',
+            courtId: effectiveCourtId,
+            actualStartAt: startIso,
+          }
+        : {}),
     });
 
-    await refreshActiveTournament();
+    const nextSeq = Math.max(seqCounter, seqRef.current) + 1;
+    seqRef.current = nextSeq;
+    setSeqCounter(nextSeq);
+
+    const tournamentId = activeTournament.id;
+    const matchId = activeMatch.id;
+    const umpireId = activeUmpire?.id ?? null;
+
+    writeQueueRef.current = writeQueueRef.current.then(async () => {
+      if (shouldPromoteToLive) {
+        await supabase
+          .from('matches')
+          .update({
+            status: 'In Progress',
+            ...(effectiveCourtId ? { court_id: effectiveCourtId } : {}),
+            actual_start_at: startIso,
+          })
+          .eq('id', matchId);
+      }
+
+      const gameErr = await persistMatchGameRow({
+        tournamentId,
+        matchId,
+        gameNumber: gNum,
+        scoreA: newA,
+        scoreB: newB,
+        servingSide: servSide,
+        serverNumber: servNum,
+        isFinal: false,
+      });
+
+      if (gameErr) {
+        setStatusFeedback(`Score sync error: ${gameErr.message}`);
+      }
+
+      await enqueueOrSendScoreEvent({
+        tournament_id: tournamentId,
+        match_id: matchId,
+        game_number: gNum,
+        sequence_number: nextSeq,
+        event_type: type,
+        score_a_after: newA,
+        score_b_after: newB,
+        recorded_by_umpire_id: umpireId,
+        client_event_id: crypto.randomUUID(),
+        recorded_at: new Date().toISOString(),
+      });
+    });
   };
 
-  const handleSideOut = async () => {
-    if (!currentGame) return;
-    if (scoringType === 'Side-out' && currentGame.server_number === 1) {
-      await recordRallyAction('Side-out', 0, 0, currentGame.serving_side, 2);
+  const handleSideOut = () => {
+    const gNum = currentGame?.game_number ?? activeGameNumber ?? 1;
+    const curSide =
+      liveGameRef.current?.gameNumber === gNum
+        ? liveGameRef.current.servingSide
+        : (currentGame?.serving_side ?? 'A');
+    const curServer =
+      liveGameRef.current?.gameNumber === gNum
+        ? liveGameRef.current.serverNumber
+        : (currentGame?.server_number ?? 2);
+
+    if (scoringType === 'Side-out' && curServer === 1) {
+      recordRallyAction('Side-out', 0, 0, curSide, 2);
     } else {
-      const nextSide = currentGame.serving_side === 'A' ? 'B' : 'A';
-      await recordRallyAction('Side-out', 0, 0, nextSide, 1);
+      const nextSide = curSide === 'A' ? 'B' : 'A';
+      recordRallyAction('Side-out', 0, 0, nextSide, 1);
     }
   };
 
   const handleEndMatch = async () => {
     if (!activeMatch) return;
+    await writeQueueRef.current;
+
     const totalA = activeMatch.games.reduce((acc, g) => acc + (g.score_a > g.score_b ? 1 : 0), 0);
     const totalB = activeMatch.games.reduce((acc, g) => acc + (g.score_b > g.score_a ? 1 : 0), 0);
 
@@ -335,6 +514,16 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
     const actualEnd = new Date().toISOString();
 
     if (currentGame) {
+      publishLiveScorePatch({
+        matchId: activeMatch.id,
+        gameNumber: currentGame.game_number,
+        scoreA: currentGame.score_a,
+        scoreB: currentGame.score_b,
+        servingSide: currentGame.serving_side,
+        serverNumber: currentGame.server_number,
+        isFinal: true,
+        matchStatus: nextStatus,
+      });
       await supabase
         .from('match_games')
         .update({ is_final: true })

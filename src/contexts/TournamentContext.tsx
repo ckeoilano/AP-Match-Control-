@@ -23,6 +23,7 @@ import type {
   MatchFormat,
   MatchGame,
   MatchParticipant,
+  MatchStatus,
   MatchUmpire,
   Player,
   PlayerCall,
@@ -39,6 +40,19 @@ import type {
   TournamentSettings,
   Umpire,
 } from '../types/database';
+
+export interface LiveScorePatchPayload {
+  matchId: string;
+  gameNumber: number;
+  scoreA: number;
+  scoreB: number;
+  servingSide: 'A' | 'B';
+  serverNumber: 1 | 2;
+  isFinal?: boolean;
+  matchStatus?: MatchStatus;
+  courtId?: string;
+  actualStartAt?: string;
+}
 
 interface QueuedScoreEvent {
   payload: Omit<ScoreEvent, 'id' | 'created_at' | 'updated_at'>;
@@ -81,6 +95,7 @@ interface TournamentContextValue {
   loadTournaments: () => Promise<void>;
   loadTournamentBySlug: (slug: string) => Promise<void>;
   refreshActiveTournament: () => Promise<void>;
+  publishLiveScorePatch: (patch: LiveScorePatchPayload) => void;
   enqueueOrSendScoreEvent: (
     event: Omit<ScoreEvent, 'id' | 'created_at' | 'updated_at'>
   ) => Promise<boolean>;
@@ -439,6 +454,81 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
   }, [activeSlug, fetchTournamentData]);
 
   const realtimeRefreshTimerRef = useRef<number | null>(null);
+  const realtimeChannelRef = useRef<ReturnType<typeof supabase.channel> | null>(null);
+  const broadcastTabChannelRef = useRef<BroadcastChannel | null>(null);
+
+  const applyLiveScorePatch = useCallback((patch: LiveScorePatchPayload) => {
+    const nowIso = new Date().toISOString();
+    setMatchGames((prev) => {
+      const idx = prev.findIndex(
+        (g) => g.match_id === patch.matchId && g.game_number === patch.gameNumber
+      );
+      if (idx >= 0) {
+        const next = [...prev];
+        next[idx] = {
+          ...next[idx],
+          score_a: patch.scoreA,
+          score_b: patch.scoreB,
+          serving_side: patch.servingSide,
+          server_number: patch.serverNumber,
+          is_final: patch.isFinal ?? next[idx].is_final,
+          updated_at: nowIso,
+        };
+        return next;
+      }
+      const created: MatchGame = {
+        id: `live-${patch.matchId}-g${patch.gameNumber}`,
+        match_id: patch.matchId,
+        game_number: patch.gameNumber,
+        score_a: patch.scoreA,
+        score_b: patch.scoreB,
+        serving_side: patch.servingSide,
+        server_number: patch.serverNumber,
+        is_final: patch.isFinal ?? false,
+        created_at: nowIso,
+        updated_at: nowIso,
+      };
+      return [...prev, created];
+    });
+
+    if (patch.matchStatus || patch.courtId || patch.actualStartAt) {
+      setRawMatches((prev) =>
+        prev.map((m) =>
+          m.id === patch.matchId
+            ? {
+                ...m,
+                status: patch.matchStatus ?? m.status,
+                court_id: patch.courtId ?? m.court_id,
+                actual_start_at: patch.actualStartAt ?? m.actual_start_at,
+                updated_at: nowIso,
+              }
+            : m
+        )
+      );
+    }
+  }, []);
+
+  const publishLiveScorePatch = useCallback(
+    (patch: LiveScorePatchPayload) => {
+      applyLiveScorePatch(patch);
+      const ch = realtimeChannelRef.current as
+        | { send?: (msg: { type: 'broadcast'; event: string; payload: unknown }) => Promise<unknown> | void }
+        | null;
+      if (ch && typeof ch.send === 'function') {
+        void ch.send({
+          type: 'broadcast',
+          event: 'live_score_patch',
+          payload: patch,
+        });
+      }
+      try {
+        broadcastTabChannelRef.current?.postMessage(patch);
+      } catch {
+        // ignore BroadcastChannel errors in unsupported contexts
+      }
+    },
+    [applyLiveScorePatch]
+  );
 
   const scheduleRealtimeRefresh = useCallback(() => {
     if (realtimeRefreshTimerRef.current !== null) {
@@ -450,16 +540,41 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     }, 150);
   }, [refreshActiveTournament]);
 
-  // Realtime channel scoped per tournament
+  // Realtime channel scoped per tournament (Postgres Changes + instant Broadcast)
   useEffect(() => {
     if (!activeTournament) {
+      realtimeChannelRef.current = null;
       setRealtimeConnected(false);
       return;
     }
 
     const tid = activeTournament.id;
+
+    let tabCh: BroadcastChannel | null = null;
+    try {
+      if (typeof BroadcastChannel !== 'undefined') {
+        tabCh = new BroadcastChannel(`rallypoint-live:${tid}`);
+        tabCh.onmessage = (ev) => {
+          if (ev.data && typeof ev.data === 'object') {
+            applyLiveScorePatch(ev.data as LiveScorePatchPayload);
+          }
+        };
+      }
+    } catch {
+      tabCh = null;
+    }
+    broadcastTabChannelRef.current = tabCh;
+
     const channel = supabase
-      .channel(`tournament:${tid}`)
+      .channel(`tournament:${tid}`, {
+        config: { broadcast: { self: false } },
+      })
+      .on('broadcast', { event: 'live_score_patch' }, (msg) => {
+        const payload = (msg as { payload?: LiveScorePatchPayload })?.payload;
+        if (payload?.matchId) {
+          applyLiveScorePatch(payload);
+        }
+      })
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'pools', filter: `tournament_id=eq.${tid}` },
@@ -529,15 +644,24 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         setRealtimeConnected(status === 'SUBSCRIBED');
       });
 
+    realtimeChannelRef.current = channel;
+
     return () => {
       if (realtimeRefreshTimerRef.current !== null) {
         window.clearTimeout(realtimeRefreshTimerRef.current);
         realtimeRefreshTimerRef.current = null;
       }
+      realtimeChannelRef.current = null;
+      broadcastTabChannelRef.current = null;
+      try {
+        tabCh?.close();
+      } catch {
+        // ignore close errors
+      }
       supabase.removeChannel(channel);
       setRealtimeConnected(false);
     };
-  }, [activeTournament, scheduleRealtimeRefresh]);
+  }, [activeTournament, applyLiveScorePatch, scheduleRealtimeRefresh]);
 
   // Fallback sync when phone wakes up or when WebSockets are blocked on venue Wi-Fi
   useEffect(() => {
@@ -830,6 +954,7 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         loadTournaments,
         loadTournamentBySlug,
         refreshActiveTournament,
+        publishLiveScorePatch,
         enqueueOrSendScoreEvent,
         flushOfflineQueue,
         logActivity,

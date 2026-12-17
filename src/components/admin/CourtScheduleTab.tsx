@@ -2271,17 +2271,23 @@ export const CourtScheduleTab: React.FC = () => {
                                 </span>
                               </div>
 
-                              {/* Multi-Game Series Detail (e.g. Best of 5 = up to 5 games to 11) */}
-                              {bestOf > 1 && (
+                              {/* Live / Recorded Score & Multi-Game Series Detail */}
+                              {(m.games.length > 0 || m.status === 'In Progress' || bestOf > 1) && (
                                 <div
-                                  className="text-[9.5px] font-semibold leading-tight break-words"
+                                  className="text-[9.5px] font-semibold font-mono-num leading-tight break-words"
                                   style={{ color: cardColors.accentTextColor }}
                                 >
                                   {m.games.length > 0
-                                    ? `Games (${m.games.length}/${bestOf}): ${m.games
-                                        .map((g) => `${g.score_a}-${g.score_b}`)
-                                        .join(' · ')}`
-                                    : `Up to ${bestOf} games · to ${targetScore} (first to ${Math.ceil(bestOf / 2)} wins)`}
+                                    ? bestOf > 1
+                                      ? `Games (${m.games.length}/${bestOf}): ${m.games
+                                          .map((g) => `${g.score_a}–${g.score_b}`)
+                                          .join(' · ')}`
+                                      : `Score: ${m.games
+                                          .map((g) => `${g.score_a}–${g.score_b}`)
+                                          .join(' · ')}`
+                                    : m.status === 'In Progress'
+                                      ? 'Score: 0–0'
+                                      : `Up to ${bestOf} games · to ${targetScore} (first to ${Math.ceil(bestOf / 2)} wins)`}
                                 </div>
                               )}
 
