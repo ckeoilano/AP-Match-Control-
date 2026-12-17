@@ -4,16 +4,17 @@ import {
   CheckCircle2,
   DoorOpen,
   Gavel,
-  PenTool,
+  Lock,
   RotateCcw,
   Wifi,
   WifiOff,
 } from 'lucide-react';
+import { DatabaseSetupNotice } from '../components/DatabaseSetupNotice';
 import { Navbar } from '../components/Navbar';
 import { EntryPlayers, MatchupCard, resolveMatchSide } from '../components/MatchupDisplay';
-import { SignaturePadModal } from '../components/SignaturePadModal';
 import { useTournament } from '../contexts/TournamentContext';
 import { getCourtMatchQueue } from '../lib/courtQueue';
+import { navigate } from '../lib/routing';
 import {
   cascadeCourtEstimates,
   evaluateBestOf5SeriesMatches,
@@ -21,7 +22,7 @@ import {
 } from '../lib/tournamentEngine';
 import { clearUnneededBestOf5ScheduleMatches } from '../lib/seriesCleanup';
 import { isSupabaseConfigured, supabase } from '../lib/supabase';
-import type { HydratedEntry, HydratedMatch, UmpireStatus } from '../types/database';
+import type { HydratedMatch, UmpireStatus } from '../types/database';
 
 interface UmpireScoringPageProps {
   slug: string;
@@ -35,7 +36,8 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
 }) => {
   const {
     activeTournament,
-    settings,
+    loadingTournamentData,
+    dbError,
     courts,
     umpires,
     pools,
@@ -57,12 +59,6 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
   const [activeGameNumber, setActiveGameNumber] = useState<number>(1);
   const [seqCounter, setSeqCounter] = useState<number>(1);
   const [statusFeedback, setStatusFeedback] = useState<string | null>(null);
-  const [signModal, setSignModal] = useState<{
-    match: HydratedMatch;
-    side: 'A' | 'B';
-    entry: HydratedEntry;
-    mode: 'sign' | 'dispute';
-  } | null>(null);
   const [resolutionNotes, setResolutionNotes] = useState<Record<string, string>>({});
   const [endingMatch, setEndingMatch] = useState(false);
   const [nextQueuedPrompt, setNextQueuedPrompt] = useState<{
@@ -106,12 +102,22 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
   useEffect(() => {
     if (initialUmpireId) {
       setSelectedUmpireId(initialUmpireId);
-    } else if (!selectedUmpireId && umpires.length > 0) {
+    }
+  }, [initialUmpireId]);
+
+  useEffect(() => {
+    if (!initialUmpireId && !selectedUmpireId && umpires.length > 0) {
       setSelectedUmpireId(umpires[0].id);
     }
-  }, [umpires, selectedUmpireId, initialUmpireId]);
+  }, [initialUmpireId, selectedUmpireId, umpires]);
 
   const activeUmpire = umpires.find((u) => u.id === selectedUmpireId) ?? null;
+  const unmatchedInitialUmpire = Boolean(
+    initialUmpireId &&
+      !loadingTournamentData &&
+      activeTournament &&
+      !umpires.some((u) => u.id === initialUmpireId)
+  );
 
   const activeMatch = useMemo(() => {
     if (activeMatchId) return matches.find((m) => m.id === activeMatchId) ?? null;
@@ -535,19 +541,6 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
     }
   };
 
-  const signedA = Boolean(
-    activeMatch?.participantA?.entry_id &&
-      activeMatch.verifications.some(
-        (v) => v.entry_id === activeMatch.participantA?.entry_id && !v.voided_at
-      )
-  );
-  const signedB = Boolean(
-    activeMatch?.participantB?.entry_id &&
-      activeMatch.verifications.some(
-        (v) => v.entry_id === activeMatch.participantB?.entry_id && !v.voided_at
-      )
-  );
-
   const handleEndMatch = async () => {
     if (!activeMatch || endingMatch) return;
     setEndingMatch(true);
@@ -577,9 +570,7 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
               ? activeMatch.participantA?.entry_id
               : activeMatch.participantB?.entry_id;
 
-      const bothSigned = signedA && signedB;
-      const requireSig = settings?.require_score_signature ?? true;
-      const nextStatus = !requireSig || bothSigned ? 'Completed' : 'Pending Signature';
+      const nextStatus = 'Completed';
       const actualEnd = new Date().toISOString();
 
       if (currentGame) {
@@ -660,11 +651,7 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
           `Series clinched (${seriesWinsA}–${seriesWinsB})! Cleared unneeded scheduled match${clearedMatchNumbers.length > 1 ? 'es' : ''} #${clearedMatchNumbers.join(', #')} from the court schedule.`
         );
       } else {
-        setStatusFeedback(
-          nextStatus === 'Pending Signature'
-            ? 'Match ended and saved as Pending Signature until both sides sign.'
-            : 'Match completed and verified.'
-        );
+        setStatusFeedback('Match completed and saved.');
       }
       await refreshActiveTournament();
 
@@ -749,25 +736,95 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
       })
       .eq('id', challengeId);
 
-    await supabase.from('matches').update({ status: 'Pending Signature' }).eq('id', matchId);
+    await supabase.from('matches').update({ status: 'Completed' }).eq('id', matchId);
     await refreshActiveTournament();
   };
+
+  if (loadingTournamentData && !activeTournament) {
+    return (
+      <div className="min-h-screen bg-[#1B1C28] text-[#F4F7FB]">
+        <Navbar dark activeSection="umpire" />
+        <div className="mx-auto max-w-[1180px] px-4 py-12">
+          <div className="h-44 rounded-[24px] bg-[#272838] border border-[#3B3C55] animate-pulse" />
+        </div>
+      </div>
+    );
+  }
+
+  if (!activeTournament) {
+    return (
+      <div className="min-h-screen bg-[#1B1C28] text-[#F4F7FB]">
+        <Navbar dark activeSection="umpire" />
+        {dbError && <DatabaseSetupNotice error={dbError} onRetry={() => loadTournamentBySlug(slug)} />}
+        <main className="mx-auto max-w-lg px-4 py-20 text-center space-y-4">
+          <Lock className="h-12 w-12 text-[#E4FF1A] mx-auto" />
+          <h1 className="font-display text-3xl font-semibold tracking-[-0.04em]">
+            Tournament unavailable
+          </h1>
+          <p className="text-sm text-[#A9ABC2] leading-relaxed">
+            This umpire link could not load tournament <span className="font-mono-num text-white">{slug}</span>.
+            Ask the organizer to verify the tournament status is set to Published or Ongoing (Draft
+            tournaments are hidden from umpire devices).
+          </p>
+          <div className="flex flex-wrap justify-center gap-3 pt-1">
+            <button
+              type="button"
+              onClick={() => loadTournamentBySlug(slug)}
+              className="h-11 rounded-full bg-[#E4FF1A] px-6 text-sm font-semibold text-[#272838] cursor-pointer"
+            >
+              Retry Connection
+            </button>
+            <button
+              type="button"
+              onClick={() => navigate('/')}
+              className="h-11 rounded-full border border-[#3B3C55] px-6 text-sm font-semibold text-white cursor-pointer"
+            >
+              Back to Directory
+            </button>
+          </div>
+        </main>
+      </div>
+    );
+  }
 
   return (
     <div className="min-h-screen bg-[#1B1C28] text-[#F4F7FB]">
       <Navbar tournament={activeTournament} dark activeSection="umpire" />
 
       <main className="mx-auto max-w-[1180px] px-4 md:px-5 py-5 space-y-4">
+        {unmatchedInitialUmpire && (
+          <div className="rounded-[18px] bg-amber-500/15 border border-amber-400/40 px-4 py-3 text-xs text-amber-200 flex items-start gap-2.5">
+            <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5 text-amber-300" />
+            <div>
+              <span className="font-semibold text-white">
+                This personal umpire QR/link did not match an active umpire profile
+              </span>{' '}
+              — the umpire may have been re-created or deleted. Select your name below or ask
+              Match Control for a refreshed link.
+            </div>
+          </div>
+        )}
+
         <div className="rounded-[22px] bg-[#272838] p-4 sm:p-5 border border-[#3B3C55] flex flex-col md:flex-row md:items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-4">
             <div>
-              <div className="label-caps text-[#B1E4E3]">Official Umpire Console</div>
+              <div className="flex items-center gap-2">
+                <div className="label-caps text-[#B1E4E3]">Official Umpire Console</div>
+                {activeUmpire && initialUmpireId === activeUmpire.id && (
+                  <span className="rounded-full bg-[#E4FF1A]/15 border border-[#E4FF1A]/40 px-2 py-0.5 text-[10px] font-semibold text-[#E4FF1A]">
+                    Personal Link
+                  </span>
+                )}
+              </div>
               <select
                 value={selectedUmpireId}
                 onChange={(e) => setSelectedUmpireId(e.target.value)}
                 className="mt-1.5 h-10 rounded-full bg-[#1B1C28] border border-[#3B3C55] px-4 text-sm font-semibold text-white"
               >
                 {umpires.length === 0 && <option value="">No Umpires Registered</option>}
+                {unmatchedInitialUmpire && (
+                  <option value={initialUmpireId}>Select your umpire name…</option>
+                )}
                 {umpires.map((u) => (
                   <option key={u.id} value={u.id}>
                     {u.display_name} {u.is_head_umpire ? '(Head Umpire)' : ''}
@@ -1073,48 +1130,6 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
                   <RotateCcw className="h-4 w-4 text-[#E4FF1A]" />
                   Side-Out / Switch Server
                 </button>
-                {activeMatch.participantA?.entry && (
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setSignModal({
-                        match: activeMatch,
-                        side: 'A',
-                        entry: activeMatch.participantA!.entry!,
-                        mode: 'sign',
-                      })
-                    }
-                    className={`inline-flex h-11 items-center gap-2 rounded-full border px-4 text-xs font-semibold cursor-pointer ${
-                      signedA
-                        ? 'border-[#127475] bg-[#127475]/25 text-[#B1E4E3]'
-                        : 'border-[#3B3C55] text-white'
-                    }`}
-                  >
-                    {signedA ? <CheckCircle2 className="h-3.5 w-3.5 text-[#E4FF1A]" /> : <PenTool className="h-3.5 w-3.5" />}
-                    {signedA ? 'Side A Signed' : 'Sign Side A'}
-                  </button>
-                )}
-                {activeMatch.participantB?.entry && (
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setSignModal({
-                        match: activeMatch,
-                        side: 'B',
-                        entry: activeMatch.participantB!.entry!,
-                        mode: 'sign',
-                      })
-                    }
-                    className={`inline-flex h-11 items-center gap-2 rounded-full border px-4 text-xs font-semibold cursor-pointer ${
-                      signedB
-                        ? 'border-[#127475] bg-[#127475]/25 text-[#B1E4E3]'
-                        : 'border-[#3B3C55] text-white'
-                    }`}
-                  >
-                    {signedB ? <CheckCircle2 className="h-3.5 w-3.5 text-[#E4FF1A]" /> : <PenTool className="h-3.5 w-3.5" />}
-                    {signedB ? 'Side B Signed' : 'Sign Side B'}
-                  </button>
-                )}
               </div>
 
               <div className="flex flex-wrap gap-2">
@@ -1209,86 +1224,6 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
           </section>
         )}
       </main>
-
-      {signModal && (
-        <SignaturePadModal
-          match={signModal.match}
-          side={signModal.side}
-          entry={signModal.entry}
-          mode={signModal.mode}
-          onClose={() => setSignModal(null)}
-          onSubmitSignature={async ({ entryId, playerId, signatureDataUrl }) => {
-            const match = signModal.match;
-            const baseVerification = {
-              match_id: match.id,
-              entry_id: entryId,
-              signed_by_player_id: playerId,
-              signature_path: signatureDataUrl,
-              signed_score: {
-                games: match.games.map((g) => ({
-                  game_number: g.game_number,
-                  score_a: g.score_a,
-                  score_b: g.score_b,
-                })),
-              },
-              signed_at: new Date().toISOString(),
-            };
-
-            let { error: sigErr } = await supabase
-              .from('score_verifications')
-              .insert(baseVerification);
-
-            if (sigErr && sigErr.code === '23502') {
-              const retryRes = await supabase.from('score_verifications').insert({
-                ...baseVerification,
-                tournament_id: match.tournament_id,
-              });
-              sigErr = retryRes.error;
-            }
-
-            if (sigErr) {
-              throw new Error(sigErr.message);
-            }
-
-            const existingOther = match.verifications.some(
-              (v) => v.entry_id !== entryId && !v.voided_at
-            );
-            if (existingOther && match.status === 'Pending Signature') {
-              const { error: completeErr } = await supabase
-                .from('matches')
-                .update({ status: 'Completed' })
-                .eq('id', match.id);
-              if (completeErr) {
-                throw new Error(completeErr.message);
-              }
-              try {
-                await clearUnneededBestOf5ScheduleMatches(match.event_id);
-              } catch {
-                // non-blocking
-              }
-              setStatusFeedback('Both sides signed. Match completed and verified.');
-              const cId =
-                selectedCourtId || match.court_id || match.schedule_item?.court_id || '';
-              if (cId) {
-                const remaining = matches.filter((x) => x.id !== match.id);
-                const nextUp = getCourtMatchQueue(cId, remaining).queuedMatches[0] ?? null;
-                if (nextUp) {
-                  const cObj = courts.find((c) => c.id === cId);
-                  setNextQueuedPrompt({
-                    courtId: cId,
-                    courtName: cObj?.name ?? 'Court',
-                    match: nextUp,
-                  });
-                }
-              }
-            } else {
-              setStatusFeedback(`Signature saved for Side ${signModal.side}.`);
-            }
-            await refreshActiveTournament();
-          }}
-          onSubmitDispute={async () => {}}
-        />
-      )}
 
       {nextQueuedPrompt && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#1B1C28]/80 p-4 backdrop-blur-sm">

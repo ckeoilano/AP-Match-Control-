@@ -59,7 +59,6 @@ export const TournamentSetupTab: React.FC = () => {
   const [awardSlots, setAwardSlots] = useState<AwardingSlotConfig[]>([]);
   const [awardMin, setAwardMin] = useState(15);
   const [allowMulti, setAllowMulti] = useState(true);
-  const [requireSig, setRequireSig] = useState(true);
 
   const [newCourtName, setNewCourtName] = useState('');
   const [newCatName, setNewCatName] = useState('');
@@ -133,7 +132,6 @@ export const TournamentSetupTab: React.FC = () => {
       setAwardSlots(hydratedSlots);
       setAwardMin(settings.awarding_minutes);
       setAllowMulti(settings.allow_multiple_events);
-      setRequireSig(settings.require_score_signature);
     }
   }, [settings, activeTournament, activeScheduleVersion, scheduleBlocks]);
 
@@ -235,7 +233,7 @@ export const TournamentSetupTab: React.FC = () => {
         awarding_mode: dbAwardMode,
         awarding_minutes: awardMin,
         allow_multiple_events: allowMulti,
-        require_score_signature: requireSig,
+        require_score_signature: false,
       },
       { onConflict: 'tournament_id' }
     );
@@ -859,15 +857,6 @@ export const TournamentSetupTab: React.FC = () => {
               className="h-4 w-4 accent-[#127475]"
             />
             Allow players in multiple categories
-          </label>
-          <label className="inline-flex items-center gap-2.5 cursor-pointer">
-            <input
-              type="checkbox"
-              checked={requireSig}
-              onChange={(e) => setRequireSig(e.target.checked)}
-              className="h-4 w-4 accent-[#127475]"
-            />
-            Require player signatures before finalizing standings
           </label>
         </div>
       </form>

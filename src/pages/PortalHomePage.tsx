@@ -81,13 +81,6 @@ export const PortalHomePage: React.FC = () => {
                   <span>Browse Tournaments</span>
                   <ArrowUpRight className="h-4 w-4" />
                 </button>
-                <button
-                  type="button"
-                  onClick={() => navigate('/admin')}
-                  className="inline-flex h-12 items-center rounded-full bg-[#272838]/80 backdrop-blur-md border border-white/20 px-6 text-sm font-medium text-white hover:border-[#E4FF1A] cursor-pointer"
-                >
-                  Open Organizer Console
-                </button>
               </div>
             </div>
 
@@ -196,11 +189,11 @@ export const PortalHomePage: React.FC = () => {
             </h3>
             <p className="mt-2 text-sm text-[#565A70] max-w-md mx-auto leading-relaxed">
               {tournaments.length === 0
-                ? 'Sign in to the Admin Console to create and publish your first tournament.'
+                ? 'No published tournaments are listed right now. Check back soon for live schedules and standings.'
                 : 'Clear the search box or switch tournament status to view all events.'}
             </p>
-            <div className="mt-6 flex justify-center gap-3">
-              {tournaments.length > 0 ? (
+            {tournaments.length > 0 && (
+              <div className="mt-6 flex justify-center gap-3">
                 <button
                   type="button"
                   onClick={() => {
@@ -211,16 +204,8 @@ export const PortalHomePage: React.FC = () => {
                 >
                   Reset Filters
                 </button>
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => navigate('/admin')}
-                  className="h-11 rounded-full bg-[#E4FF1A] px-6 text-sm font-semibold text-[#272838] cursor-pointer"
-                >
-                  Open Organizer Console
-                </button>
-              )}
-            </div>
+              </div>
+            )}
           </div>
         ) : (
           <div className="mt-8 grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
@@ -377,10 +362,13 @@ export const PortalHomePage: React.FC = () => {
             <div className="pt-6">
               <button
                 type="button"
-                onClick={() => navigate('/admin')}
+                onClick={() => {
+                  const el = document.getElementById('tournaments');
+                  el?.scrollIntoView({ behavior: 'smooth' });
+                }}
                 className="h-10 rounded-full bg-[#272838] px-5 text-xs font-semibold text-white cursor-pointer"
               >
-                Launch Match Control
+                View Live Standings
               </button>
             </div>
           </div>
@@ -414,11 +402,15 @@ export const PortalHomePage: React.FC = () => {
               <button type="button" onClick={() => navigate('/')} className="hover:underline cursor-pointer">
                 Directory
               </button>
-              <button type="button" onClick={() => navigate('/admin')} className="hover:underline cursor-pointer">
-                Admin Console
-              </button>
-              <button type="button" onClick={() => navigate('/login')} className="hover:underline cursor-pointer">
-                Staff Sign In
+              <button
+                type="button"
+                onClick={() => {
+                  const el = document.getElementById('tournaments');
+                  el?.scrollIntoView({ behavior: 'smooth' });
+                }}
+                className="hover:underline cursor-pointer"
+              >
+                Live Tournaments
               </button>
             </div>
           </div>

@@ -923,7 +923,7 @@ export const CourtScheduleTab: React.FC = () => {
         awarding_mode: settings?.awarding_mode ?? 'Per Event',
         awarding_minutes: settings?.awarding_minutes ?? 15,
         allow_multiple_events: settings?.allow_multiple_events ?? true,
-        require_score_signature: settings?.require_score_signature ?? true,
+        require_score_signature: false,
       },
       { onConflict: 'tournament_id' }
     );
@@ -946,7 +946,7 @@ export const CourtScheduleTab: React.FC = () => {
       awarding_mode: settings?.awarding_mode ?? 'Per Event',
       awarding_minutes: settings?.awarding_minutes ?? 15,
       allow_multiple_events: settings?.allow_multiple_events ?? true,
-      require_score_signature: settings?.require_score_signature ?? true,
+      require_score_signature: false,
       prevent_simultaneous_matches: draftPreventSimultaneous,
       prevent_three_consecutive_games: draftPreventThreeConsecutive,
     };

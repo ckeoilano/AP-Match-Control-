@@ -35,6 +35,12 @@ export const SignaturePadModal: React.FC<SignaturePadModalProps> = ({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   useEffect(() => {
+    if (!entry.players.some((p) => p.id === selectedPlayerId)) {
+      setSelectedPlayerId(entry.players[0]?.id ?? '');
+    }
+  }, [entry.id, entry.players, selectedPlayerId]);
+
+  useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
     const ctx = canvas.getContext('2d');
@@ -106,7 +112,7 @@ export const SignaturePadModal: React.FC<SignaturePadModalProps> = ({
         const dataUrl = canvasRef.current.toDataURL('image/png');
         await onSubmitSignature({
           entryId: entry.id,
-          playerId: selectedPlayerId || null,
+          playerId: selectedPlayerId || entry.players[0]?.id || null,
           signatureDataUrl: dataUrl,
         });
       } else {

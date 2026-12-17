@@ -230,7 +230,14 @@ export const CheckInPage: React.FC<CheckInPageProps> = ({ slug, token }) => {
               <span>Booth QR Code</span>
             </div>
             <div className="mx-auto inline-block rounded-[18px] bg-white p-4">
-              <QRCodeSVG value={boothQrUrl} size={180} />
+              <QRCodeSVG
+                value={boothQrUrl}
+                size={180}
+                marginSize={4}
+                level="M"
+                bgColor="#FFFFFF"
+                fgColor="#272838"
+              />
             </div>
             <p className="text-xs text-[#A9ABC2] leading-relaxed">
               Display at the registration booth. Players scan, confirm their name, and jump directly

@@ -12,6 +12,7 @@ interface AuthContextValue {
   permissionError: string | null;
   isSuperAdmin: boolean;
   canAccessAdmin: boolean;
+  canAccessHandler: boolean;
   hasTournamentAccess: (tournamentId: string, allowedRoles?: UserRoleType[]) => boolean;
   signIn: (email: string, password: string) => Promise<{ error: string | null }>;
   signUp: (email: string, password: string, fullName: string) => Promise<{ error: string | null; message?: string }>;
@@ -88,7 +89,38 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           .eq('user_id', activeProfile.id)
           .is('revoked_at', null);
 
-        setRoles((rolesData as UserRole[]) ?? []);
+        let userRoles = (rolesData as UserRole[]) ?? [];
+
+        // Bootstrap the very first Super Admin if no Super Admin exists in user_roles yet
+        if (!userRoles.some((r) => r.role === 'Super Admin')) {
+          try {
+            const { data: existingSupers } = await supabase
+              .from('user_roles')
+              .select('id')
+              .eq('role', 'Super Admin')
+              .is('revoked_at', null)
+              .limit(1);
+            if (Array.isArray(existingSupers) && existingSupers.length === 0) {
+              const { data: createdRole } = await supabase
+                .from('user_roles')
+                .insert({
+                  user_id: activeProfile.id,
+                  role: 'Super Admin',
+                  tournament_id: null,
+                  assigned_by: activeProfile.id,
+                })
+                .select('*')
+                .single();
+              if (createdRole) {
+                userRoles = [...userRoles, createdRole as UserRole];
+              }
+            }
+          } catch {
+            // Non-blocking if RLS prevents reading all user_roles
+          }
+        }
+
+        setRoles(userRoles);
       } else {
         setRoles([]);
       }
@@ -155,7 +187,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   };
 
   const isSuperAdmin = roles.some((r) => r.role === 'Super Admin' && !r.revoked_at);
-  const canAccessAdmin =
+  const canAccessAdmin = isSuperAdmin;
+  const canAccessHandler =
     isSuperAdmin ||
     roles.some(
       (r) =>
@@ -187,6 +220,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         permissionError,
         isSuperAdmin,
         canAccessAdmin,
+        canAccessHandler,
         hasTournamentAccess,
         signIn,
         signUp,

@@ -5,6 +5,7 @@ import { parseRoute, type AppRoute } from './lib/routing';
 import { AdminDashboardPage } from './pages/AdminDashboardPage';
 import { AuthPage } from './pages/AuthPage';
 import { CheckInPage } from './pages/CheckInPage';
+import { HandlerConsolePage } from './pages/HandlerConsolePage';
 import { LiveBoardPage } from './pages/LiveBoardPage';
 import { PortalHomePage } from './pages/PortalHomePage';
 import { TournamentPublicPage } from './pages/TournamentPublicPage';
@@ -38,6 +39,14 @@ function RouterView() {
           slug={route.slug}
           token={route.token}
           umpireId={route.umpireId}
+        />
+      );
+    case 'tournament-handler':
+      return (
+        <HandlerConsolePage
+          slug={route.slug}
+          token={route.token}
+          initialTab={route.tab}
         />
       );
     case 'tournament-admin':

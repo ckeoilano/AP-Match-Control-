@@ -287,11 +287,9 @@ export const LiveBoardPage: React.FC<LiveBoardPageProps> = ({ slug }) => {
                 ? 'LIVE'
                 : isCourtCalled
                   ? 'CALLED'
-                  : liveMatch?.status === 'Pending Signature'
-                    ? 'SIGNING'
-                    : liveMatch
-                      ? 'NEXT'
-                      : 'OPEN';
+                  : liveMatch
+                    ? 'NEXT'
+                    : 'OPEN';
 
               return (
                 <div

@@ -176,3 +176,20 @@ BEGIN
     END;
   END LOOP;
 END $$;
+
+-- 8. Allow score_verifications.signed_by_player_id to be nullable when an entry has no linked player row
+DO $$
+BEGIN
+  IF EXISTS (
+    SELECT 1
+    FROM information_schema.columns
+    WHERE table_schema = 'public'
+      AND table_name = 'score_verifications'
+      AND column_name = 'signed_by_player_id'
+      AND is_nullable = 'NO'
+  ) THEN
+    ALTER TABLE public.score_verifications
+      ALTER COLUMN signed_by_player_id DROP NOT NULL;
+  END IF;
+END $$;
+

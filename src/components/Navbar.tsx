@@ -10,34 +10,47 @@ interface NavbarProps {
   activeSection?: string;
 }
 
-export const Navbar: React.FC<NavbarProps> = ({ tournament, dark = false, activeSection }) => {
-  const { user, canAccessAdmin } = useAuth();
+export const Navbar: React.FC<NavbarProps> = ({ tournament, dark: _dark = false, activeSection }) => {
+  const { isSuperAdmin, hasTournamentAccess } = useAuth();
   const [mobileOpen, setMobileOpen] = useState(false);
 
   const base = tournament ? tournamentBasePath(tournament.slug) : '';
+  const isStaffView = activeSection === 'admin' || activeSection === 'handler' || activeSection === 'umpire';
 
   const links = tournament
-    ? [
-        { label: 'Schedule', href: `${base || '/'}`, section: 'schedule' },
-        { label: 'Live Board', href: `${base}/board`, section: 'board' },
-        { label: 'Standings', href: `${base || '/'}#standings`, section: 'standings' },
-        { label: 'Check-In', href: `${base}/checkin`, section: 'checkin' },
-        { label: 'Umpire', href: `${base}/umpire`, section: 'umpire' },
-      ]
+    ? activeSection === 'umpire'
+      ? [
+          { label: 'Schedule', href: `${base || '/'}`, section: 'schedule' },
+          { label: 'Live Board', href: `${base}/board`, section: 'board' },
+          { label: 'Standings', href: `${base || '/'}#standings`, section: 'standings' },
+        ]
+      : [
+          { label: 'Schedule', href: `${base || '/'}`, section: 'schedule' },
+          { label: 'Live Board', href: `${base}/board`, section: 'board' },
+          { label: 'Standings', href: `${base || '/'}#standings`, section: 'standings' },
+          { label: 'Check-In', href: `${base}/checkin`, section: 'checkin' },
+        ]
     : [
         { label: 'Tournaments', href: '/#tournaments', section: 'tournaments' },
         { label: 'Operations', href: '/#operations', section: 'operations' },
         { label: 'Scoring', href: '/#scoring', section: 'scoring' },
-        { label: 'Admin', href: '/admin', section: 'admin' },
       ];
 
+  const canHandleTournament =
+    Boolean(tournament) &&
+    hasTournamentAccess(tournament!.id, ['Tournament Handler', 'Match Control', 'Head Umpire']);
+
   const primaryAction = tournament
-    ? canAccessAdmin || user
-      ? { label: 'Match Control', href: `${base}/admin` }
-      : { label: 'Staff Sign In', href: '/login' }
-    : user
-      ? { label: 'Admin Console', href: '/admin' }
-      : { label: 'Staff Sign In', href: '/login' };
+    ? activeSection === 'umpire'
+      ? { label: 'Live Board', href: `${base}/board` }
+      : isSuperAdmin
+        ? { label: 'Organizer Console', href: `${base}/organizer` }
+        : canHandleTournament && !isStaffView
+          ? { label: 'Handler Console', href: `${base}/handler` }
+          : { label: 'Live Board', href: `${base}/board` }
+    : isSuperAdmin
+      ? { label: 'Organizer Console', href: '/organizer' }
+      : { label: 'Browse Tournaments', href: '/#tournaments' };
 
   const handleLinkClick = (e: React.MouseEvent<HTMLAnchorElement>, href: string) => {
     setMobileOpen(false);

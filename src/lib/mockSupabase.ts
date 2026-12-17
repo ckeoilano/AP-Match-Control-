@@ -160,7 +160,7 @@ function createSeedDatabase(): Record<string, Row[]> {
         awarding_mode: 'Per Event',
         awarding_minutes: 15,
         allow_multiple_events: true,
-        require_score_signature: true,
+        require_score_signature: false,
         created_at: ts,
         updated_at: ts,
       },

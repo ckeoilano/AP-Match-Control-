@@ -287,6 +287,29 @@ export const PlayersImportTab: React.FC = () => {
 
     let importedCount = 0;
 
+    const insertEntryPlayer = async (params: {
+      entryId: string;
+      playerId: string;
+      position: number;
+      isPrimaryContact: boolean;
+    }) => {
+      const payload = {
+        entry_id: params.entryId,
+        player_id: params.playerId,
+        position: params.position,
+        is_primary_contact: params.isPrimaryContact,
+      };
+      const { error } = await supabase.from('entry_players').insert(payload);
+      if (error && error.code === '23502') {
+        const retry = await supabase.from('entry_players').insert({
+          ...payload,
+          tournament_id: activeTournament.id,
+        });
+        return retry.error;
+      }
+      return error;
+    };
+
     for (const row of previewRows) {
       let resultingEntryId: string | null = null;
       if (
@@ -362,21 +385,20 @@ export const PlayersImportTab: React.FC = () => {
 
           if (entryData?.id) {
             resultingEntryId = entryData.id;
-            const { error: ep1Err } = await supabase.from('entry_players').insert({
-              entry_id: entryData.id,
-              player_id: p1Id,
+            const ep1Err = await insertEntryPlayer({
+              entryId: entryData.id,
+              playerId: p1Id,
               position: 1,
-              is_primary_contact: true,
+              isPrimaryContact: true,
             });
             let ep2Err: { message: string } | null = null;
             if (p2Id) {
-              const res2 = await supabase.from('entry_players').insert({
-                entry_id: entryData.id,
-                player_id: p2Id,
+              ep2Err = await insertEntryPlayer({
+                entryId: entryData.id,
+                playerId: p2Id,
                 position: 2,
-                is_primary_contact: false,
+                isPrimaryContact: false,
               });
-              ep2Err = res2.error;
             }
             if ((ep1Err || ep2Err) && !row.teamName?.trim()) {
               const fallbackLabel = [
@@ -496,21 +518,38 @@ export const PlayersImportTab: React.FC = () => {
         .single();
 
       if (ent?.id) {
-        const { error: ep1Err } = await supabase.from('entry_players').insert({
+        const ep1Payload = {
           entry_id: ent.id,
           player_id: p1.id,
           position: 1,
           is_primary_contact: true,
-        });
+        };
+        let { error: ep1Err } = await supabase.from('entry_players').insert(ep1Payload);
+        if (ep1Err && ep1Err.code === '23502') {
+          const r1 = await supabase.from('entry_players').insert({
+            ...ep1Payload,
+            tournament_id: activeTournament.id,
+          });
+          ep1Err = r1.error;
+        }
         let ep2Err: { message: string } | null = null;
         if (p2Id) {
-          const res2 = await supabase.from('entry_players').insert({
+          const ep2Payload = {
             entry_id: ent.id,
             player_id: p2Id,
             position: 2,
             is_primary_contact: false,
-          });
-          ep2Err = res2.error;
+          };
+          const res2 = await supabase.from('entry_players').insert(ep2Payload);
+          if (res2.error && res2.error.code === '23502') {
+            const r2 = await supabase.from('entry_players').insert({
+              ...ep2Payload,
+              tournament_id: activeTournament.id,
+            });
+            ep2Err = r2.error;
+          } else {
+            ep2Err = res2.error;
+          }
         }
         if ((ep1Err || ep2Err) && !manualTeamName.trim()) {
           const fallbackLabel = [
@@ -565,12 +604,19 @@ export const PlayersImportTab: React.FC = () => {
           .eq('entry_id', editingEntry.id)
           .eq('position', 2);
       } else {
-        await supabase.from('entry_players').insert({
+        const partnerPayload = {
           entry_id: editingEntry.id,
           player_id: editPartnerId,
           position: 2,
           is_primary_contact: false,
-        });
+        };
+        const { error: partnerErr } = await supabase.from('entry_players').insert(partnerPayload);
+        if (partnerErr && partnerErr.code === '23502') {
+          await supabase.from('entry_players').insert({
+            ...partnerPayload,
+            tournament_id: activeTournament.id,
+          });
+        }
       }
     }
 

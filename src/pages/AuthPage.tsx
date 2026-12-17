@@ -22,7 +22,7 @@ export const AuthPage: React.FC = () => {
     if (mode === 'signin') {
       const res = await signIn(email.trim(), password);
       if (res.error) setError(res.error);
-      else navigate('/admin');
+      else navigate('/organizer');
     } else {
       if (!fullName.trim()) {
         setError('Full name is required.');
@@ -32,7 +32,7 @@ export const AuthPage: React.FC = () => {
       const res = await signUp(email.trim(), password, fullName.trim());
       if (res.error) setError(res.error);
       else if (res.message) setNotice(res.message);
-      else navigate('/admin');
+      else navigate('/organizer');
     }
     setLoading(false);
   };
@@ -66,13 +66,15 @@ export const AuthPage: React.FC = () => {
               </div>
             </div>
             <div className="flex flex-wrap gap-3 pt-2">
-              <button
-                type="button"
-                onClick={() => navigate('/admin')}
-                className="h-11 rounded-full bg-[#E4FF1A] px-6 text-sm font-semibold text-[#272838] cursor-pointer"
-              >
-                Go to Admin Console
-              </button>
+              {roles.some((r) => r.role === 'Super Admin' && !r.revoked_at) && (
+                <button
+                  type="button"
+                  onClick={() => navigate('/organizer')}
+                  className="h-11 rounded-full bg-[#E4FF1A] px-6 text-sm font-semibold text-[#272838] cursor-pointer"
+                >
+                  Open Organizer Console
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => signOut()}

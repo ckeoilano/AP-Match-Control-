@@ -17,7 +17,6 @@ import { DatabaseSetupNotice } from '../components/DatabaseSetupNotice';
 import { SignaturePadModal } from '../components/SignaturePadModal';
 import { useTournament } from '../contexts/TournamentContext';
 import { buildTournamentSubdomainUrl, navigate, tournamentBasePath } from '../lib/routing';
-import { clearUnneededBestOf5ScheduleMatches } from '../lib/seriesCleanup';
 import { evaluateBestOf5SeriesMatches } from '../lib/tournamentEngine';
 import { supabase } from '../lib/supabase';
 import type { HydratedEntry, HydratedMatch } from '../types/database';
@@ -148,51 +147,6 @@ export const TournamentPublicPage: React.FC<TournamentPublicPageProps> = ({
       return aMatch || bMatch;
     });
   }, [matches, selectedEntry]);
-
-  const handleSubmitSignature = async ({
-    entryId,
-    playerId,
-    signatureDataUrl,
-  }: {
-    entryId: string;
-    playerId: string | null;
-    signatureDataUrl: string;
-  }) => {
-    if (!modalState) return;
-    const match = modalState.match;
-    const baseVerification = {
-      match_id: match.id,
-      entry_id: entryId,
-      signed_by_player_id: playerId,
-      signature_path: signatureDataUrl,
-      signed_score: {
-        games: match.games.map((g) => ({
-          game_number: g.game_number,
-          score_a: g.score_a,
-          score_b: g.score_b,
-        })),
-      },
-      signed_at: new Date().toISOString(),
-    };
-    let { error } = await supabase.from('score_verifications').insert(baseVerification);
-    if (error && error.code === '23502') {
-      const retry = await supabase.from('score_verifications').insert({
-        ...baseVerification,
-        tournament_id: match.tournament_id,
-      });
-      error = retry.error;
-    }
-    if (error) throw new Error(error.message);
-
-    const existingOther = match.verifications.some(
-      (v) => v.entry_id !== entryId && !v.voided_at
-    );
-    if (existingOther && match.status === 'Pending Signature') {
-      await supabase.from('matches').update({ status: 'Completed' }).eq('id', match.id);
-      await clearUnneededBestOf5ScheduleMatches(match.event_id);
-    }
-    await refreshActiveTournament();
-  };
 
   const handleSubmitDispute = async ({
     entryId,
@@ -905,9 +859,6 @@ export const TournamentPublicPage: React.FC<TournamentPublicPageProps> = ({
                     const mySide: 'A' | 'B' = isSideA ? 'A' : 'B';
                     const myEntry = isSideA ? m.participantA?.entry : m.participantB?.entry;
                     const oppEntry = isSideA ? m.participantB?.entry : m.participantA?.entry;
-                    const mySigned = myEntry
-                      ? m.verifications.some((v) => v.entry_id === myEntry.id && !v.voided_at)
-                      : false;
 
                     return (
                       <div
@@ -939,46 +890,23 @@ export const TournamentPublicPage: React.FC<TournamentPublicPageProps> = ({
                         </div>
 
                         <div className="flex flex-wrap items-center gap-3">
-                          {mySigned ? (
-                            <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#127475]">
-                              <CheckCircle2 className="h-4 w-4" />
-                              Score Signed
-                            </span>
-                          ) : (
-                            myEntry &&
+                          {myEntry &&
                             (m.status === 'Pending Signature' || m.status === 'Completed') && (
-                              <>
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    setModalState({
-                                      match: m,
-                                      side: mySide,
-                                      entry: myEntry,
-                                      mode: 'sign',
-                                    })
-                                  }
-                                  className="h-10 rounded-full bg-[#E4FF1A] px-5 text-xs font-semibold text-[#272838] cursor-pointer"
-                                >
-                                  Verify & Sign Score
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    setModalState({
-                                      match: m,
-                                      side: mySide,
-                                      entry: myEntry,
-                                      mode: 'dispute',
-                                    })
-                                  }
-                                  className="h-10 rounded-full border border-[#CBE9D3] px-4 text-xs font-semibold text-[#272838] cursor-pointer"
-                                >
-                                  Dispute Score
-                                </button>
-                              </>
-                            )
-                          )}
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setModalState({
+                                    match: m,
+                                    side: mySide,
+                                    entry: myEntry,
+                                    mode: 'dispute',
+                                  })
+                                }
+                                className="h-10 rounded-full border border-[#CBE9D3] px-4 text-xs font-semibold text-[#272838] cursor-pointer"
+                              >
+                                Dispute Score
+                              </button>
+                            )}
                         </div>
                       </div>
                     );
@@ -1113,7 +1041,7 @@ export const TournamentPublicPage: React.FC<TournamentPublicPageProps> = ({
           entry={modalState.entry}
           mode={modalState.mode}
           onClose={() => setModalState(null)}
-          onSubmitSignature={handleSubmitSignature}
+          onSubmitSignature={async () => {}}
           onSubmitDispute={handleSubmitDispute}
         />
       )}

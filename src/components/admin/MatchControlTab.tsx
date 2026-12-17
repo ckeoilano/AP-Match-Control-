@@ -1,10 +1,11 @@
 import React, { useState } from 'react';
-import { Award, Bell, Check, Copy, Link2, Plus, QrCode, UserPlus } from 'lucide-react';
+import { Award, Bell, Check, Copy, ExternalLink, Link2, Plus, QrCode, UserPlus } from 'lucide-react';
 import { QRCodeSVG } from 'qrcode.react';
 import { useAuth } from '../../contexts/AuthContext';
 import { useTournament } from '../../contexts/TournamentContext';
+import { copyTextToClipboard, getRecommendedShareOrigin, sha256Hex } from '../../lib/clipboard';
 import { getCourtMatchQueue } from '../../lib/courtQueue';
-import { tournamentBasePath } from '../../lib/routing';
+import { navigate, tournamentBasePath } from '../../lib/routing';
 import { clearUnneededBestOf5ScheduleMatches } from '../../lib/seriesCleanup';
 import { supabase } from '../../lib/supabase';
 import type { HydratedMatch, MatchStatus, MedalType } from '../../types/database';
@@ -34,8 +35,11 @@ export const MatchControlTab: React.FC = () => {
   const [umpName, setUmpName] = useState('');
   const [umpPhone, setUmpPhone] = useState('');
   const [umpHead, setUmpHead] = useState(false);
+  const [umpError, setUmpError] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [qrCopied, setQrCopied] = useState(false);
   const [qrUmpireId, setQrUmpireId] = useState<string | null>(null);
+  const [usePublicShareUrl, setUsePublicShareUrl] = useState(false);
 
   const [awardEventId, setAwardEventId] = useState(events[0]?.id ?? '');
   const [goldEntryId, setGoldEntryId] = useState('');
@@ -45,6 +49,12 @@ export const MatchControlTab: React.FC = () => {
   if (!activeTournament) return null;
 
   const base = tournamentBasePath(activeTournament.slug);
+  const { origin: currentOrigin, isPrivateDevPreview, publicPreviewOrigin } =
+    getRecommendedShareOrigin();
+  const shareOrigin =
+    isPrivateDevPreview && usePublicShareUrl && publicPreviewOrigin
+      ? publicPreviewOrigin
+      : currentOrigin;
 
   const handleCallPlayers = async (match: HydratedMatch, overrideCourtId?: string) => {
     const courtId =
@@ -157,7 +167,8 @@ export const MatchControlTab: React.FC = () => {
   const handleAddUmpire = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!umpName.trim()) return;
-    const { data: ump } = await supabase
+    setUmpError(null);
+    const { data: ump, error } = await supabase
       .from('umpires')
       .insert({
         tournament_id: activeTournament.id,
@@ -169,19 +180,22 @@ export const MatchControlTab: React.FC = () => {
       .select('id')
       .single();
 
-    if (ump?.id) {
-      const rawToken = crypto.randomUUID();
-      const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(rawToken));
-      const tokenHash = Array.from(new Uint8Array(buf))
-        .map((b) => b.toString(16).padStart(2, '0'))
-        .join('');
+    if (error || !ump?.id) {
+      setUmpError(error?.message || 'Unable to add umpire. Check your permissions or database connection.');
+      return;
+    }
 
+    try {
+      const rawToken = crypto.randomUUID();
+      const tokenHash = await sha256Hex(rawToken);
       await supabase.from('access_links').insert({
         tournament_id: activeTournament.id,
         purpose: 'Umpire',
         umpire_id: ump.id,
         token_hash: tokenHash,
       });
+    } catch {
+      // Non-blocking if anonymous handler lacks access_links insert permission
     }
 
     setUmpName('');
@@ -191,13 +205,15 @@ export const MatchControlTab: React.FC = () => {
   };
 
   const getUmpirePersonalUrl = (umpireId: string) => {
-    return `${window.location.origin}${base}/umpire?umpire=${umpireId}`;
+    return `${shareOrigin}${base}/umpire?umpire=${umpireId}`;
   };
 
   const copyUmpireLink = async (umpireId: string) => {
-    await navigator.clipboard.writeText(getUmpirePersonalUrl(umpireId));
-    setCopiedId(umpireId);
-    setTimeout(() => setCopiedId(null), 2000);
+    const ok = await copyTextToClipboard(getUmpirePersonalUrl(umpireId));
+    if (ok) {
+      setCopiedId(umpireId);
+      setTimeout(() => setCopiedId((prev) => (prev === umpireId ? null : prev)), 2000);
+    }
   };
 
   const handleSaveAwards = async (e: React.FormEvent) => {
@@ -373,7 +389,6 @@ export const MatchControlTab: React.FC = () => {
                 const latestGame = m && m.games.length > 0 ? m.games[m.games.length - 1] : null;
                 const isLive = m?.status === 'In Progress';
                 const isCalled = m?.status === 'Called';
-                const isPendingSig = m?.status === 'Pending Signature';
                 const catDiv = m
                   ? [m.event?.category?.name, m.event?.division?.name].filter(Boolean).join(' · ') ||
                     m.event?.label ||
@@ -439,12 +454,7 @@ export const MatchControlTab: React.FC = () => {
                               Called{m?.active_call ? ` #${m.active_call.call_number}` : ''}
                             </span>
                           )}
-                          {isPendingSig && (
-                            <span className="rounded-[7px] bg-amber-300 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-[#272838]">
-                              Sign
-                            </span>
-                          )}
-                          {!isLive && !isCalled && !isPendingSig && (
+                          {!isLive && !isCalled && (
                             <span className="rounded-[7px] bg-[#1B1C28] border border-[#3B3C55] px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-[#B1E4E3]">
                               {m ? 'Next Up' : 'Open'}
                             </span>
@@ -594,7 +604,6 @@ export const MatchControlTab: React.FC = () => {
                               'Upcoming',
                               'Called',
                               'In Progress',
-                              'Pending Signature',
                               'Completed',
                               'Delayed',
                               'Cancelled',
@@ -738,7 +747,6 @@ export const MatchControlTab: React.FC = () => {
                               'Upcoming',
                               'Called',
                               'In Progress',
-                              'Pending Signature',
                               'Completed',
                               'Delayed',
                               'Cancelled',
@@ -783,7 +791,25 @@ export const MatchControlTab: React.FC = () => {
       {/* Umpire Registry & Personal Links */}
       <section className="rounded-[20px] bg-[#272838] text-white p-4 sm:p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <h3 className="font-display text-xl font-semibold tracking-[-0.02em]">Umpires</h3>
+          <div>
+            <h3 className="font-display text-xl font-semibold tracking-[-0.02em]">Umpires</h3>
+            {isPrivateDevPreview && publicPreviewOrigin && (
+              <p className="text-[11px] text-[#B1E4E3] mt-0.5">
+                {usePublicShareUrl
+                  ? 'Target: Shared URL (ais-pre-...). Requires clicking Share/Publish in AI Studio first or it returns 404.'
+                  : 'Target: Active Preview URL (ais-dev-...). Works in your browser now; Share/Publish before sending QR codes to other phones.'}
+              </p>
+            )}
+          </div>
+          {isPrivateDevPreview && publicPreviewOrigin && (
+            <button
+              type="button"
+              onClick={() => setUsePublicShareUrl((v) => !v)}
+              className="h-8 rounded-[9px] border border-[#3B3C55] px-3 text-[11px] font-semibold text-[#E4FF1A] hover:border-[#E4FF1A] cursor-pointer"
+            >
+              {usePublicShareUrl ? 'Use Active Preview URL' : 'Preview Shared URL (ais-pre-)'}
+            </button>
+          )}
         </div>
 
         <form onSubmit={handleAddUmpire} className="flex flex-wrap items-center gap-2.5">
@@ -820,10 +846,16 @@ export const MatchControlTab: React.FC = () => {
           </button>
         </form>
 
+        {umpError && (
+          <div className="rounded-[12px] bg-red-500/15 border border-red-400/40 px-3.5 py-2 text-xs text-red-200">
+            {umpError}
+          </div>
+        )}
+
         <div className="divide-y divide-[#3B3C55] text-xs">
           {umpires.map((u) => (
             <div key={u.id} className="py-2.5 flex flex-wrap items-center justify-between gap-3">
-              <div>
+              <div className="min-w-0">
                 <div className="flex items-baseline gap-2">
                   <span className="font-semibold text-sm text-white">{u.display_name}</span>
                   {u.is_head_umpire && (
@@ -831,6 +863,9 @@ export const MatchControlTab: React.FC = () => {
                   )}
                 </div>
                 <div className="text-[#A9ABC2] mt-0.5">{u.status}</div>
+                <div className="font-mono-num text-[10.5px] text-[#B1E4E3]/80 truncate max-w-md mt-0.5">
+                  {getUmpirePersonalUrl(u.id)}
+                </div>
               </div>
               <div className="flex items-center gap-1.5">
                 <button
@@ -852,7 +887,10 @@ export const MatchControlTab: React.FC = () => {
                 </button>
                 <button
                   type="button"
-                  onClick={() => setQrUmpireId(u.id)}
+                  onClick={() => {
+                    setQrCopied(false);
+                    setQrUmpireId(u.id);
+                  }}
                   className="inline-flex h-8 items-center gap-1.5 rounded-[9px] bg-[#B1E4E3] px-3 font-semibold text-[#272838] cursor-pointer"
                 >
                   <QrCode className="h-3.5 w-3.5" />
@@ -973,19 +1011,65 @@ export const MatchControlTab: React.FC = () => {
           onClick={() => setQrUmpireId(null)}
         >
           <div
-            className="rounded-[28px] bg-white p-7 text-center space-y-4 max-w-xs w-full border border-[#CBE9D3]"
+            className="rounded-[28px] bg-white p-7 text-center space-y-4 max-w-sm w-full border border-[#CBE9D3]"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="label-caps text-[#127475]">Personal Umpire Access</div>
-            <h4 className="font-display text-2xl font-semibold tracking-[-0.03em]">
+            <h4 className="font-display text-2xl font-semibold tracking-[-0.03em] text-[#272838]">
               {qrUmpire.display_name}
             </h4>
-            <div className="mx-auto inline-block p-3.5 rounded-[18px] border border-[#CBE9D3] bg-[#E4FFE6]/40">
-              <QRCodeSVG value={getUmpirePersonalUrl(qrUmpire.id)} size={180} />
+            <div className="mx-auto inline-block p-4 rounded-[18px] border border-[#CBE9D3] bg-white">
+              <QRCodeSVG
+                value={getUmpirePersonalUrl(qrUmpire.id)}
+                size={200}
+                marginSize={4}
+                level="M"
+                bgColor="#FFFFFF"
+                fgColor="#272838"
+              />
             </div>
             <div className="text-[11px] font-mono-num break-all text-[#565A70] flex items-center gap-1.5 justify-center">
               <Link2 className="h-3 w-3 shrink-0" />
               <span>{getUmpirePersonalUrl(qrUmpire.id)}</span>
+            </div>
+            {isPrivateDevPreview && publicPreviewOrigin && (
+              <button
+                type="button"
+                onClick={() => setUsePublicShareUrl((v) => !v)}
+                className="w-full h-8 rounded-full border border-[#CBE9D3] bg-[#E4FFE6]/60 text-[11px] font-semibold text-[#127475] cursor-pointer"
+              >
+                {usePublicShareUrl
+                  ? 'Target: Shared URL (ais-pre- · needs Share/Publish)'
+                  : 'Target: Active Preview URL (ais-dev-)'}
+              </button>
+            )}
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={async () => {
+                  const ok = await copyTextToClipboard(getUmpirePersonalUrl(qrUmpire.id));
+                  if (ok) {
+                    setQrCopied(true);
+                    setTimeout(() => setQrCopied(false), 2000);
+                  }
+                }}
+                className="inline-flex h-10 items-center justify-center gap-1.5 rounded-full bg-[#E4FF1A] text-xs font-semibold text-[#272838] cursor-pointer"
+              >
+                {qrCopied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                {qrCopied ? 'Copied!' : 'Copy Link'}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const id = qrUmpire.id;
+                  setQrUmpireId(null);
+                  navigate(`${base}/umpire?umpire=${id}`);
+                }}
+                className="inline-flex h-10 items-center justify-center gap-1.5 rounded-full border border-[#CBE9D3] text-xs font-semibold text-[#272838] cursor-pointer"
+              >
+                <ExternalLink className="h-3.5 w-3.5" />
+                Open Link
+              </button>
             </div>
             <button
               type="button"

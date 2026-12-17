@@ -1,16 +1,21 @@
 import React, { useEffect, useState } from 'react';
 import {
+  Calendar,
   Check,
   ChevronDown,
-  Copy,
-  Calendar,
   ClipboardCheck,
+  Copy,
+  KeyRound,
+  Link2,
+  Lock,
   Plus,
+  RefreshCw,
   Settings,
   ShieldCheck,
   Shuffle,
   Tv,
   Users,
+  X,
 } from 'lucide-react';
 import { Navbar } from '../components/Navbar';
 import { DatabaseSetupNotice } from '../components/DatabaseSetupNotice';
@@ -21,6 +26,7 @@ import { PlayersImportTab } from '../components/admin/PlayersImportTab';
 import { TournamentSetupTab } from '../components/admin/TournamentSetupTab';
 import { useAuth } from '../contexts/AuthContext';
 import { useTournament } from '../contexts/TournamentContext';
+import { copyTextToClipboard, getRecommendedShareOrigin, sha256Hex } from '../lib/clipboard';
 import { navigate, tournamentBasePath } from '../lib/routing';
 import { supabase } from '../lib/supabase';
 import schemaSql from '../../supabase/schema.sql?raw';
@@ -31,8 +37,7 @@ interface AdminDashboardPageProps {
 }
 
 export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ slug, initialTab }) => {
-  const { user, profile, roles, loading: authLoading, isSuperAdmin, hasTournamentAccess } =
-    useAuth();
+  const { user, profile, loading: authLoading, isSuperAdmin, signOut } = useAuth();
   const {
     tournaments,
     activeTournament,
@@ -40,8 +45,12 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ slug, in
     courts,
     matches,
     checkIns,
+    umpires,
+    scheduleVersions,
+    activeScheduleVersion,
     loadTournaments,
     loadTournamentBySlug,
+    refreshActiveTournament,
     logActivity,
   } = useTournament();
 
@@ -58,6 +67,13 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ slug, in
   );
 
   const [showCreateModal, setShowCreateModal] = useState(false);
+  const [showLinksModal, setShowLinksModal] = useState(false);
+  const [usePublicShareOrigin, setUsePublicShareOrigin] = useState(false);
+  const [copiedLinkKey, setCopiedLinkKey] = useState<string | null>(null);
+  const [handlerRawToken, setHandlerRawToken] = useState<string | null>(null);
+  const [handlerTokenBusy, setHandlerTokenBusy] = useState(false);
+  const [handlerTokenErr, setHandlerTokenErr] = useState<string | null>(null);
+
   const [newTName, setNewTName] = useState('');
   const [newTSlug, setNewTSlug] = useState('');
   const [newTVenue, setNewTVenue] = useState('');
@@ -67,19 +83,29 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ slug, in
   const [createErr, setCreateErr] = useState<string | null>(null);
   const [copiedSql, setCopiedSql] = useState(false);
 
-  const accessibleTournaments = isSuperAdmin
-    ? tournaments
-    : roles.length > 0
-      ? tournaments.filter((t) => hasTournamentAccess(t.id))
-      : tournaments;
+  const accessibleTournaments = isSuperAdmin ? tournaments : [];
 
   useEffect(() => {
+    if (!isSuperAdmin) return;
     if (slug) {
       loadTournamentBySlug(slug);
     } else if (!activeTournament && accessibleTournaments[0]) {
       loadTournamentBySlug(accessibleTournaments[0].slug);
     }
-  }, [slug, activeTournament, accessibleTournaments, loadTournamentBySlug]);
+  }, [isSuperAdmin, slug, activeTournament, accessibleTournaments, loadTournamentBySlug]);
+
+  useEffect(() => {
+    if (!activeTournament) {
+      setHandlerRawToken(null);
+      return;
+    }
+    try {
+      const saved = localStorage.getItem(`rallypoint_organizer_handler_token_${activeTournament.id}`);
+      setHandlerRawToken(saved || null);
+    } catch {
+      setHandlerRawToken(null);
+    }
+  }, [activeTournament]);
 
   const handleCreateTournament = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -89,7 +115,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ slug, in
       .replace(/[^a-z0-9]+/g, '-')
       .replace(/^-|-$/g, '');
 
-    if (!cleanSlug || ['www', 'admin', 'app', 'api'].includes(cleanSlug)) {
+    if (!cleanSlug || ['www', 'admin', 'organizer', 'app', 'api'].includes(cleanSlug)) {
       setCreateErr('Choose a valid non-reserved subdomain/slug.');
       return;
     }
@@ -132,7 +158,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ slug, in
         awarding_mode: 'Per Event',
         awarding_minutes: 15,
         allow_multiple_events: true,
-        require_score_signature: true,
+        require_score_signature: false,
       }),
       supabase.from('courts').insert([
         { tournament_id: created.id, name: 'Court 1', display_order: 1, is_active: true },
@@ -209,13 +235,118 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ slug, in
     );
   }
 
+  if (!isSuperAdmin) {
+    return (
+      <div className="min-h-screen bg-[#FFFFFF] text-[#272838]">
+        <Navbar />
+        <main className="mx-auto max-w-lg px-4 py-20 text-center space-y-5">
+          <Lock className="h-12 w-12 text-[#127475] mx-auto" />
+          <h1 className="font-display text-4xl font-semibold tracking-[-0.04em]">
+            Super Admin <span className="font-serif-accent">access</span> only
+          </h1>
+          <p className="text-sm text-[#565A70] leading-relaxed">
+            The Organizer Console is restricted to Super Admin accounts. Signed in as{' '}
+            <span className="font-semibold text-[#272838]">{profile?.email || user.email}</span>.
+          </p>
+          <div className="flex flex-wrap justify-center gap-3">
+            <button
+              type="button"
+              onClick={() => navigate('/')}
+              className="h-11 rounded-full bg-[#272838] px-6 text-sm font-semibold text-white cursor-pointer"
+            >
+              Back to Public Portal
+            </button>
+            <button
+              type="button"
+              onClick={async () => {
+                await signOut();
+                navigate('/login');
+              }}
+              className="h-11 rounded-full border border-[#CBE9D3] px-6 text-sm font-semibold text-[#272838] cursor-pointer"
+            >
+              Sign Out &amp; Switch Account
+            </button>
+          </div>
+        </main>
+      </div>
+    );
+  }
+
   const ongoingMatches = matches.filter((m) => m.status === 'In Progress').length;
   const completedMatches = matches.filter((m) => m.status === 'Completed').length;
-  const pendingSigCount = matches.filter((m) => m.status === 'Pending Signature').length;
+  const queuedMatchesCount = matches.filter(
+    (m) => m.status === 'Upcoming' || m.status === 'Called'
+  ).length;
   const disputeCount = matches.filter((m) => m.status === 'Disputed').length;
   const activeCourtsCount = courts.filter((c) => c.is_active).length;
 
   const base = activeTournament ? tournamentBasePath(activeTournament.slug) : '';
+  const { origin: currentOrigin, isPrivateDevPreview, publicPreviewOrigin } =
+    getRecommendedShareOrigin();
+  const shareOrigin =
+    isPrivateDevPreview && usePublicShareOrigin && publicPreviewOrigin
+      ? publicPreviewOrigin
+      : currentOrigin;
+  const activeTournamentPathBase = activeTournament ? `/t/${activeTournament.slug}` : '';
+
+  const hasConfiguredHandlerToken = scheduleVersions.some((sv) => {
+    const gs = sv.generation_settings as Record<string, unknown> | undefined;
+    return typeof gs?.handler_token_hash === 'string' && gs.handler_token_hash.length > 0;
+  });
+
+  const handleCopyUrl = async (key: string, value: string) => {
+    const ok = await copyTextToClipboard(value);
+    if (ok) {
+      setCopiedLinkKey(key);
+      setTimeout(() => setCopiedLinkKey((prev) => (prev === key ? null : prev)), 2000);
+    }
+  };
+
+  const handleGenerateHandlerLink = async () => {
+    if (!activeTournament) return;
+    setHandlerTokenBusy(true);
+    setHandlerTokenErr(null);
+    try {
+      const rawToken = crypto.randomUUID().replace(/-/g, '').slice(0, 20);
+      const tokenHash = await sha256Hex(rawToken);
+      const targetVersion = activeScheduleVersion ?? scheduleVersions[0] ?? null;
+
+      if (targetVersion) {
+        const nextSettings = {
+          ...(targetVersion.generation_settings || {}),
+          handler_token_hash: tokenHash,
+        };
+        const { error } = await supabase
+          .from('schedule_versions')
+          .update({ generation_settings: nextSettings })
+          .eq('id', targetVersion.id);
+        if (error) throw error;
+      } else {
+        const { error } = await supabase.from('schedule_versions').insert({
+          tournament_id: activeTournament.id,
+          version_number: 1,
+          label: 'Official Schedule v1',
+          is_active: true,
+          generation_settings: { handler_token_hash: tokenHash },
+        });
+        if (error) throw error;
+      }
+
+      try {
+        localStorage.setItem(`rallypoint_organizer_handler_token_${activeTournament.id}`, rawToken);
+      } catch {
+        // ignore storage errors
+      }
+      setHandlerRawToken(rawToken);
+      await refreshActiveTournament();
+    } catch (err) {
+      setHandlerTokenErr(
+        err instanceof Error ? err.message : 'Unable to generate handler access link.'
+      );
+    } finally {
+      setHandlerTokenBusy(false);
+    }
+  };
 
   return (
     <div className="min-h-screen bg-[#FFFFFF] text-[#272838]">
@@ -235,7 +366,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ slug, in
                   const nextSlug = e.target.value;
                   if (nextSlug) {
                     loadTournamentBySlug(nextSlug);
-                    navigate(`/t/${nextSlug}/admin`);
+                    navigate(`/t/${nextSlug}/organizer`);
                   }
                 }}
                 className="h-9 appearance-none rounded-[10px] bg-[#1B1C28] border border-[#3B3C55] pl-3 pr-8 text-xs font-semibold text-white cursor-pointer"
@@ -262,6 +393,21 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ slug, in
 
           {activeTournament && (
             <div className="flex flex-wrap items-center gap-1.5 text-xs">
+              <button
+                type="button"
+                onClick={() => setShowLinksModal(true)}
+                className="inline-flex h-8 items-center gap-1.5 rounded-[9px] bg-[#B1E4E3] px-3 font-semibold text-[#272838] hover:brightness-95 cursor-pointer"
+              >
+                <Link2 className="h-3.5 w-3.5" />
+                Links &amp; Access
+              </button>
+              <button
+                type="button"
+                onClick={() => navigate(`${base}/handler`)}
+                className="inline-flex h-8 items-center rounded-[9px] border border-[#3B3C55] px-3 font-medium hover:border-[#E4FF1A] cursor-pointer"
+              >
+                Handler Console
+              </button>
               <button
                 type="button"
                 onClick={() => navigate(`${base}/board`)}
@@ -309,8 +455,8 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ slug, in
             </div>
           </div>
           <div className="rounded-[18px] bg-white px-4 py-3 border border-[#CBE9D3]">
-            <div className="label-caps text-[#565A70]">Pending Sign</div>
-            <div className="stat-num text-2xl mt-1">{pendingSigCount}</div>
+            <div className="label-caps text-[#565A70]">Queued</div>
+            <div className="stat-num text-2xl mt-1">{queuedMatchesCount}</div>
           </div>
           <div className="rounded-[18px] bg-[#E4FFE6] px-4 py-3 border border-[#CBE9D3]">
             <div className="label-caps text-[#565A70]">Disputes</div>
@@ -512,7 +658,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ slug, in
                     <button
                       type="button"
                       onClick={async () => {
-                        await navigator.clipboard.writeText(schemaSql);
+                        await copyTextToClipboard(schemaSql);
                         setCopiedSql(true);
                         setTimeout(() => setCopiedSql(false), 2500);
                       }}
@@ -541,6 +687,341 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ slug, in
               </button>
             </div>
           </form>
+        </div>
+      )}
+
+      {showLinksModal && activeTournament && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-[#1B1C28]/75 p-4 backdrop-blur-sm"
+          onClick={() => setShowLinksModal(false)}
+        >
+          <div
+            className="w-full max-w-2xl max-h-[88vh] overflow-y-auto rounded-[28px] bg-white p-6 sm:p-7 space-y-5 border border-[#CBE9D3]"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-4">
+              <div>
+                <div className="label-caps text-[#127475]">Role-Separated Access</div>
+                <h3 className="font-display text-2xl sm:text-3xl font-semibold tracking-[-0.04em] mt-1">
+                  Tournament <span className="font-serif-accent">links</span>
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowLinksModal(false)}
+                aria-label="Close links modal"
+                className="h-9 w-9 rounded-full border border-[#CBE9D3] flex items-center justify-center text-[#565A70] hover:text-[#272838] cursor-pointer"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            {isPrivateDevPreview && publicPreviewOrigin && (
+              <div className="rounded-[18px] bg-[#E4FFE6] border border-[#CBE9D3] p-3.5 text-xs space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-semibold text-[#272838]">
+                    {usePublicShareOrigin
+                      ? 'Using Shared URL (ais-pre-) — requires app to be Shared/Published first'
+                      : 'Using Current Preview URL (ais-dev-) — works immediately in your browser'}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setUsePublicShareOrigin((v) => !v)}
+                    className="h-7 rounded-full bg-[#272838] px-3 text-[11px] font-semibold text-[#E4FF1A] cursor-pointer"
+                  >
+                    {usePublicShareOrigin ? 'Use Active Preview URL' : 'Preview Shared URL'}
+                  </button>
+                </div>
+                <p className="text-[11px] text-[#565A70]">
+                  Before sharing links or QR codes with other phones, click <strong>Share</strong>{' '}
+                  or <strong>Publish</strong> in AI Studio (otherwise{' '}
+                  <span className="font-mono-num">ais-pre-</span> returns 404, and{' '}
+                  <span className="font-mono-num">ais-dev-</span> only works in your signed-in
+                  browser).
+                </p>
+              </div>
+            )}
+
+            {/* 1. Public & Players */}
+            <div className="space-y-2">
+              <div className="label-caps text-[#127475]">Public &amp; Players</div>
+              <div className="rounded-[18px] border border-[#CBE9D3] divide-y divide-[#CBE9D3] text-xs">
+                {[
+                  {
+                    key: 'pub-portal',
+                    label: 'Tournament Portal (Schedule, Standings & Brackets)',
+                    url: `${shareOrigin}${activeTournamentPathBase}`,
+                  },
+                  {
+                    key: 'pub-board',
+                    label: 'Live TV Court Board',
+                    url: `${shareOrigin}${activeTournamentPathBase}/board`,
+                  },
+                  {
+                    key: 'pub-checkin',
+                    label: 'Registration Booth Check-In',
+                    url: `${shareOrigin}${activeTournamentPathBase}/checkin`,
+                  },
+                ].map((item) => (
+                  <div
+                    key={item.key}
+                    className="p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2"
+                  >
+                    <div className="min-w-0">
+                      <div className="font-semibold text-[#272838]">{item.label}</div>
+                      <div className="font-mono-num text-[11px] text-[#565A70] truncate">
+                        {item.url}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => handleCopyUrl(item.key, item.url)}
+                      className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full border border-[#CBE9D3] px-3.5 font-semibold text-[#272838] hover:bg-[#E4FFE6] cursor-pointer"
+                    >
+                      {copiedLinkKey === item.key ? (
+                        <>
+                          <Check className="h-3.5 w-3.5 text-[#127475]" />
+                          Copied
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="h-3.5 w-3.5" />
+                          Copy
+                        </>
+                      )}
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            {/* 2. Tournament Handlers */}
+            <div className="space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="label-caps text-[#127475]">
+                  Tournament Handlers (Match Control &amp; Court Schedule)
+                </div>
+                <button
+                  type="button"
+                  disabled={handlerTokenBusy}
+                  onClick={handleGenerateHandlerLink}
+                  className="inline-flex h-7 items-center gap-1.5 rounded-full bg-[#E4FF1A] px-3 text-[11px] font-semibold text-[#272838] cursor-pointer disabled:opacity-60"
+                >
+                  {hasConfiguredHandlerToken ? (
+                    <RefreshCw className="h-3 w-3" />
+                  ) : (
+                    <KeyRound className="h-3 w-3" />
+                  )}
+                  {handlerTokenBusy
+                    ? 'Generating…'
+                    : hasConfiguredHandlerToken
+                      ? 'Rotate Handler Link'
+                      : 'Generate Handler Link'}
+                </button>
+              </div>
+              {handlerTokenErr && (
+                <div className="rounded-[12px] bg-red-50 border border-red-200 px-3 py-2 text-xs text-red-700">
+                  {handlerTokenErr}
+                </div>
+              )}
+              <div className="rounded-[18px] border border-[#CBE9D3] divide-y divide-[#CBE9D3] text-xs">
+                <div className="p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="font-semibold text-[#272838]">
+                      Tokenized Handler Console Link
+                    </div>
+                    {handlerRawToken ? (
+                      <div className="font-mono-num text-[11px] text-[#565A70] truncate">
+                        {`${shareOrigin}${activeTournamentPathBase}/handler?token=${handlerRawToken}`}
+                      </div>
+                    ) : (
+                      <div className="text-[11px] text-[#565A70]">
+                        {hasConfiguredHandlerToken
+                          ? 'Active token was generated on another browser. Click "Rotate Handler Link" to create a new copyable link.'
+                          : 'Click "Generate Handler Link" to create a direct handler link.'}
+                      </div>
+                    )}
+                  </div>
+                  {handlerRawToken && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        handleCopyUrl(
+                          'handler-token',
+                          `${shareOrigin}${activeTournamentPathBase}/handler?token=${handlerRawToken}`
+                        )
+                      }
+                      className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full bg-[#272838] px-3.5 font-semibold text-[#E4FF1A] cursor-pointer"
+                    >
+                      {copiedLinkKey === 'handler-token' ? (
+                        <>
+                          <Check className="h-3.5 w-3.5" />
+                          Copied
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="h-3.5 w-3.5" />
+                          Copy Handler Link
+                        </>
+                      )}
+                    </button>
+                  )}
+                </div>
+                <div className="p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="font-semibold text-[#272838]">
+                      Handler Console (Signed-In Role Route)
+                    </div>
+                    <div className="font-mono-num text-[11px] text-[#565A70] truncate">
+                      {`${shareOrigin}${activeTournamentPathBase}/handler`}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      handleCopyUrl('handler-base', `${shareOrigin}${activeTournamentPathBase}/handler`)
+                    }
+                    className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full border border-[#CBE9D3] px-3.5 font-semibold text-[#272838] hover:bg-[#E4FFE6] cursor-pointer"
+                  >
+                    {copiedLinkKey === 'handler-base' ? (
+                      <>
+                        <Check className="h-3.5 w-3.5 text-[#127475]" />
+                        Copied
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="h-3.5 w-3.5" />
+                        Copy
+                      </>
+                    )}
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {/* 3. Umpires */}
+            <div className="space-y-2">
+              <div className="label-caps text-[#127475]">Umpires</div>
+              <div className="rounded-[18px] border border-[#CBE9D3] divide-y divide-[#CBE9D3] text-xs">
+                <div className="p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="font-semibold text-[#272838]">General Umpire Scoring Console</div>
+                    <div className="font-mono-num text-[11px] text-[#565A70] truncate">
+                      {`${shareOrigin}${activeTournamentPathBase}/umpire`}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      handleCopyUrl('umpire-general', `${shareOrigin}${activeTournamentPathBase}/umpire`)
+                    }
+                    className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full border border-[#CBE9D3] px-3.5 font-semibold text-[#272838] hover:bg-[#E4FFE6] cursor-pointer"
+                  >
+                    {copiedLinkKey === 'umpire-general' ? (
+                      <>
+                        <Check className="h-3.5 w-3.5 text-[#127475]" />
+                        Copied
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="h-3.5 w-3.5" />
+                        Copy
+                      </>
+                    )}
+                  </button>
+                </div>
+
+                {umpires.map((u) => {
+                  const personalUrl = `${shareOrigin}${activeTournamentPathBase}/umpire?umpire=${u.id}`;
+                  return (
+                    <div
+                      key={u.id}
+                      className="p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2"
+                    >
+                      <div className="min-w-0">
+                        <div className="font-semibold text-[#272838]">
+                          {u.display_name}{' '}
+                          {u.is_head_umpire && (
+                            <span className="text-[#127475]">(Head Umpire)</span>
+                          )}
+                        </div>
+                        <div className="font-mono-num text-[11px] text-[#565A70] truncate">
+                          {personalUrl}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => handleCopyUrl(`umpire-${u.id}`, personalUrl)}
+                        className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full border border-[#CBE9D3] px-3.5 font-semibold text-[#272838] hover:bg-[#E4FFE6] cursor-pointer"
+                      >
+                        {copiedLinkKey === `umpire-${u.id}` ? (
+                          <>
+                            <Check className="h-3.5 w-3.5 text-[#127475]" />
+                            Copied
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="h-3.5 w-3.5" />
+                            Copy
+                          </>
+                        )}
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* 4. Organizer Console (Super Admin Only) */}
+            <div className="space-y-2">
+              <div className="label-caps text-[#272838]">
+                Organizer Console (Super Admin Only — Keep Private)
+              </div>
+              <div className="rounded-[18px] bg-[#272838] text-white divide-y divide-[#3B3C55] text-xs">
+                {[
+                  {
+                    key: 'org-home',
+                    label: 'Super Admin Portal',
+                    url: `${shareOrigin}/organizer`,
+                  },
+                  {
+                    key: 'org-tournament',
+                    label: 'Tournament Organizer Console',
+                    url: `${shareOrigin}${activeTournamentPathBase}/organizer`,
+                  },
+                ].map((item) => (
+                  <div
+                    key={item.key}
+                    className="p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2"
+                  >
+                    <div className="min-w-0">
+                      <div className="font-semibold text-[#E4FF1A]">{item.label}</div>
+                      <div className="font-mono-num text-[11px] text-[#B1E4E3] truncate">
+                        {item.url}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => handleCopyUrl(item.key, item.url)}
+                      className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full border border-[#3B3C55] px-3.5 font-semibold text-white hover:border-[#E4FF1A] cursor-pointer"
+                    >
+                      {copiedLinkKey === item.key ? (
+                        <>
+                          <Check className="h-3.5 w-3.5 text-[#E4FF1A]" />
+                          Copied
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="h-3.5 w-3.5" />
+                          Copy
+                        </>
+                      )}
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
         </div>
       )}
     </div>

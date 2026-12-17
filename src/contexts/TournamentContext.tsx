@@ -975,7 +975,7 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
 
   const standings = useMemo<Standing[]>(() => {
     if (!activeTournament) return [];
-    const requireSig = settings?.require_score_signature ?? true;
+    const requireSig = false;
     const all: Standing[] = [];
     for (const pool of pools) {
       const rows = calculatePoolStandings(
