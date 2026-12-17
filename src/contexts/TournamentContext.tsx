@@ -1,0 +1,708 @@
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
+import { supabase } from '../lib/supabase';
+import { calculatePoolStandings } from '../lib/tournamentEngine';
+import type {
+  ActivityLog,
+  AgeBracket,
+  Category,
+  CheckIn,
+  Court,
+  Division,
+  Entry,
+  EntryPlayer,
+  EventAward,
+  HydratedEntry,
+  HydratedEvent,
+  HydratedMatch,
+  Match,
+  MatchChallenge,
+  MatchFormat,
+  MatchGame,
+  MatchParticipant,
+  MatchUmpire,
+  Player,
+  PlayerCall,
+  Pool,
+  PoolEntry,
+  ScheduleBlock,
+  ScheduleItem,
+  ScheduleVersion,
+  ScoreEvent,
+  ScoreVerification,
+  Standing,
+  Tournament,
+  TournamentEvent,
+  TournamentSettings,
+  Umpire,
+} from '../types/database';
+
+interface QueuedScoreEvent {
+  payload: Omit<ScoreEvent, 'id' | 'created_at' | 'updated_at'>;
+  queuedAt: string;
+}
+
+const OFFLINE_QUEUE_KEY = 'rallypoint_offline_score_queue_v1';
+
+interface TournamentContextValue {
+  tournaments: Tournament[];
+  tournamentsLoading: boolean;
+  dbError: { code?: string; message: string } | null;
+  activeTournament: Tournament | null;
+  settings: TournamentSettings | null;
+  categories: Category[];
+  divisions: Division[];
+  ageBrackets: AgeBracket[];
+  matchFormats: MatchFormat[];
+  events: HydratedEvent[];
+  courts: Court[];
+  players: Player[];
+  entries: HydratedEntry[];
+  pools: Pool[];
+  poolEntries: PoolEntry[];
+  matches: HydratedMatch[];
+  scheduleVersions: ScheduleVersion[];
+  activeScheduleVersion: ScheduleVersion | null;
+  scheduleItems: ScheduleItem[];
+  scheduleBlocks: ScheduleBlock[];
+  umpires: Umpire[];
+  matchUmpires: MatchUmpire[];
+  playerCalls: PlayerCall[];
+  checkIns: CheckIn[];
+  standings: Standing[];
+  awards: EventAward[];
+  activityLogs: ActivityLog[];
+  realtimeConnected: boolean;
+  offlineQueueCount: number;
+  loadingTournamentData: boolean;
+  loadTournaments: () => Promise<void>;
+  loadTournamentBySlug: (slug: string) => Promise<void>;
+  refreshActiveTournament: () => Promise<void>;
+  enqueueOrSendScoreEvent: (
+    event: Omit<ScoreEvent, 'id' | 'created_at' | 'updated_at'>
+  ) => Promise<boolean>;
+  flushOfflineQueue: () => Promise<void>;
+  logActivity: (params: {
+    tournamentId?: string | null;
+    actorUserId?: string | null;
+    actorUmpireId?: string | null;
+    action: string;
+    entityType: string;
+    entityId?: string | null;
+    previousData?: Record<string, unknown> | null;
+    newData?: Record<string, unknown> | null;
+  }) => Promise<void>;
+}
+
+const TournamentContext = createContext<TournamentContextValue | null>(null);
+
+export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const [tournaments, setTournaments] = useState<Tournament[]>([]);
+  const [tournamentsLoading, setTournamentsLoading] = useState(true);
+  const [dbError, setDbError] = useState<{ code?: string; message: string } | null>(null);
+
+  const [activeSlug, setActiveSlug] = useState<string | null>(null);
+  const [activeTournament, setActiveTournament] = useState<Tournament | null>(null);
+  const [loadingTournamentData, setLoadingTournamentData] = useState(false);
+
+  const [settings, setSettings] = useState<TournamentSettings | null>(null);
+  const [categories, setCategories] = useState<Category[]>([]);
+  const [divisions, setDivisions] = useState<Division[]>([]);
+  const [ageBrackets, setAgeBrackets] = useState<AgeBracket[]>([]);
+  const [matchFormats, setMatchFormats] = useState<MatchFormat[]>([]);
+  const [rawEvents, setRawEvents] = useState<TournamentEvent[]>([]);
+  const [courts, setCourts] = useState<Court[]>([]);
+  const [players, setPlayers] = useState<Player[]>([]);
+  const [rawEntries, setRawEntries] = useState<Entry[]>([]);
+  const [entryPlayers, setEntryPlayers] = useState<EntryPlayer[]>([]);
+  const [importEntryNames, setImportEntryNames] = useState<Record<string, string>>({});
+  const [pools, setPools] = useState<Pool[]>([]);
+  const [poolEntries, setPoolEntries] = useState<PoolEntry[]>([]);
+  const [rawMatches, setRawMatches] = useState<Match[]>([]);
+  const [matchParticipants, setMatchParticipants] = useState<MatchParticipant[]>([]);
+  const [matchGames, setMatchGames] = useState<MatchGame[]>([]);
+  const [scheduleVersions, setScheduleVersions] = useState<ScheduleVersion[]>([]);
+  const [scheduleItems, setScheduleItems] = useState<ScheduleItem[]>([]);
+  const [scheduleBlocks, setScheduleBlocks] = useState<ScheduleBlock[]>([]);
+  const [umpires, setUmpires] = useState<Umpire[]>([]);
+  const [matchUmpires, setMatchUmpires] = useState<MatchUmpire[]>([]);
+  const [playerCalls, setPlayerCalls] = useState<PlayerCall[]>([]);
+  const [scoreVerifications, setScoreVerifications] = useState<ScoreVerification[]>([]);
+  const [matchChallenges, setMatchChallenges] = useState<MatchChallenge[]>([]);
+  const [checkIns, setCheckIns] = useState<CheckIn[]>([]);
+  const [awards, setAwards] = useState<EventAward[]>([]);
+  const [activityLogs, setActivityLogs] = useState<ActivityLog[]>([]);
+
+  const [realtimeConnected, setRealtimeConnected] = useState(false);
+  const [offlineQueueCount, setOfflineQueueCount] = useState<number>(() => {
+    try {
+      const raw = localStorage.getItem(OFFLINE_QUEUE_KEY);
+      return raw ? (JSON.parse(raw) as QueuedScoreEvent[]).length : 0;
+    } catch {
+      return 0;
+    }
+  });
+
+  const loadTournaments = useCallback(async () => {
+    setTournamentsLoading(true);
+    const { data, error } = await supabase
+      .from('tournaments')
+      .select('*')
+      .is('deleted_at', null)
+      .order('start_date', { ascending: true });
+
+    if (error) {
+      setDbError({ code: error.code, message: error.message });
+      setTournaments([]);
+    } else {
+      setDbError(null);
+      setTournaments((data as Tournament[]) ?? []);
+    }
+    setTournamentsLoading(false);
+  }, []);
+
+  useEffect(() => {
+    loadTournaments();
+  }, [loadTournaments]);
+
+  const fetchTournamentData = useCallback(async (slug: string) => {
+    setLoadingTournamentData(true);
+    const { data: tData, error: tErr } = await supabase
+      .from('tournaments')
+      .select('*')
+      .or(`slug.eq.${slug},subdomain.eq.${slug}`)
+      .is('deleted_at', null)
+      .maybeSingle();
+
+    if (tErr) {
+      setDbError({ code: tErr.code, message: tErr.message });
+      setActiveTournament(null);
+      setLoadingTournamentData(false);
+      return;
+    }
+
+    if (!tData) {
+      setActiveTournament(null);
+      setLoadingTournamentData(false);
+      return;
+    }
+
+    const t = tData as Tournament;
+    setActiveTournament(t);
+    setDbError(null);
+
+    const tid = t.id;
+
+    const [
+      settingsRes,
+      catRes,
+      divRes,
+      ageRes,
+      fmtRes,
+      evRes,
+      courtRes,
+      entryRes,
+      poolRes,
+      matchRes,
+      svRes,
+      umpRes,
+      callRes,
+      checkInRes,
+      logRes,
+    ] = await Promise.all([
+      supabase.from('tournament_settings').select('*').eq('tournament_id', tid).maybeSingle(),
+      supabase.from('categories').select('*').eq('tournament_id', tid).order('display_order'),
+      supabase.from('divisions').select('*').eq('tournament_id', tid).order('display_order'),
+      supabase.from('age_brackets').select('*').eq('tournament_id', tid),
+      supabase.from('match_formats').select('*').eq('tournament_id', tid),
+      supabase.from('events').select('*').eq('tournament_id', tid),
+      supabase.from('courts').select('*').eq('tournament_id', tid).order('display_order'),
+      supabase.from('entries').select('*').eq('tournament_id', tid),
+      supabase.from('pools').select('*').eq('tournament_id', tid).order('display_order'),
+      supabase.from('matches').select('*').eq('tournament_id', tid).order('match_number'),
+      supabase.from('schedule_versions').select('*').eq('tournament_id', tid).order('version_number', { ascending: false }),
+      supabase.from('umpires').select('*').eq('tournament_id', tid),
+      supabase.from('player_calls').select('*').eq('tournament_id', tid).order('called_at', { ascending: false }),
+      supabase.from('check_ins').select('*').eq('tournament_id', tid).order('checked_in_at', { ascending: false }),
+      supabase.from('activity_logs').select('*').eq('tournament_id', tid).order('created_at', { ascending: false }).limit(50),
+    ]);
+
+    setSettings((settingsRes.data as TournamentSettings) ?? null);
+    setCategories((catRes.data as Category[]) ?? []);
+    setDivisions((divRes.data as Division[]) ?? []);
+    setAgeBrackets((ageRes.data as AgeBracket[]) ?? []);
+    setMatchFormats((fmtRes.data as MatchFormat[]) ?? []);
+    const evRows = (evRes.data as TournamentEvent[]) ?? [];
+    setRawEvents(evRows);
+    setCourts((courtRes.data as Court[]) ?? []);
+    const entRows = (entryRes.data as Entry[]) ?? [];
+    setRawEntries(entRows);
+    const poolRows = (poolRes.data as Pool[]) ?? [];
+    setPools(poolRows);
+    const matchRows = (matchRes.data as Match[]) ?? [];
+    setRawMatches(matchRows);
+    const svRows = (svRes.data as ScheduleVersion[]) ?? [];
+    setScheduleVersions(svRows);
+    setUmpires((umpRes.data as Umpire[]) ?? []);
+    setPlayerCalls((callRes.data as PlayerCall[]) ?? []);
+    setCheckIns((checkInRes.data as CheckIn[]) ?? []);
+    setActivityLogs((logRes.data as ActivityLog[]) ?? []);
+
+    // Dependent lookups scoped to parent IDs
+    const entryIds = entRows.map((e) => e.id);
+    const poolIds = poolRows.map((p) => p.id);
+    const matchIds = matchRows.map((m) => m.id);
+    const eventIds = evRows.map((e) => e.id);
+    const activeSv = svRows.find((s) => s.status === 'Published') ?? svRows[0];
+
+    const fetchInChunks = async <T,>(
+      table: string,
+      column: string,
+      ids: string[],
+      orderCol?: string
+    ): Promise<T[]> => {
+      if (ids.length === 0) return [];
+      const out: T[] = [];
+      const chunkSize = 80;
+      for (let i = 0; i < ids.length; i += chunkSize) {
+        const slice = ids.slice(i, i + chunkSize);
+        let q = supabase.from(table).select('*').in(column, slice);
+        if (orderCol) q = q.order(orderCol);
+        const { data } = await q;
+        if (data) out.push(...(data as T[]));
+      }
+      return out;
+    };
+
+    const [
+      epRows,
+      peRows,
+      mpRows,
+      mgRows,
+      muRows,
+      svfRows,
+      chRows,
+      awRows,
+      siRes,
+      sbRes,
+    ] = await Promise.all([
+      fetchInChunks<EntryPlayer>('entry_players', 'entry_id', entryIds),
+      fetchInChunks<PoolEntry>('pool_entries', 'pool_id', poolIds, 'position'),
+      fetchInChunks<MatchParticipant>('match_participants', 'match_id', matchIds),
+      fetchInChunks<MatchGame>('match_games', 'match_id', matchIds, 'game_number'),
+      fetchInChunks<MatchUmpire>('match_umpires', 'match_id', matchIds),
+      fetchInChunks<ScoreVerification>('score_verifications', 'match_id', matchIds),
+      fetchInChunks<MatchChallenge>('match_challenges', 'match_id', matchIds),
+      fetchInChunks<EventAward>('event_awards', 'event_id', eventIds),
+      activeSv
+        ? supabase.from('schedule_items').select('*').eq('schedule_version_id', activeSv.id)
+        : Promise.resolve({ data: [] }),
+      activeSv
+        ? supabase.from('schedule_blocks').select('*').eq('schedule_version_id', activeSv.id)
+        : Promise.resolve({ data: [] }),
+    ]);
+
+    setEntryPlayers(epRows);
+    setPoolEntries(peRows);
+    setMatchParticipants(mpRows);
+    setMatchGames(mgRows);
+    setMatchUmpires(muRows);
+    setScoreVerifications(svfRows);
+    setMatchChallenges(chRows);
+    setAwards(awRows);
+    setScheduleItems((siRes.data as ScheduleItem[]) ?? []);
+    setScheduleBlocks((sbRes.data as ScheduleBlock[]) ?? []);
+
+    const playerIds = Array.from(new Set(epRows.map((ep) => ep.player_id)));
+    const plRows = await fetchInChunks<Player>('players', 'id', playerIds);
+    setPlayers(plRows);
+
+    // Recover display names from player_import_rows for any imported entries missing entry_players
+    const epEntrySet = new Set(epRows.map((ep) => ep.entry_id));
+    const missingEpIds = entRows
+      .filter((e) => !e.team_name?.trim() && !epEntrySet.has(e.id))
+      .map((e) => e.id);
+    const recoveredNameMap: Record<string, string> = {};
+    if (missingEpIds.length > 0) {
+      try {
+        const importRows = await fetchInChunks<{
+          resulting_entry_id: string | null;
+          parsed_data: { player1?: string | null; player2?: string | null } | null;
+        }>('player_import_rows', 'resulting_entry_id', missingEpIds);
+        for (const ir of importRows) {
+          if (!ir.resulting_entry_id || !ir.parsed_data) continue;
+          const p1 = (ir.parsed_data.player1 ?? '').trim();
+          const p2 = (ir.parsed_data.player2 ?? '').trim();
+          const combined = [p1, p2].filter(Boolean).join(' / ');
+          if (combined) {
+            recoveredNameMap[ir.resulting_entry_id] = combined;
+          }
+        }
+        const entriesToBackfill = Object.entries(recoveredNameMap);
+        if (entriesToBackfill.length > 0) {
+          await Promise.all(
+            entriesToBackfill.map(([entryId, labelName]) =>
+              supabase.from('entries').update({ team_name: labelName }).eq('id', entryId)
+            )
+          );
+        }
+      } catch {
+        // Anon users cannot read player_import_rows; safe to ignore
+      }
+    }
+    setImportEntryNames(recoveredNameMap);
+
+    setLoadingTournamentData(false);
+  }, []);
+
+  const loadTournamentBySlug = useCallback(
+    async (slug: string) => {
+      setActiveSlug(slug);
+      await fetchTournamentData(slug);
+    },
+    [fetchTournamentData]
+  );
+
+  const refreshActiveTournament = useCallback(async () => {
+    if (activeSlug) {
+      await fetchTournamentData(activeSlug);
+    }
+  }, [activeSlug, fetchTournamentData]);
+
+  // Realtime channel scoped per tournament
+  useEffect(() => {
+    if (!activeTournament) {
+      setRealtimeConnected(false);
+      return;
+    }
+
+    const tid = activeTournament.id;
+    const channel = supabase
+      .channel(`tournament:${tid}`)
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'pools', filter: `tournament_id=eq.${tid}` },
+        () => refreshActiveTournament()
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'matches', filter: `tournament_id=eq.${tid}` },
+        () => refreshActiveTournament()
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'match_games' },
+        () => refreshActiveTournament()
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'player_calls', filter: `tournament_id=eq.${tid}` },
+        () => refreshActiveTournament()
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'courts', filter: `tournament_id=eq.${tid}` },
+        () => refreshActiveTournament()
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'umpires', filter: `tournament_id=eq.${tid}` },
+        () => refreshActiveTournament()
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'score_verifications' },
+        () => refreshActiveTournament()
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'match_challenges' },
+        () => refreshActiveTournament()
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'check_ins', filter: `tournament_id=eq.${tid}` },
+        () => refreshActiveTournament()
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'schedule_items' },
+        () => refreshActiveTournament()
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'schedule_blocks' },
+        () => refreshActiveTournament()
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'event_awards' },
+        () => refreshActiveTournament()
+      )
+      .subscribe((status) => {
+        setRealtimeConnected(status === 'SUBSCRIBED');
+      });
+
+    return () => {
+      supabase.removeChannel(channel);
+      setRealtimeConnected(false);
+    };
+  }, [activeTournament, refreshActiveTournament]);
+
+  const flushOfflineQueue = useCallback(async () => {
+    try {
+      const raw = localStorage.getItem(OFFLINE_QUEUE_KEY);
+      if (!raw) return;
+      const queue = JSON.parse(raw) as QueuedScoreEvent[];
+      if (queue.length === 0) return;
+
+      const remaining: QueuedScoreEvent[] = [];
+      for (const item of queue) {
+        const { error } = await supabase.from('score_events').upsert(item.payload, {
+          onConflict: 'client_event_id',
+        });
+        if (error) remaining.push(item);
+      }
+
+      localStorage.setItem(OFFLINE_QUEUE_KEY, JSON.stringify(remaining));
+      setOfflineQueueCount(remaining.length);
+    } catch {
+      // keep queue intact if offline
+    }
+  }, []);
+
+  useEffect(() => {
+    const onOnline = () => {
+      flushOfflineQueue();
+    };
+    window.addEventListener('online', onOnline);
+    return () => window.removeEventListener('online', onOnline);
+  }, [flushOfflineQueue]);
+
+  const enqueueOrSendScoreEvent = useCallback(
+    async (eventPayload: Omit<ScoreEvent, 'id' | 'created_at' | 'updated_at'>) => {
+      try {
+        const { error } = await supabase.from('score_events').upsert(eventPayload, {
+          onConflict: 'client_event_id',
+        });
+        if (!error) return true;
+      } catch {
+        // network drop fallback
+      }
+
+      try {
+        const raw = localStorage.getItem(OFFLINE_QUEUE_KEY);
+        const queue = raw ? (JSON.parse(raw) as QueuedScoreEvent[]) : [];
+        queue.push({ payload: eventPayload, queuedAt: new Date().toISOString() });
+        localStorage.setItem(OFFLINE_QUEUE_KEY, JSON.stringify(queue));
+        setOfflineQueueCount(queue.length);
+      } catch {
+        // ignore storage quota errors
+      }
+      return false;
+    },
+    []
+  );
+
+  const logActivity = useCallback(
+    async (params: {
+      tournamentId?: string | null;
+      actorUserId?: string | null;
+      actorUmpireId?: string | null;
+      action: string;
+      entityType: string;
+      entityId?: string | null;
+      previousData?: Record<string, unknown> | null;
+      newData?: Record<string, unknown> | null;
+    }) => {
+      await supabase.from('activity_logs').insert({
+        tournament_id: params.tournamentId ?? null,
+        actor_user_id: params.actorUserId ?? null,
+        actor_umpire_id: params.actorUmpireId ?? null,
+        action: params.action,
+        entity_type: params.entityType,
+        entity_id: params.entityId ?? null,
+        previous_data: params.previousData ?? null,
+        new_data: params.newData ?? null,
+      });
+    },
+    []
+  );
+
+  // Hydrated memos
+  const events = useMemo<HydratedEvent[]>(() => {
+    const catMap = new Map(categories.map((c) => [c.id, c]));
+    const divMap = new Map(divisions.map((d) => [d.id, d]));
+    const ageMap = new Map(ageBrackets.map((a) => [a.id, a]));
+    const fmtMap = new Map(matchFormats.map((f) => [f.id, f]));
+
+    return rawEvents.map((ev) => {
+      const cat = catMap.get(ev.category_id);
+      const div = divMap.get(ev.division_id);
+      const age = ageMap.get(ev.age_bracket_id);
+      const fmt = ev.match_format_id ? fmtMap.get(ev.match_format_id) : undefined;
+      return {
+        ...ev,
+        category: cat,
+        division: div,
+        age_bracket: age,
+        match_format: fmt,
+        label: [cat?.name, div?.name, age?.name].filter(Boolean).join(' · '),
+      };
+    });
+  }, [rawEvents, categories, divisions, ageBrackets, matchFormats]);
+
+  const entries = useMemo<HydratedEntry[]>(() => {
+    const playerMap = new Map(players.map((p) => [p.id, p]));
+    return rawEntries.map((ent) => {
+      const eps = entryPlayers
+        .filter((ep) => ep.entry_id === ent.id)
+        .sort((a, b) => a.position - b.position);
+      const entPlayers = eps
+        .map((ep) => playerMap.get(ep.player_id))
+        .filter((p): p is Player => Boolean(p));
+      const label =
+        ent.team_name?.trim() ||
+        entPlayers.map((p) => p.display_name || `${p.first_name} ${p.last_name}`).join(' / ') ||
+        importEntryNames[ent.id] ||
+        ent.reference_code;
+      return {
+        ...ent,
+        players: entPlayers,
+        label,
+      };
+    });
+  }, [rawEntries, entryPlayers, players, importEntryNames]);
+
+  const activeScheduleVersion = useMemo<ScheduleVersion | null>(() => {
+    return scheduleVersions.find((s) => s.status === 'Published') ?? scheduleVersions[0] ?? null;
+  }, [scheduleVersions]);
+
+  const matches = useMemo<HydratedMatch[]>(() => {
+    const evMap = new Map(events.map((e) => [e.id, e]));
+    const poolMap = new Map(pools.map((p) => [p.id, p]));
+    const courtMap = new Map(courts.map((c) => [c.id, c]));
+    const entryMap = new Map(entries.map((e) => [e.id, e]));
+    const umpMap = new Map(umpires.map((u) => [u.id, u]));
+    const schedMap = new Map(scheduleItems.map((si) => [si.match_id, si]));
+
+    return rawMatches.map((m) => {
+      const parts = matchParticipants.filter((mp) => mp.match_id === m.id);
+      const partA = parts.find((p) => p.side === 'A');
+      const partB = parts.find((p) => p.side === 'B');
+      const games = matchGames
+        .filter((g) => g.match_id === m.id)
+        .sort((a, b) => a.game_number - b.game_number);
+      const verifs = scoreVerifications.filter((v) => v.match_id === m.id && !v.voided_at);
+      const chals = matchChallenges.filter((c) => c.match_id === m.id);
+      const mu = matchUmpires.find((x) => x.match_id === m.id && !x.released_at);
+      const call = playerCalls.find((c) => c.match_id === m.id && !c.acknowledged_at);
+      const sched = schedMap.get(m.id);
+
+      return {
+        ...m,
+        event: evMap.get(m.event_id),
+        pool: m.pool_id ? poolMap.get(m.pool_id) : undefined,
+        court: m.court_id
+          ? courtMap.get(m.court_id)
+          : sched?.court_id
+            ? courtMap.get(sched.court_id)
+            : undefined,
+        participantA: partA
+          ? { ...partA, entry: partA.entry_id ? entryMap.get(partA.entry_id) : undefined }
+          : undefined,
+        participantB: partB
+          ? { ...partB, entry: partB.entry_id ? entryMap.get(partB.entry_id) : undefined }
+          : undefined,
+        games,
+        schedule_item: sched,
+        verifications: verifs,
+        challenges: chals,
+        active_umpire: mu ? umpMap.get(mu.umpire_id) : undefined,
+        active_call: call,
+      };
+    });
+  }, [
+    rawMatches,
+    events,
+    pools,
+    courts,
+    entries,
+    umpires,
+    scheduleItems,
+    matchParticipants,
+    matchGames,
+    scoreVerifications,
+    matchChallenges,
+    matchUmpires,
+    playerCalls,
+  ]);
+
+  const standings = useMemo<Standing[]>(() => {
+    if (!activeTournament) return [];
+    const requireSig = settings?.require_score_signature ?? true;
+    const all: Standing[] = [];
+    for (const pool of pools) {
+      const rows = calculatePoolStandings(
+        activeTournament.id,
+        pool.event_id,
+        pool,
+        poolEntries,
+        matches,
+        requireSig
+      );
+      all.push(...rows);
+    }
+    return all;
+  }, [activeTournament, settings, pools, poolEntries, matches]);
+
+  return (
+    <TournamentContext.Provider
+      value={{
+        tournaments,
+        tournamentsLoading,
+        dbError,
+        activeTournament,
+        settings,
+        categories,
+        divisions,
+        ageBrackets,
+        matchFormats,
+        events,
+        courts,
+        players,
+        entries,
+        pools,
+        poolEntries,
+        matches,
+        scheduleVersions,
+        activeScheduleVersion,
+        scheduleItems,
+        scheduleBlocks,
+        umpires,
+        matchUmpires,
+        playerCalls,
+        checkIns,
+        standings,
+        awards,
+        activityLogs,
+        realtimeConnected,
+        offlineQueueCount,
+        loadingTournamentData,
+        loadTournaments,
+        loadTournamentBySlug,
+        refreshActiveTournament,
+        enqueueOrSendScoreEvent,
+        flushOfflineQueue,
+        logActivity,
+      }}
+    >
+      {children}
+    </TournamentContext.Provider>
+  );
+};
+
+export function useTournament(): TournamentContextValue {
+  const ctx = useContext(TournamentContext);
+  if (!ctx) throw new Error('useTournament must be used inside TournamentProvider');
+  return ctx;
+}

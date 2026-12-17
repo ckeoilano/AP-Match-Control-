@@ -1,0 +1,434 @@
+import React, { useMemo, useState } from 'react';
+import { ArrowUpRight, Calendar, Globe, MapPin, Search } from 'lucide-react';
+import { Navbar } from '../components/Navbar';
+import { DatabaseSetupNotice } from '../components/DatabaseSetupNotice';
+import { useTournament } from '../contexts/TournamentContext';
+import { buildTournamentSubdomainUrl, navigate } from '../lib/routing';
+import type { TournamentStatus } from '../types/database';
+
+const STATUS_FILTERS: Array<'All' | TournamentStatus> = [
+  'All',
+  'Ongoing',
+  'Published',
+  'Registration Open',
+  'Completed',
+];
+
+export const PortalHomePage: React.FC = () => {
+  const { tournaments, tournamentsLoading, dbError, loadTournaments } = useTournament();
+  const [searchQuery, setSearchQuery] = useState('');
+  const [statusFilter, setStatusFilter] = useState<'All' | TournamentStatus>('All');
+
+  const visibleTournaments = useMemo(() => {
+    return tournaments.filter((t) => {
+      if (t.status === 'Archived' || t.status === 'Cancelled') return false;
+      if (statusFilter !== 'All' && t.status !== statusFilter) return false;
+      if (searchQuery.trim()) {
+        const q = searchQuery.toLowerCase();
+        return (
+          t.name.toLowerCase().includes(q) ||
+          (t.venue_name ?? '').toLowerCase().includes(q) ||
+          (t.organizer ?? '').toLowerCase().includes(q) ||
+          t.subdomain.toLowerCase().includes(q)
+        );
+      }
+      return true;
+    });
+  }, [tournaments, statusFilter, searchQuery]);
+
+  const ongoingCount = tournaments.filter((t) => t.status === 'Ongoing').length;
+  const activeOrPublishedCount = tournaments.filter(
+    (t) => t.status !== 'Archived' && t.status !== 'Cancelled'
+  ).length;
+
+  return (
+    <div className="min-h-screen bg-[#FFFFFF] text-[#272838]">
+      <Navbar />
+
+      {/* Hero Section: Framed 28px Bento Hero + Proof Row */}
+      <section className="mx-auto max-w-[1180px] px-4 md:px-5 pt-6 pb-16">
+        <div className="relative overflow-hidden rounded-[28px] bg-[#127475] text-white min-h-[520px] flex items-end">
+          <img
+            src="/src/assets/images/hero_pickleball_court_1797515222696.jpg"
+            alt="Championship pickleball court under twilight stadium lights"
+            referrerPolicy="no-referrer"
+            className="absolute inset-0 h-full w-full object-cover teal-photo-tint"
+          />
+          <div className="absolute inset-0 bg-[#127475]/25 mix-blend-multiply" />
+          <div className="absolute inset-0 bg-gradient-to-t from-[#272838] via-[#272838]/65 to-transparent" />
+
+          <div className="relative z-10 w-full p-7 md:p-12 flex flex-col lg:flex-row lg:items-end justify-between gap-8">
+            <div className="max-w-2xl space-y-5">
+              <p className="label-caps text-[#B1E4E3]">
+                Centralized Tournament Operations
+              </p>
+              <h1 className="font-display text-5xl sm:text-7xl md:text-[88px] font-semibold leading-[0.95] tracking-[-0.04em] text-white text-balance">
+                Run every court <span className="font-serif-accent">without</span> limits.
+              </h1>
+              <p className="max-w-lg text-base md:text-[18px] text-[#E4FFE6] leading-[1.55]">
+                Build draws from Excel sheets, lock conflict-free schedules, and score live on
+                every court in real time.
+              </p>
+              <div className="flex flex-wrap items-center gap-3 pt-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const el = document.getElementById('tournaments');
+                    el?.scrollIntoView({ behavior: 'smooth' });
+                  }}
+                  className="inline-flex h-12 items-center gap-2.5 rounded-full bg-[#E4FF1A] px-7 text-sm font-semibold text-[#272838] transition-transform duration-150 hover:scale-[1.02] cursor-pointer"
+                >
+                  <span>Browse Tournaments</span>
+                  <ArrowUpRight className="h-4 w-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => navigate('/admin')}
+                  className="inline-flex h-12 items-center rounded-full bg-[#272838]/80 backdrop-blur-md border border-white/20 px-6 text-sm font-medium text-white hover:border-[#E4FF1A] cursor-pointer"
+                >
+                  Open Organizer Console
+                </button>
+              </div>
+            </div>
+
+            {/* Glass tag on photo */}
+            <div className="rounded-[18px] bg-[#272838]/60 backdrop-blur-md border border-white/15 px-5 py-4 max-w-xs shrink-0">
+              <div className="label-caps text-[#B1E4E3]">Live Sync</div>
+              <p className="mt-1.5 text-sm font-medium text-white leading-snug">
+                Schedules, player calls, and verified scores update across every court screen.
+              </p>
+            </div>
+          </div>
+        </div>
+
+        {/* Bento Proof Row: Dark Tile + Chartreuse Tile + Mint Tile */}
+        <div className="mt-5 grid grid-cols-1 md:grid-cols-12 gap-5">
+          <div className="md:col-span-4 rounded-[28px] bg-[#272838] p-7 text-white border border-[#272838]">
+            <div className="label-caps text-[#B1E4E3]">Active Directory</div>
+            <div className="stat-num text-[56px] leading-none mt-5 text-white">
+              {activeOrPublishedCount}
+            </div>
+            <p className="mt-2 text-sm text-[#A9ABC2]">
+              Hosted tournaments · {ongoingCount} ongoing now
+            </p>
+          </div>
+
+          <div className="md:col-span-4 rounded-[28px] bg-[#E4FF1A] p-7 text-[#272838] border border-[#E4FF1A]">
+            <div className="flex items-center justify-between">
+              <span className="label-caps text-[#272838]">Wait Enforcement</span>
+              <Globe className="h-4 w-4 text-[#272838]" />
+            </div>
+            <div className="stat-num text-[56px] leading-none mt-5 text-[#272838]">
+              20 min
+            </div>
+            <p className="mt-2 text-sm font-medium text-[#272838]">
+              Maximum gap enforced across all divisions
+            </p>
+          </div>
+
+          <div className="md:col-span-4 rounded-[28px] bg-[#E4FFE6] p-7 text-[#272838] border border-[#CBE9D3]">
+            <div className="label-caps text-[#127475]">Scoring Default</div>
+            <div className="stat-num text-[56px] leading-none mt-5 text-[#272838]">
+              11 · 2
+            </div>
+            <p className="mt-2 text-sm text-[#565A70]">
+              Side-out scoring, win by two, configurable per category
+            </p>
+          </div>
+        </div>
+      </section>
+
+      {dbError && <DatabaseSetupNotice error={dbError} onRetry={loadTournaments} />}
+
+      {/* Tournament Directory */}
+      <section id="tournaments" className="mx-auto max-w-[1180px] px-4 md:px-5 py-12 md:py-[88px]">
+        <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-6 border-b border-[#CBE9D3] pb-8">
+          <div>
+            <p className="label-caps text-[#127475]">Tournament Directory</p>
+            <h2 className="font-display text-4xl md:text-[52px] font-semibold leading-none tracking-[-0.04em] mt-2 text-[#272838]">
+              Live & <span className="font-serif-accent">upcoming</span> events
+            </h2>
+          </div>
+
+          <div className="flex flex-col sm:flex-row gap-3">
+            <div className="relative">
+              <Search className="absolute left-4 top-1/2 -translate-y-1/2 h-4 w-4 text-[#565A70]" />
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Search event, venue, or slug..."
+                className="h-11 w-full sm:w-64 rounded-full bg-[#E4FFE6]/55 pl-10 pr-4 text-sm border border-[#CBE9D3] text-[#272838] placeholder:text-[#565A70]"
+              />
+            </div>
+            <div className="flex flex-wrap items-center gap-1 rounded-full bg-[#E4FFE6] p-1 border border-[#CBE9D3]">
+              {STATUS_FILTERS.map((st) => (
+                <button
+                  key={st}
+                  type="button"
+                  onClick={() => setStatusFilter(st)}
+                  className={`h-9 rounded-full px-3.5 text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer ${
+                    statusFilter === st
+                      ? 'bg-[#272838] text-[#E4FF1A]'
+                      : 'text-[#272838] hover:bg-white/60'
+                  }`}
+                >
+                  {st}
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+
+        {tournamentsLoading ? (
+          <div className="mt-8 grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
+            {[1, 2, 3].map((i) => (
+              <div
+                key={i}
+                className="h-64 rounded-[28px] bg-[#E4FFE6]/60 border border-[#CBE9D3] animate-pulse p-7"
+              />
+            ))}
+          </div>
+        ) : visibleTournaments.length === 0 ? (
+          <div className="mt-8 rounded-[28px] bg-[#E4FFE6] p-10 text-center border border-[#CBE9D3]">
+            <h3 className="font-display text-[26px] font-semibold tracking-[-0.03em] text-[#272838]">
+              No tournaments match your filter
+            </h3>
+            <p className="mt-2 text-sm text-[#565A70] max-w-md mx-auto leading-relaxed">
+              {tournaments.length === 0
+                ? 'Sign in to the Admin Console to create and publish your first tournament.'
+                : 'Clear the search box or switch tournament status to view all events.'}
+            </p>
+            <div className="mt-6 flex justify-center gap-3">
+              {tournaments.length > 0 ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSearchQuery('');
+                    setStatusFilter('All');
+                  }}
+                  className="h-11 rounded-full bg-[#272838] px-6 text-sm font-semibold text-white cursor-pointer"
+                >
+                  Reset Filters
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => navigate('/admin')}
+                  className="h-11 rounded-full bg-[#E4FF1A] px-6 text-sm font-semibold text-[#272838] cursor-pointer"
+                >
+                  Open Organizer Console
+                </button>
+              )}
+            </div>
+          </div>
+        ) : (
+          <div className="mt-8 grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
+            {visibleTournaments.map((t, idx) => {
+              const subdomainUrl = buildTournamentSubdomainUrl(t.subdomain);
+              const isSoftMint = idx % 3 === 1;
+              return (
+                <article
+                  key={t.id}
+                  className={`flex flex-col justify-between rounded-[28px] p-7 border border-[#CBE9D3] transition-colors ${
+                    isSoftMint ? 'bg-[#E4FFE6]' : 'bg-[#FFFFFF]'
+                  }`}
+                >
+                  <div>
+                    <div className="flex items-center justify-between gap-2 text-xs font-medium text-[#127475]">
+                      <span className="label-caps">{t.status}</span>
+                      <span className="font-mono-num text-[#565A70]">{t.subdomain}</span>
+                    </div>
+
+                    <h3 className="mt-3 font-display text-[26px] font-semibold leading-[1.1] tracking-[-0.03em] text-[#272838]">
+                      {t.name}
+                    </h3>
+
+                    {t.description && (
+                      <p className="mt-2.5 text-sm text-[#565A70] line-clamp-2 leading-relaxed">
+                        {t.description}
+                      </p>
+                    )}
+
+                    <div className="mt-5 space-y-2 text-sm text-[#272838]">
+                      <div className="flex items-center gap-2">
+                        <Calendar className="h-4 w-4 text-[#127475] shrink-0" />
+                        <span className="tabular-nums">
+                          {t.start_date === t.end_date
+                            ? t.start_date
+                            : `${t.start_date} — ${t.end_date}`}
+                        </span>
+                      </div>
+                      {t.venue_name && (
+                        <div className="flex items-center gap-2">
+                          <MapPin className="h-4 w-4 text-[#127475] shrink-0" />
+                          <span>{t.venue_name}</span>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="mt-7 pt-4 border-t border-[#CBE9D3] flex items-center justify-between gap-3">
+                    <button
+                      type="button"
+                      onClick={() => navigate(`/t/${t.slug}`)}
+                      className="inline-flex h-10 items-center gap-2 rounded-full bg-[#E4FF1A] px-5 text-xs font-semibold text-[#272838] cursor-pointer"
+                    >
+                      <span>Open Portal</span>
+                      <ArrowUpRight className="h-3.5 w-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => navigate(`/t/${t.slug}/board`)}
+                      className="text-xs font-semibold text-[#127475] hover:underline cursor-pointer"
+                      title={`Subdomain: ${subdomainUrl}`}
+                    >
+                      TV Live Board
+                    </button>
+                  </div>
+                </article>
+              );
+            })}
+          </div>
+        )}
+      </section>
+
+      {/* Bento Operations Grid */}
+      <section id="operations" className="mx-auto max-w-[1180px] px-4 md:px-5 pb-16 md:pb-[88px]">
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+          {/* Dark Bento Feature Tile */}
+          <div className="lg:col-span-7 rounded-[28px] bg-[#272838] p-7 md:p-10 text-white border border-[#272838] flex flex-col justify-between gap-8">
+            <div className="space-y-4">
+              <p className="label-caps text-[#B1E4E3]">Venue Operations</p>
+              <h2 className="font-display text-4xl md:text-[52px] font-semibold leading-none tracking-[-0.04em] text-white">
+                Excel sheets to <span className="font-serif-accent">signed</span> scorecards.
+              </h2>
+              <p className="text-base text-[#A9ABC2] max-w-xl leading-[1.55]">
+                Validate doubles rosters before import. Size pools to real entries. Drag matches
+                across courts and collect player signatures right at the net.
+              </p>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div className="rounded-[18px] bg-[#1B1C28] p-5 border border-[#3B3C55]">
+                <div className="label-caps text-[#E4FF1A]">Smart Pools</div>
+                <p className="mt-2 text-sm text-[#F4F7FB] leading-relaxed">
+                  Five pairs in an eight-slot division stay together in one balanced pool.
+                </p>
+              </div>
+              <div className="rounded-[18px] bg-[#1B1C28] p-5 border border-[#3B3C55]">
+                <div className="label-caps text-[#B1E4E3]">Booth QR Check-In</div>
+                <p className="mt-2 text-sm text-[#F4F7FB] leading-relaxed">
+                  Players confirm their name on arrival and jump straight to live standings.
+                </p>
+              </div>
+            </div>
+          </div>
+
+          {/* Teal-Tinted Photo Tile */}
+          <div className="lg:col-span-5 relative overflow-hidden rounded-[28px] bg-[#127475] min-h-[340px]">
+            <img
+              src="/src/assets/images/doubles_action_rally_1797515223087.jpg"
+              alt="Doubles pickleball teammates at the kitchen line"
+              referrerPolicy="no-referrer"
+              className="absolute inset-0 h-full w-full object-cover teal-photo-tint"
+            />
+            <div className="absolute inset-0 bg-[#127475]/20 mix-blend-multiply" />
+            <div className="absolute inset-0 bg-gradient-to-t from-[#272838] via-[#272838]/35 to-transparent" />
+            <div className="relative z-10 h-full flex flex-col justify-end p-7 text-white">
+              <span className="label-caps text-[#B1E4E3]">Doubles & Singles</span>
+              <p className="mt-2 font-display text-[26px] font-semibold leading-[1.1] tracking-[-0.03em]">
+                Zero double-bookings across every division.
+              </p>
+            </div>
+          </div>
+        </div>
+
+        {/* Second Bento Row: Photo + Aqua + Chartreuse */}
+        <div id="scoring" className="mt-5 grid grid-cols-1 lg:grid-cols-12 gap-5">
+          <div className="lg:col-span-5 relative overflow-hidden rounded-[28px] bg-[#127475] min-h-[320px]">
+            <img
+              src="/src/assets/images/umpire_match_control_1797515223876.jpg"
+              alt="Courtside umpire scoring on tablet"
+              referrerPolicy="no-referrer"
+              className="absolute inset-0 h-full w-full object-cover teal-photo-tint"
+            />
+            <div className="absolute inset-0 bg-[#127475]/25 mix-blend-multiply" />
+            <div className="absolute inset-0 bg-gradient-to-t from-[#272838] via-[#272838]/35 to-transparent" />
+            <div className="relative z-10 h-full flex flex-col justify-end p-7 text-white">
+              <span className="label-caps text-[#B1E4E3]">Courtside Tablet</span>
+              <p className="mt-2 font-display text-[26px] font-semibold leading-[1.1] tracking-[-0.03em]">
+                Offline-ready rally scoring with instant court release.
+              </p>
+            </div>
+          </div>
+
+          <div className="lg:col-span-4 rounded-[28px] bg-[#B1E4E3] p-7 text-[#272838] border border-[#CBE9D3] flex flex-col justify-between">
+            <div>
+              <span className="label-caps text-[#127475]">Standings Engine</span>
+              <h3 className="mt-3 font-display text-[26px] font-semibold leading-[1.1] tracking-[-0.03em]">
+                Tiebreakers <span className="font-serif-accent">settled</span> automatically.
+              </h3>
+              <p className="mt-3 text-sm text-[#272838]/85 leading-relaxed">
+                Wins, head-to-head results, point differential, and total points scored — computed
+                from signed match records.
+              </p>
+            </div>
+            <div className="pt-6">
+              <button
+                type="button"
+                onClick={() => navigate('/admin')}
+                className="h-10 rounded-full bg-[#272838] px-5 text-xs font-semibold text-white cursor-pointer"
+              >
+                Launch Match Control
+              </button>
+            </div>
+          </div>
+
+          <div className="lg:col-span-3 relative overflow-hidden rounded-[28px] bg-[#272838] min-h-[320px]">
+            <img
+              src="/src/assets/images/championship_podium_awards_1797515224168.jpg"
+              alt="Gold, silver, and bronze pickleball championship medals"
+              referrerPolicy="no-referrer"
+              className="absolute inset-0 h-full w-full object-cover teal-photo-tint"
+            />
+            <div className="absolute inset-0 bg-gradient-to-t from-[#272838] via-[#272838]/40 to-transparent" />
+            <div className="relative z-10 h-full flex flex-col justify-end p-7 text-white">
+              <span className="label-caps text-[#E4FF1A]">Podium</span>
+              <p className="mt-1.5 font-display text-xl font-semibold tracking-[-0.03em]">
+                Gold, silver & bronze awards per bracket.
+              </p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {/* Full-Bleed Chartreuse Footer with Giant Wordmark */}
+      <footer className="bg-[#E4FF1A] text-[#272838] pt-14 pb-10">
+        <div className="mx-auto max-w-[1180px] px-4 md:px-5">
+          <div className="flex flex-col md:flex-row justify-between gap-6 border-b border-[#272838]/15 pb-8">
+            <p className="max-w-sm text-sm font-medium leading-relaxed">
+              Built for directors, umpires, and players who want every court running on time.
+            </p>
+            <div className="flex flex-wrap gap-6 text-sm font-semibold">
+              <button type="button" onClick={() => navigate('/')} className="hover:underline cursor-pointer">
+                Directory
+              </button>
+              <button type="button" onClick={() => navigate('/admin')} className="hover:underline cursor-pointer">
+                Admin Console
+              </button>
+              <button type="button" onClick={() => navigate('/login')} className="hover:underline cursor-pointer">
+                Staff Sign In
+              </button>
+            </div>
+          </div>
+          <div className="mt-8 overflow-hidden">
+            <div className="font-display text-6xl sm:text-8xl md:text-[136px] font-semibold leading-[0.88] tracking-[-0.04em] uppercase text-[#272838]">
+              ARENA PRO
+            </div>
+          </div>
+        </div>
+      </footer>
+    </div>
+  );
+};

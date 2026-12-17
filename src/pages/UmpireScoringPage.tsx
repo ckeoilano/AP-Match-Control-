@@ -1,0 +1,738 @@
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  AlertTriangle,
+  CheckCircle2,
+  DoorOpen,
+  Gavel,
+  PenTool,
+  RotateCcw,
+  Wifi,
+  WifiOff,
+} from 'lucide-react';
+import { Navbar } from '../components/Navbar';
+import { SignaturePadModal } from '../components/SignaturePadModal';
+import { useTournament } from '../contexts/TournamentContext';
+import { cascadeCourtEstimates } from '../lib/tournamentEngine';
+import { supabase } from '../lib/supabase';
+import type { HydratedEntry, HydratedMatch, UmpireStatus } from '../types/database';
+
+interface UmpireScoringPageProps {
+  slug: string;
+  token?: string;
+  umpireId?: string;
+}
+
+export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
+  slug,
+  umpireId: initialUmpireId,
+}) => {
+  const {
+    activeTournament,
+    settings,
+    courts,
+    umpires,
+    matches,
+    scheduleItems,
+    offlineQueueCount,
+    loadTournamentBySlug,
+    refreshActiveTournament,
+    enqueueOrSendScoreEvent,
+    flushOfflineQueue,
+  } = useTournament();
+
+  const [selectedUmpireId, setSelectedUmpireId] = useState<string>(initialUmpireId ?? '');
+  const [selectedCourtId, setSelectedCourtId] = useState<string>('');
+  const [activeMatchId, setActiveMatchId] = useState<string>('');
+  const [activeGameNumber, setActiveGameNumber] = useState<number>(1);
+  const [seqCounter, setSeqCounter] = useState<number>(1);
+  const [statusFeedback, setStatusFeedback] = useState<string | null>(null);
+  const [signModal, setSignModal] = useState<{
+    match: HydratedMatch;
+    side: 'A' | 'B';
+    entry: HydratedEntry;
+    mode: 'sign' | 'dispute';
+  } | null>(null);
+  const [resolutionNotes, setResolutionNotes] = useState<Record<string, string>>({});
+
+  useEffect(() => {
+    loadTournamentBySlug(slug);
+  }, [slug, loadTournamentBySlug]);
+
+  useEffect(() => {
+    if (!selectedUmpireId && umpires.length > 0) {
+      setSelectedUmpireId(initialUmpireId || umpires[0].id);
+    }
+  }, [umpires, selectedUmpireId, initialUmpireId]);
+
+  const activeUmpire = umpires.find((u) => u.id === selectedUmpireId) ?? null;
+
+  const activeMatch = useMemo(() => {
+    if (activeMatchId) return matches.find((m) => m.id === activeMatchId) ?? null;
+    if (!selectedCourtId) return null;
+    return (
+      matches.find(
+        (m) =>
+          (m.court_id === selectedCourtId || m.schedule_item?.court_id === selectedCourtId) &&
+          ['In Progress', 'Called', 'Pending Signature'].includes(m.status)
+      ) ?? null
+    );
+  }, [matches, activeMatchId, selectedCourtId]);
+
+  const currentGame = useMemo(() => {
+    if (!activeMatch) return null;
+    return (
+      activeMatch.games.find((g) => g.game_number === activeGameNumber) ??
+      activeMatch.games[activeMatch.games.length - 1] ??
+      null
+    );
+  }, [activeMatch, activeGameNumber]);
+
+  const matchFormat = activeMatch?.event?.match_format;
+  const targetScore = matchFormat?.target_score ?? 11;
+  const winBy = matchFormat?.win_by ?? 2;
+  const scoringType = matchFormat?.scoring_type ?? 'Side-out';
+
+  const openChallenges = useMemo(
+    () =>
+      matches
+        .flatMap((m) => m.challenges.map((c) => ({ match: m, challenge: c })))
+        .filter((x) => x.challenge.status === 'Open' || x.challenge.status === 'Under Review'),
+    [matches]
+  );
+
+  const handleUmpireStatusChange = async (newStatus: UmpireStatus) => {
+    if (!activeUmpire) return;
+    await supabase.from('umpires').update({ status: newStatus }).eq('id', activeUmpire.id);
+    await refreshActiveTournament();
+  };
+
+  const handleEnterCourt = async (courtId: string, queuedMatch?: HydratedMatch) => {
+    if (!activeTournament) return;
+    setSelectedCourtId(courtId);
+
+    if (activeUmpire) {
+      await supabase.from('umpires').update({ status: 'Assigned' }).eq('id', activeUmpire.id);
+    }
+
+    if (queuedMatch) {
+      setActiveMatchId(queuedMatch.id);
+      if (activeUmpire) {
+        await supabase.from('match_umpires').insert({
+          tournament_id: activeTournament.id,
+          match_id: queuedMatch.id,
+          umpire_id: activeUmpire.id,
+          court_id: courtId,
+          assigned_at: new Date().toISOString(),
+        });
+      }
+      await supabase.from('player_calls').insert({
+        tournament_id: activeTournament.id,
+        match_id: queuedMatch.id,
+        court_id: courtId,
+        call_number: 1,
+        called_at: new Date().toISOString(),
+      });
+      await supabase
+        .from('matches')
+        .update({ court_id: courtId, status: 'Called' })
+        .eq('id', queuedMatch.id);
+      setStatusFeedback(
+        `Entered court and signaled Tournament Handler to call Match #${queuedMatch.match_number}.`
+      );
+    }
+    await refreshActiveTournament();
+  };
+
+  const handleStartMatch = async () => {
+    if (!activeMatch || !selectedCourtId) return;
+    await supabase
+      .from('matches')
+      .update({
+        status: 'In Progress',
+        court_id: selectedCourtId,
+        actual_start_at: activeMatch.actual_start_at ?? new Date().toISOString(),
+      })
+      .eq('id', activeMatch.id);
+
+    if (activeMatch.games.length === 0) {
+      await supabase.from('match_games').insert({
+        tournament_id: activeMatch.tournament_id,
+        match_id: activeMatch.id,
+        game_number: 1,
+        score_a: 0,
+        score_b: 0,
+        serving_side: 'A',
+        server_number: 2,
+        is_final: false,
+      });
+      setActiveGameNumber(1);
+    }
+    await refreshActiveTournament();
+  };
+
+  const recordRallyAction = async (
+    type: 'Point' | 'Side-out' | 'Undo' | 'Timeout' | 'Correction',
+    deltaA: number,
+    deltaB: number,
+    nextServingSide?: 'A' | 'B',
+    nextServerNumber?: 1 | 2
+  ) => {
+    if (!activeTournament || !activeMatch) return;
+    const gNum = currentGame?.game_number ?? 1;
+    const curA = currentGame?.score_a ?? 0;
+    const curB = currentGame?.score_b ?? 0;
+    const newA = Math.max(0, curA + deltaA);
+    const newB = Math.max(0, curB + deltaB);
+    const servSide = nextServingSide ?? currentGame?.serving_side ?? 'A';
+    const servNum = nextServerNumber ?? currentGame?.server_number ?? 1;
+
+    await supabase.from('match_games').upsert(
+      {
+        tournament_id: activeTournament.id,
+        match_id: activeMatch.id,
+        game_number: gNum,
+        score_a: newA,
+        score_b: newB,
+        serving_side: servSide,
+        server_number: servNum,
+        is_final: false,
+      },
+      { onConflict: 'match_id,game_number' }
+    );
+
+    const nextSeq = seqCounter + 1;
+    setSeqCounter(nextSeq);
+
+    await enqueueOrSendScoreEvent({
+      tournament_id: activeTournament.id,
+      match_id: activeMatch.id,
+      game_number: gNum,
+      sequence_number: nextSeq,
+      event_type: type,
+      score_a_after: newA,
+      score_b_after: newB,
+      recorded_by_umpire_id: activeUmpire?.id ?? null,
+      client_event_id: crypto.randomUUID(),
+      recorded_at: new Date().toISOString(),
+    });
+
+    await refreshActiveTournament();
+  };
+
+  const handleSideOut = async () => {
+    if (!currentGame) return;
+    if (scoringType === 'Side-out' && currentGame.server_number === 1) {
+      await recordRallyAction('Side-out', 0, 0, currentGame.serving_side, 2);
+    } else {
+      const nextSide = currentGame.serving_side === 'A' ? 'B' : 'A';
+      await recordRallyAction('Side-out', 0, 0, nextSide, 1);
+    }
+  };
+
+  const handleEndMatch = async () => {
+    if (!activeMatch) return;
+    const totalA = activeMatch.games.reduce((acc, g) => acc + (g.score_a > g.score_b ? 1 : 0), 0);
+    const totalB = activeMatch.games.reduce((acc, g) => acc + (g.score_b > g.score_a ? 1 : 0), 0);
+
+    const winnerEntryId =
+      totalA > totalB
+        ? activeMatch.participantA?.entry_id
+        : totalB > totalA
+          ? activeMatch.participantB?.entry_id
+          : (currentGame?.score_a ?? 0) >= (currentGame?.score_b ?? 0)
+            ? activeMatch.participantA?.entry_id
+            : activeMatch.participantB?.entry_id;
+
+    const bothSigned =
+      activeMatch.verifications.some(
+        (v) => v.entry_id === activeMatch.participantA?.entry_id && !v.voided_at
+      ) &&
+      activeMatch.verifications.some(
+        (v) => v.entry_id === activeMatch.participantB?.entry_id && !v.voided_at
+      );
+
+    const requireSig = settings?.require_score_signature ?? true;
+    const nextStatus = !requireSig || bothSigned ? 'Completed' : 'Pending Signature';
+    const actualEnd = new Date().toISOString();
+
+    if (currentGame) {
+      await supabase
+        .from('match_games')
+        .update({ is_final: true })
+        .eq('match_id', activeMatch.id)
+        .eq('game_number', currentGame.game_number);
+    }
+
+    await supabase
+      .from('matches')
+      .update({
+        status: nextStatus,
+        winner_entry_id: winnerEntryId ?? null,
+        actual_end_at: actualEnd,
+      })
+      .eq('id', activeMatch.id);
+
+    if (selectedCourtId && scheduleItems.length > 0) {
+      const updatedItems = cascadeCourtEstimates(
+        selectedCourtId,
+        actualEnd,
+        scheduleItems,
+        matches
+      );
+      for (const it of updatedItems) {
+        await supabase
+          .from('schedule_items')
+          .update({
+            estimated_start_at: it.estimated_start_at,
+            estimated_end_at: it.estimated_end_at,
+          })
+          .eq('id', it.id);
+      }
+    }
+
+    setStatusFeedback(
+      nextStatus === 'Pending Signature'
+        ? 'Match ended and marked Pending Signature until both pairs sign.'
+        : 'Match completed and verified.'
+    );
+    await refreshActiveTournament();
+  };
+
+  const handleReleaseCourt = async () => {
+    if (!activeMatch) return;
+    const nowIso = new Date().toISOString();
+    await supabase
+      .from('matches')
+      .update({ court_released_at: nowIso })
+      .eq('id', activeMatch.id);
+
+    if (activeUmpire) {
+      await supabase
+        .from('match_umpires')
+        .update({ released_at: nowIso })
+        .eq('match_id', activeMatch.id)
+        .eq('umpire_id', activeUmpire.id);
+      await supabase.from('umpires').update({ status: 'Available' }).eq('id', activeUmpire.id);
+    }
+
+    setActiveMatchId('');
+    setSelectedCourtId('');
+    setStatusFeedback('Court released. Tournament Handler notified for next match call.');
+    await refreshActiveTournament();
+  };
+
+  const handleResolveChallenge = async (
+    challengeId: string,
+    matchId: string,
+    decision: 'Upheld' | 'Rejected'
+  ) => {
+    await supabase
+      .from('match_challenges')
+      .update({
+        status: decision,
+        resolved_by: activeUmpire?.id ?? null,
+        resolved_at: new Date().toISOString(),
+        resolution_notes: resolutionNotes[challengeId] || `Resolved as ${decision}`,
+      })
+      .eq('id', challengeId);
+
+    await supabase.from('matches').update({ status: 'Pending Signature' }).eq('id', matchId);
+    await refreshActiveTournament();
+  };
+
+  return (
+    <div className="min-h-screen bg-[#1B1C28] text-[#F4F7FB]">
+      <Navbar tournament={activeTournament} dark activeSection="umpire" />
+
+      <main className="mx-auto max-w-[1180px] px-4 md:px-5 py-8 space-y-6">
+        <div className="rounded-[28px] bg-[#272838] p-6 border border-[#3B3C55] flex flex-col md:flex-row md:items-center justify-between gap-4">
+          <div className="flex flex-wrap items-center gap-4">
+            <div>
+              <div className="label-caps text-[#B1E4E3]">Official Umpire Console</div>
+              <select
+                value={selectedUmpireId}
+                onChange={(e) => setSelectedUmpireId(e.target.value)}
+                className="mt-1.5 h-10 rounded-full bg-[#1B1C28] border border-[#3B3C55] px-4 text-sm font-semibold text-white"
+              >
+                {umpires.length === 0 && <option value="">No Umpires Registered</option>}
+                {umpires.map((u) => (
+                  <option key={u.id} value={u.id}>
+                    {u.display_name} {u.is_head_umpire ? '(Head Umpire)' : ''}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            {activeUmpire && (
+              <div className="flex flex-wrap gap-1.5">
+                {(['Available', 'Assigned', 'On Break', 'Off Duty'] as UmpireStatus[]).map(
+                  (st) => (
+                    <button
+                      key={st}
+                      type="button"
+                      onClick={() => handleUmpireStatusChange(st)}
+                      className={`h-9 rounded-full px-4 text-xs font-semibold cursor-pointer ${
+                        activeUmpire.status === st
+                          ? 'bg-[#E4FF1A] text-[#272838]'
+                          : 'bg-[#1B1C28] text-[#A9ABC2] border border-[#3B3C55] hover:text-white'
+                      }`}
+                    >
+                      {st}
+                    </button>
+                  )
+                )}
+              </div>
+            )}
+          </div>
+
+          <div className="flex items-center gap-3 text-xs font-semibold">
+            {offlineQueueCount > 0 ? (
+              <button
+                type="button"
+                onClick={() => flushOfflineQueue()}
+                className="inline-flex items-center gap-2 rounded-full bg-amber-400 px-4 py-2 text-[#272838] cursor-pointer"
+              >
+                <WifiOff className="h-4 w-4" />
+                <span>{offlineQueueCount} Queued — Retry Sync</span>
+              </button>
+            ) : (
+              <span className="inline-flex items-center gap-1.5 text-[#B1E4E3]">
+                <Wifi className="h-4 w-4 text-[#E4FF1A]" />
+                <span>Live Sync Active</span>
+              </span>
+            )}
+          </div>
+        </div>
+
+        {statusFeedback && (
+          <div className="rounded-[24px] bg-[#127475] px-6 py-3.5 text-sm font-medium text-white flex items-center justify-between">
+            <span>{statusFeedback}</span>
+            <button
+              type="button"
+              onClick={() => setStatusFeedback(null)}
+              className="text-xs underline cursor-pointer"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
+
+        {!activeMatch ? (
+          <section className="space-y-4">
+            <h2 className="font-display text-3xl md:text-4xl font-semibold tracking-[-0.04em]">
+              Select a <span className="font-serif-accent">court</span> to officiate
+            </h2>
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
+              {courts
+                .filter((c) => c.is_active)
+                .map((court) => {
+                  const nextMatch = matches.find(
+                    (m) =>
+                      (m.court_id === court.id || m.schedule_item?.court_id === court.id) &&
+                      ['Upcoming', 'Called', 'In Progress', 'Pending Signature'].includes(m.status)
+                  );
+                  return (
+                    <div
+                      key={court.id}
+                      className="rounded-[28px] bg-[#272838] p-6 border border-[#3B3C55] flex flex-col justify-between gap-5"
+                    >
+                      <div>
+                        <div className="flex items-center justify-between">
+                          <h3 className="font-display text-2xl font-semibold tracking-[-0.03em]">
+                            {court.name}
+                          </h3>
+                          <span className="label-caps text-[#B1E4E3]">
+                            {nextMatch ? nextMatch.status : 'Idle'}
+                          </span>
+                        </div>
+                        {nextMatch ? (
+                          <div className="mt-3 space-y-1 text-sm">
+                            <div className="label-caps text-[#E4FF1A]">
+                              Match #{nextMatch.match_number} · {nextMatch.event?.label}
+                            </div>
+                            <div className="font-semibold text-white">
+                              {nextMatch.participantA?.entry?.label ?? 'TBD'} vs{' '}
+                              {nextMatch.participantB?.entry?.label ?? 'TBD'}
+                            </div>
+                          </div>
+                        ) : (
+                          <p className="mt-3 text-xs text-[#A9ABC2]">No match queued.</p>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => handleEnterCourt(court.id, nextMatch)}
+                        className="h-11 w-full rounded-full bg-[#E4FF1A] text-xs font-semibold text-[#272838] cursor-pointer"
+                      >
+                        {nextMatch ? 'Enter Court & Call Players' : 'Claim Court'}
+                      </button>
+                    </div>
+                  );
+                })}
+            </div>
+          </section>
+        ) : (
+          <section className="rounded-[28px] bg-[#272838] p-7 border border-[#3B3C55] space-y-6">
+            <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[#3B3C55] pb-5">
+              <div>
+                <div className="label-caps text-[#E4FF1A]">
+                  {courts.find((c) => c.id === selectedCourtId)?.name ?? 'Court'} · Match #
+                  {activeMatch.match_number} · {activeMatch.event?.label}
+                </div>
+                <div className="text-xs text-[#A9ABC2] mt-1">
+                  {scoringType} to {targetScore} (Win by {winBy}) · Best of{' '}
+                  {matchFormat?.best_of ?? 1} · Status: {activeMatch.status}
+                </div>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                {activeMatch.status !== 'In Progress' && (
+                  <button
+                    type="button"
+                    onClick={handleStartMatch}
+                    className="h-10 rounded-full bg-[#E4FF1A] px-5 text-xs font-semibold text-[#272838] cursor-pointer"
+                  >
+                    Start Match
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveMatchId('');
+                    setSelectedCourtId('');
+                  }}
+                  className="h-10 rounded-full border border-[#3B3C55] px-4 text-xs font-medium cursor-pointer"
+                >
+                  Switch Court
+                </button>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+              <div className="rounded-[24px] bg-[#1B1C28] p-6 border border-[#3B3C55] space-y-4">
+                <div className="flex items-center justify-between">
+                  <span className="label-caps text-[#B1E4E3]">Side A</span>
+                  {currentGame?.serving_side === 'A' && (
+                    <span className="label-caps text-[#E4FF1A]">
+                      Serving ({currentGame.server_number})
+                    </span>
+                  )}
+                </div>
+                <div className="text-xl font-semibold text-white">
+                  {activeMatch.participantA?.entry?.label ?? 'Side A'}
+                </div>
+                <div className="stat-num text-[76px] leading-none text-[#E4FF1A] text-center py-2">
+                  {currentGame?.score_a ?? 0}
+                </div>
+                <div className="grid grid-cols-3 gap-2">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      recordRallyAction('Point', 1, 0, 'A', currentGame?.server_number ?? 1)
+                    }
+                    className="col-span-2 h-14 rounded-full bg-[#E4FF1A] text-base font-semibold text-[#272838] cursor-pointer"
+                  >
+                    +1 Point
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => recordRallyAction('Correction', -1, 0)}
+                    className="h-14 rounded-full bg-[#272838] border border-[#3B3C55] text-sm font-semibold text-white cursor-pointer"
+                  >
+                    -1
+                  </button>
+                </div>
+              </div>
+
+              <div className="rounded-[24px] bg-[#1B1C28] p-6 border border-[#3B3C55] space-y-4">
+                <div className="flex items-center justify-between">
+                  <span className="label-caps text-[#B1E4E3]">Side B</span>
+                  {currentGame?.serving_side === 'B' && (
+                    <span className="label-caps text-[#E4FF1A]">
+                      Serving ({currentGame.server_number})
+                    </span>
+                  )}
+                </div>
+                <div className="text-xl font-semibold text-white">
+                  {activeMatch.participantB?.entry?.label ?? 'Side B'}
+                </div>
+                <div className="stat-num text-[76px] leading-none text-white text-center py-2">
+                  {currentGame?.score_b ?? 0}
+                </div>
+                <div className="grid grid-cols-3 gap-2">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      recordRallyAction('Point', 0, 1, 'B', currentGame?.server_number ?? 1)
+                    }
+                    className="col-span-2 h-14 rounded-full bg-[#127475] text-base font-semibold text-white cursor-pointer"
+                  >
+                    +1 Point
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => recordRallyAction('Correction', 0, -1)}
+                    className="h-14 rounded-full bg-[#272838] border border-[#3B3C55] text-sm font-semibold text-white cursor-pointer"
+                  >
+                    -1
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-[#3B3C55]">
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={handleSideOut}
+                  className="inline-flex h-11 items-center gap-2 rounded-full bg-[#1B1C28] border border-[#3B3C55] px-5 text-xs font-semibold cursor-pointer"
+                >
+                  <RotateCcw className="h-4 w-4 text-[#E4FF1A]" />
+                  Side-Out / Switch Server
+                </button>
+                {activeMatch.participantA?.entry && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setSignModal({
+                        match: activeMatch,
+                        side: 'A',
+                        entry: activeMatch.participantA!.entry!,
+                        mode: 'sign',
+                      })
+                    }
+                    className="inline-flex h-11 items-center gap-2 rounded-full border border-[#3B3C55] px-4 text-xs font-semibold cursor-pointer"
+                  >
+                    <PenTool className="h-3.5 w-3.5" />
+                    Sign Side A
+                  </button>
+                )}
+                {activeMatch.participantB?.entry && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setSignModal({
+                        match: activeMatch,
+                        side: 'B',
+                        entry: activeMatch.participantB!.entry!,
+                        mode: 'sign',
+                      })
+                    }
+                    className="inline-flex h-11 items-center gap-2 rounded-full border border-[#3B3C55] px-4 text-xs font-semibold cursor-pointer"
+                  >
+                    <PenTool className="h-3.5 w-3.5" />
+                    Sign Side B
+                  </button>
+                )}
+              </div>
+
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={handleEndMatch}
+                  className="inline-flex h-11 items-center gap-2 rounded-full bg-[#E4FF1A] px-5 text-xs font-semibold text-[#272838] cursor-pointer"
+                >
+                  <CheckCircle2 className="h-4 w-4" />
+                  End Match & Save
+                </button>
+                <button
+                  type="button"
+                  onClick={handleReleaseCourt}
+                  className="inline-flex h-11 items-center gap-2 rounded-full bg-[#127475] px-5 text-xs font-semibold text-white cursor-pointer"
+                >
+                  <DoorOpen className="h-4 w-4" />
+                  Players Left · Release Court
+                </button>
+              </div>
+            </div>
+          </section>
+        )}
+
+        {openChallenges.length > 0 && (
+          <section className="rounded-[28px] bg-[#272838] p-7 border border-[#E4FF1A]/40 space-y-4">
+            <div className="flex items-center gap-2 label-caps text-[#E4FF1A]">
+              <Gavel className="h-4 w-4" />
+              <span>Head Umpire Dispute Resolution ({openChallenges.length})</span>
+            </div>
+            <div className="space-y-4">
+              {openChallenges.map(({ match, challenge }) => (
+                <div
+                  key={challenge.id}
+                  className="rounded-[18px] bg-[#1B1C28] p-5 border border-[#3B3C55] space-y-3"
+                >
+                  <div className="flex items-center justify-between text-xs text-[#A9ABC2]">
+                    <span>
+                      Match #{match.match_number} · {match.participantA?.entry?.label} vs{' '}
+                      {match.participantB?.entry?.label}
+                    </span>
+                    <span className="font-semibold text-amber-300">{challenge.status}</span>
+                  </div>
+                  <p className="text-sm text-white flex items-start gap-2">
+                    <AlertTriangle className="h-4 w-4 text-amber-300 shrink-0 mt-0.5" />
+                    <span>{challenge.reason}</span>
+                  </p>
+                  <div className="flex flex-col sm:flex-row gap-3">
+                    <input
+                      type="text"
+                      value={resolutionNotes[challenge.id] ?? ''}
+                      onChange={(e) =>
+                        setResolutionNotes((prev) => ({
+                          ...prev,
+                          [challenge.id]: e.target.value,
+                        }))
+                      }
+                      placeholder="Head umpire ruling / score correction note..."
+                      className="flex-1 h-10 rounded-full bg-[#272838] border border-[#3B3C55] px-4 text-xs text-white"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => handleResolveChallenge(challenge.id, match.id, 'Upheld')}
+                      className="h-10 rounded-full bg-[#E4FF1A] px-5 text-xs font-semibold text-[#272838] cursor-pointer"
+                    >
+                      Uphold Dispute
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleResolveChallenge(challenge.id, match.id, 'Rejected')}
+                      className="h-10 rounded-full border border-[#3B3C55] px-5 text-xs font-semibold text-white cursor-pointer"
+                    >
+                      Reject Dispute
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </section>
+        )}
+      </main>
+
+      {signModal && (
+        <SignaturePadModal
+          match={signModal.match}
+          side={signModal.side}
+          entry={signModal.entry}
+          mode={signModal.mode}
+          onClose={() => setSignModal(null)}
+          onSubmitSignature={async ({ entryId, playerId, signatureDataUrl }) => {
+            await supabase.from('score_verifications').insert({
+              tournament_id: signModal.match.tournament_id,
+              match_id: signModal.match.id,
+              entry_id: entryId,
+              signed_by_player_id: playerId,
+              signature_path: signatureDataUrl,
+              signed_score: {
+                games: signModal.match.games.map((g) => ({
+                  game_number: g.game_number,
+                  score_a: g.score_a,
+                  score_b: g.score_b,
+                })),
+              },
+              signed_at: new Date().toISOString(),
+            });
+            await refreshActiveTournament();
+          }}
+          onSubmitDispute={async () => {}}
+        />
+      )}
+    </div>
+  );
+};

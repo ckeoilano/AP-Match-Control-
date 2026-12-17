@@ -1,0 +1,907 @@
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  Award,
+  Bell,
+  Calendar,
+  CheckCircle2,
+  ClipboardCheck,
+  ExternalLink,
+  History,
+  MapPin,
+  Search,
+  Tv,
+  Trophy,
+} from 'lucide-react';
+import { Navbar } from '../components/Navbar';
+import { DatabaseSetupNotice } from '../components/DatabaseSetupNotice';
+import { SignaturePadModal } from '../components/SignaturePadModal';
+import { useTournament } from '../contexts/TournamentContext';
+import { buildTournamentSubdomainUrl, navigate, tournamentBasePath } from '../lib/routing';
+import { supabase } from '../lib/supabase';
+import type { HydratedEntry, HydratedMatch } from '../types/database';
+
+interface TournamentPublicPageProps {
+  slug: string;
+  initialSection?: string;
+}
+
+export const TournamentPublicPage: React.FC<TournamentPublicPageProps> = ({
+  slug,
+  initialSection,
+}) => {
+  const {
+    activeTournament,
+    loadingTournamentData,
+    dbError,
+    events,
+    categories,
+    divisions,
+    ageBrackets,
+    courts,
+    entries,
+    pools,
+    poolEntries,
+    matches,
+    playerCalls,
+    scheduleBlocks,
+    standings,
+    awards,
+    loadTournamentBySlug,
+    refreshActiveTournament,
+  } = useTournament();
+
+  const [tab, setTab] = useState<'schedule' | 'standings' | 'player' | 'winners'>(
+    initialSection === 'standings'
+      ? 'standings'
+      : initialSection === 'winners'
+        ? 'winners'
+        : initialSection === 'player'
+          ? 'player'
+          : 'schedule'
+  );
+
+  const [catFilter, setCatFilter] = useState('all');
+  const [divFilter, setDivFilter] = useState('all');
+  const [ageFilter, setAgeFilter] = useState('all');
+  const [courtFilter, setCourtFilter] = useState('all');
+  const [playerQuery, setPlayerQuery] = useState('');
+  const [standingsEventId, setStandingsEventId] = useState<string>('all');
+  const [selectedEntryId, setSelectedEntryId] = useState<string>('');
+  const [modalState, setModalState] = useState<{
+    match: HydratedMatch;
+    side: 'A' | 'B';
+    entry: HydratedEntry;
+    mode: 'sign' | 'dispute';
+  } | null>(null);
+
+  useEffect(() => {
+    loadTournamentBySlug(slug);
+  }, [slug, loadTournamentBySlug]);
+
+  const activeCalls = useMemo(() => {
+    const matchMap = new Map(matches.map((m) => [m.id, m]));
+    const courtMap = new Map(courts.map((c) => [c.id, c]));
+    return playerCalls
+      .filter((c) => !c.acknowledged_at)
+      .map((c) => ({
+        call: c,
+        match: matchMap.get(c.match_id),
+        court: courtMap.get(c.court_id),
+      }))
+      .filter((x) => Boolean(x.match));
+  }, [playerCalls, matches, courts]);
+
+  const filteredMatches = useMemo(() => {
+    return matches.filter((m) => {
+      if (catFilter !== 'all' && m.event?.category_id !== catFilter) return false;
+      if (divFilter !== 'all' && m.event?.division_id !== divFilter) return false;
+      if (ageFilter !== 'all' && m.event?.age_bracket_id !== ageFilter) return false;
+      if (courtFilter !== 'all' && (m.court_id ?? m.schedule_item?.court_id) !== courtFilter) {
+        return false;
+      }
+      if (playerQuery.trim()) {
+        const q = playerQuery.toLowerCase();
+        const aName = (m.participantA?.entry?.label ?? '').toLowerCase();
+        const bName = (m.participantB?.entry?.label ?? '').toLowerCase();
+        if (!aName.includes(q) && !bName.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [matches, catFilter, divFilter, ageFilter, courtFilter, playerQuery]);
+
+  const selectedEntry = useMemo(
+    () => entries.find((e) => e.id === selectedEntryId) ?? null,
+    [entries, selectedEntryId]
+  );
+
+  const playerMatches = useMemo(() => {
+    if (!selectedEntry) return [];
+    const playerIds = new Set(selectedEntry.players.map((p) => p.id));
+    return matches.filter((m) => {
+      const aMatch =
+        m.participantA?.entry_id === selectedEntry.id ||
+        m.participantA?.entry?.players.some((p) => playerIds.has(p.id));
+      const bMatch =
+        m.participantB?.entry_id === selectedEntry.id ||
+        m.participantB?.entry?.players.some((p) => playerIds.has(p.id));
+      return aMatch || bMatch;
+    });
+  }, [matches, selectedEntry]);
+
+  const handleSubmitSignature = async ({
+    entryId,
+    playerId,
+    signatureDataUrl,
+  }: {
+    entryId: string;
+    playerId: string | null;
+    signatureDataUrl: string;
+  }) => {
+    if (!modalState) return;
+    const match = modalState.match;
+    const { error } = await supabase.from('score_verifications').insert({
+      tournament_id: match.tournament_id,
+      match_id: match.id,
+      entry_id: entryId,
+      signed_by_player_id: playerId,
+      signature_path: signatureDataUrl,
+      signed_score: {
+        games: match.games.map((g) => ({
+          game_number: g.game_number,
+          score_a: g.score_a,
+          score_b: g.score_b,
+        })),
+      },
+      signed_at: new Date().toISOString(),
+    });
+    if (error) throw new Error(error.message);
+
+    const existingOther = match.verifications.some(
+      (v) => v.entry_id !== entryId && !v.voided_at
+    );
+    if (existingOther && match.status === 'Pending Signature') {
+      await supabase.from('matches').update({ status: 'Completed' }).eq('id', match.id);
+    }
+    await refreshActiveTournament();
+  };
+
+  const handleSubmitDispute = async ({
+    entryId,
+    reason,
+  }: {
+    entryId: string;
+    reason: string;
+  }) => {
+    if (!modalState) return;
+    const match = modalState.match;
+    const { error } = await supabase.from('match_challenges').insert({
+      tournament_id: match.tournament_id,
+      match_id: match.id,
+      raised_by_entry_id: entryId,
+      reason,
+      status: 'Open',
+    });
+    if (error) throw new Error(error.message);
+    await supabase.from('matches').update({ status: 'Disputed' }).eq('id', match.id);
+    await refreshActiveTournament();
+  };
+
+  const base = activeTournament ? tournamentBasePath(activeTournament.slug) : `/t/${slug}`;
+
+  if (loadingTournamentData && !activeTournament) {
+    return (
+      <div className="min-h-screen bg-[#FFFFFF] text-[#272838]">
+        <Navbar />
+        <div className="mx-auto max-w-[1180px] px-4 md:px-5 py-14">
+          <div className="h-56 rounded-[28px] bg-[#E4FFE6]/60 border border-[#CBE9D3] animate-pulse" />
+        </div>
+      </div>
+    );
+  }
+
+  if (!activeTournament) {
+    return (
+      <div className="min-h-screen bg-[#FFFFFF] text-[#272838]">
+        <Navbar />
+        {dbError && (
+          <DatabaseSetupNotice error={dbError} onRetry={() => loadTournamentBySlug(slug)} />
+        )}
+        <div className="mx-auto max-w-[680px] px-4 py-20 text-center space-y-4">
+          <h1 className="font-display text-5xl font-semibold tracking-[-0.04em]">
+            Tournament <span className="font-serif-accent">not</span> found
+          </h1>
+          <p className="text-sm text-[#565A70]">
+            No active tournament matches slug or subdomain{' '}
+            <span className="font-mono-num font-bold text-[#272838]">{slug}</span>.
+          </p>
+          <button
+            type="button"
+            onClick={() => navigate('/')}
+            className="h-11 rounded-full bg-[#E4FF1A] px-6 text-sm font-semibold text-[#272838] cursor-pointer"
+          >
+            Return to Directory
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  const formatTime = (iso?: string | null) => {
+    if (!iso) return 'TBD';
+    return new Date(iso).toLocaleTimeString([], {
+      hour: '2-digit',
+      minute: '2-digit',
+      timeZone: activeTournament.time_zone || undefined,
+    });
+  };
+
+  return (
+    <div className="min-h-screen bg-[#FFFFFF] text-[#272838]">
+      <Navbar tournament={activeTournament} activeSection={tab} />
+
+      {/* Framed 28px Tournament Hero */}
+      <section className="mx-auto max-w-[1180px] px-4 md:px-5 pt-6">
+        <div className="relative overflow-hidden rounded-[28px] bg-[#272838] text-white p-7 md:p-11 border border-[#272838]">
+          <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-8">
+            <div className="space-y-3">
+              <div className="flex flex-wrap items-center gap-3 label-caps text-[#B1E4E3]">
+                <span>{activeTournament.status}</span>
+                <span aria-hidden="true">·</span>
+                <span className="font-mono-num text-[#E4FF1A]">
+                  {activeTournament.subdomain}
+                </span>
+                <span aria-hidden="true">·</span>
+                <span>{activeTournament.time_zone}</span>
+              </div>
+              <h1 className="font-display text-4xl sm:text-6xl font-semibold leading-[0.98] tracking-[-0.04em] text-white">
+                {activeTournament.name}
+              </h1>
+              <div className="flex flex-wrap items-center gap-5 text-sm text-[#A9ABC2] pt-1">
+                <span className="inline-flex items-center gap-1.5 tabular-nums">
+                  <Calendar className="h-4 w-4 text-[#E4FF1A]" />
+                  {activeTournament.start_date === activeTournament.end_date
+                    ? activeTournament.start_date
+                    : `${activeTournament.start_date} — ${activeTournament.end_date}`}
+                </span>
+                {activeTournament.venue_name && (
+                  <span className="inline-flex items-center gap-1.5">
+                    <MapPin className="h-4 w-4 text-[#E4FF1A]" />
+                    {activeTournament.venue_name}
+                  </span>
+                )}
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-3 shrink-0">
+              <button
+                type="button"
+                onClick={() => navigate(`${base}/board`)}
+                className="inline-flex h-11 items-center gap-2 rounded-full bg-[#E4FF1A] px-5 text-xs font-semibold text-[#272838] cursor-pointer"
+              >
+                <Tv className="h-4 w-4" />
+                TV Live Board
+              </button>
+              <button
+                type="button"
+                onClick={() => navigate(`${base}/checkin`)}
+                className="inline-flex h-11 items-center gap-2 rounded-full bg-[#1B1C28] px-5 text-xs font-semibold text-white border border-[#3B3C55] cursor-pointer"
+              >
+                <ClipboardCheck className="h-4 w-4 text-[#E4FF1A]" />
+                Booth Check-In
+              </button>
+              <a
+                href={buildTournamentSubdomainUrl(activeTournament.subdomain)}
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex h-11 items-center gap-2 rounded-full border border-[#3B3C55] px-4 text-xs font-medium text-[#B1E4E3] hover:text-white"
+              >
+                <ExternalLink className="h-3.5 w-3.5" />
+                Subdomain
+              </a>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {/* Active Player Calls Strip */}
+      {activeCalls.length > 0 && (
+        <section className="mx-auto max-w-[1180px] px-4 md:px-5 pt-4">
+          <div className="rounded-[24px] bg-[#E4FF1A] text-[#272838] px-6 py-4 flex flex-wrap items-center gap-4">
+            <div className="inline-flex items-center gap-2 label-caps font-semibold">
+              <Bell className="h-4 w-4" />
+              <span>Now Calling</span>
+            </div>
+            <div className="flex flex-wrap gap-4 text-sm font-semibold">
+              {activeCalls.map(({ call, match, court }) => (
+                <span key={call.id} className="tabular-nums">
+                  {court?.name ?? 'Court'} · Match #{match?.match_number}:{' '}
+                  {match?.participantA?.entry?.label ?? 'TBD'} vs{' '}
+                  {match?.participantB?.entry?.label ?? 'TBD'} (Call {call.call_number})
+                </span>
+              ))}
+            </div>
+          </div>
+        </section>
+      )}
+
+      {/* Pill Navigation Tabs */}
+      <div className="mx-auto max-w-[1180px] px-4 md:px-5 pt-7">
+        <div className="inline-flex flex-wrap items-center gap-1 rounded-full bg-[#E4FFE6] p-1.5 border border-[#CBE9D3]">
+          {[
+            { id: 'schedule', label: 'Schedule', icon: Calendar },
+            { id: 'standings', label: 'Standings', icon: Trophy },
+            { id: 'player', label: 'My Matches & Verify', icon: History },
+            { id: 'winners', label: 'Winners Podium', icon: Award },
+          ].map((item) => {
+            const Icon = item.icon;
+            const active = tab === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => setTab(item.id as typeof tab)}
+                className={`inline-flex h-10 items-center gap-2 rounded-full px-5 text-xs font-semibold whitespace-nowrap cursor-pointer transition-colors ${
+                  active
+                    ? 'bg-[#272838] text-[#E4FF1A]'
+                    : 'text-[#272838] hover:bg-white/70'
+                }`}
+              >
+                <Icon className="h-3.5 w-3.5" />
+                {item.label}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      <main className="mx-auto max-w-[1180px] px-4 md:px-5 py-8 pb-20">
+        {tab === 'schedule' && (
+          <div className="space-y-5">
+            <div className="rounded-[24px] bg-[#E4FFE6]/55 p-5 border border-[#CBE9D3] grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
+              <div className="relative">
+                <Search className="absolute left-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-[#565A70]" />
+                <input
+                  type="text"
+                  value={playerQuery}
+                  onChange={(e) => setPlayerQuery(e.target.value)}
+                  placeholder="Player or team name..."
+                  className="h-10 w-full rounded-full bg-white border border-[#CBE9D3] pl-9 pr-3 text-sm"
+                />
+              </div>
+              <select
+                value={catFilter}
+                onChange={(e) => setCatFilter(e.target.value)}
+                className="h-10 rounded-full border border-[#CBE9D3] px-4 text-sm bg-white"
+              >
+                <option value="all">All Categories</option>
+                {categories.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.name}
+                  </option>
+                ))}
+              </select>
+              <select
+                value={divFilter}
+                onChange={(e) => setDivFilter(e.target.value)}
+                className="h-10 rounded-full border border-[#CBE9D3] px-4 text-sm bg-white"
+              >
+                <option value="all">All Divisions</option>
+                {divisions.map((d) => (
+                  <option key={d.id} value={d.id}>
+                    {d.name}
+                  </option>
+                ))}
+              </select>
+              <select
+                value={ageFilter}
+                onChange={(e) => setAgeFilter(e.target.value)}
+                className="h-10 rounded-full border border-[#CBE9D3] px-4 text-sm bg-white"
+              >
+                <option value="all">All Age Brackets</option>
+                {ageBrackets.map((a) => (
+                  <option key={a.id} value={a.id}>
+                    {a.name}
+                  </option>
+                ))}
+              </select>
+              <select
+                value={courtFilter}
+                onChange={(e) => setCourtFilter(e.target.value)}
+                className="h-10 rounded-full border border-[#CBE9D3] px-4 text-sm bg-white"
+              >
+                <option value="all">All Courts</option>
+                {courts.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            {filteredMatches.length === 0 ? (
+              <div className="rounded-[28px] bg-[#E4FFE6]/50 p-10 text-center border border-[#CBE9D3]">
+                <p className="text-base font-semibold">No scheduled matches found</p>
+                <p className="mt-1 text-sm text-[#565A70]">
+                  Matches appear here once draws and schedules are published.
+                </p>
+              </div>
+            ) : (
+              <div className="overflow-x-auto rounded-[28px] bg-white border border-[#CBE9D3]">
+                <table className="w-full text-left text-sm">
+                  <thead className="border-b border-[#CBE9D3] bg-[#E4FFE6] label-caps text-[#272838]">
+                    <tr>
+                      <th className="px-5 py-3.5">Match</th>
+                      <th className="px-4 py-3.5">Est. Time</th>
+                      <th className="px-4 py-3.5">Court</th>
+                      <th className="px-4 py-3.5">Event · Stage</th>
+                      <th className="px-4 py-3.5">Matchup</th>
+                      <th className="px-4 py-3.5">Score</th>
+                      <th className="px-5 py-3.5">Status</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#CBE9D3]">
+                    {filteredMatches.map((m) => {
+                      const scoreText =
+                        m.games.length > 0
+                          ? m.games.map((g) => `${g.score_a}-${g.score_b}`).join(', ')
+                          : '—';
+                      return (
+                        <tr key={m.id} className="hover:bg-[#E4FFE6]/35">
+                          <td className="px-5 py-3.5 font-mono-num font-bold">#{m.match_number}</td>
+                          <td className="px-4 py-3.5 font-mono-num">
+                            {formatTime(
+                              m.schedule_item?.estimated_start_at ??
+                                m.schedule_item?.planned_start_at
+                            )}
+                          </td>
+                          <td className="px-4 py-3.5 font-semibold">
+                            {m.court?.name ?? 'Unassigned'}
+                          </td>
+                          <td className="px-4 py-3.5">
+                            <div className="font-semibold">{m.event?.label ?? 'Event'}</div>
+                            <div className="text-xs text-[#565A70]">
+                              {m.stage}
+                              {m.pool ? ` · ${m.pool.name}` : ''}
+                            </div>
+                          </td>
+                          <td className="px-4 py-3.5">
+                            <div className="font-semibold">
+                              {m.participantA?.entry?.label ??
+                                (m.participantA?.source_type === 'Pool Rank'
+                                  ? `Pool Rank #${m.participantA.source_rank}`
+                                  : 'TBD')}
+                            </div>
+                            <div className="text-xs text-[#565A70]">
+                              vs{' '}
+                              {m.participantB?.entry?.label ??
+                                (m.participantB?.source_type === 'Pool Rank'
+                                  ? `Pool Rank #${m.participantB.source_rank}`
+                                  : 'TBD')}
+                            </div>
+                          </td>
+                          <td className="px-4 py-3.5 font-mono-num font-bold">{scoreText}</td>
+                          <td className="px-5 py-3.5 text-xs font-semibold text-[#127475]">
+                            {m.status}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+            {scheduleBlocks.filter((b) => b.block_type === 'Awarding').length > 0 && (
+              <div className="rounded-[24px] bg-[#E4FFE6] p-5 border border-[#CBE9D3] flex flex-wrap items-center justify-between gap-4">
+                <div className="flex items-center gap-2.5">
+                  <Award className="h-5 w-5 text-[#127475] shrink-0" />
+                  <div>
+                    <div className="label-caps text-[#127475]">Awarding Schedule</div>
+                    <div className="text-sm font-semibold text-[#272838]">
+                      Scheduled podium ceremonies
+                    </div>
+                  </div>
+                </div>
+                <div className="flex flex-wrap gap-2.5">
+                  {scheduleBlocks
+                    .filter((b) => b.block_type === 'Awarding')
+                    .slice()
+                    .sort((a, b) => new Date(a.starts_at).getTime() - new Date(b.starts_at).getTime())
+                    .map((b) => {
+                      const courtName = courts.find((c) => c.id === b.court_id)?.name;
+                      return (
+                        <div
+                          key={b.id}
+                          className="rounded-full bg-white px-4 py-1.5 border border-[#CBE9D3] text-xs font-semibold text-[#272838]"
+                        >
+                          {b.label || 'Awarding Ceremony'} ·{' '}
+                          <span className="font-mono-num text-[#127475]">
+                            {new Date(b.starts_at).toLocaleDateString([], {
+                              month: 'short',
+                              day: 'numeric',
+                            })}{' '}
+                            ·{' '}
+                            {new Date(b.starts_at).toLocaleTimeString([], {
+                              hour: '2-digit',
+                              minute: '2-digit',
+                            })}
+                            –
+                            {new Date(b.ends_at).toLocaleTimeString([], {
+                              hour: '2-digit',
+                              minute: '2-digit',
+                            })}
+                          </span>
+                          {courtName ? ` · ${courtName}` : ''}
+                        </div>
+                      );
+                    })}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {tab === 'standings' && (
+          <div id="standings" className="space-y-6">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div>
+                <h2 className="font-display text-3xl md:text-4xl font-semibold tracking-[-0.04em]">
+                  Pool <span className="font-serif-accent">standings</span>
+                </h2>
+                <p className="text-xs text-[#565A70] mt-1">
+                  Tiebreaker order: Wins · Head-to-Head · Point Differential · Total Points Scored
+                </p>
+              </div>
+              <select
+                value={standingsEventId}
+                onChange={(e) => setStandingsEventId(e.target.value)}
+                className="h-10 rounded-full border border-[#CBE9D3] bg-[#E4FFE6]/50 px-4 text-sm font-medium"
+              >
+                <option value="all">All Events</option>
+                {events.map((ev) => (
+                  <option key={ev.id} value={ev.id}>
+                    {ev.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            {pools.length === 0 ? (
+              <div className="rounded-[28px] bg-[#E4FFE6]/50 p-10 text-center border border-[#CBE9D3]">
+                <p className="font-semibold">Standings appear once pool draws are created.</p>
+              </div>
+            ) : (
+              <div className="space-y-5">
+                {pools
+                  .filter((p) => standingsEventId === 'all' || p.event_id === standingsEventId)
+                  .map((pool) => {
+                    const ev = events.find((e) => e.id === pool.event_id);
+                    const poolRows = standings.filter((s) => s.pool_id === pool.id);
+                    const entryMap = new Map(entries.map((e) => [e.id, e]));
+                    const peList = poolEntries.filter((pe) => pe.pool_id === pool.id);
+
+                    return (
+                      <div
+                        key={pool.id}
+                        className="rounded-[28px] bg-white border border-[#CBE9D3] overflow-hidden"
+                      >
+                        <div className="px-7 py-5 bg-[#272838] text-white flex items-center justify-between">
+                          <div>
+                            <div className="label-caps text-[#E4FF1A]">
+                              {ev?.label ?? 'Event'}
+                            </div>
+                            <h3 className="font-display text-2xl font-semibold tracking-[-0.03em] mt-1">
+                              {pool.name}
+                            </h3>
+                          </div>
+                          <span className="text-xs font-medium text-[#B1E4E3]">
+                            {peList.length} Entries
+                          </span>
+                        </div>
+                        <div className="overflow-x-auto">
+                          <table className="w-full text-left text-sm">
+                            <thead className="border-b border-[#CBE9D3] bg-[#E4FFE6]/40 label-caps text-[#565A70]">
+                              <tr>
+                                <th className="px-6 py-3">Rank</th>
+                                <th className="px-6 py-3">Player / Pair</th>
+                                <th className="px-4 py-3 text-right">P</th>
+                                <th className="px-4 py-3 text-right">W</th>
+                                <th className="px-4 py-3 text-right">L</th>
+                                <th className="px-4 py-3 text-right">PF</th>
+                                <th className="px-4 py-3 text-right">PA</th>
+                                <th className="px-4 py-3 text-right">Diff</th>
+                                <th className="px-6 py-3">Notes</th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-[#CBE9D3]">
+                              {poolRows.map((row) => {
+                                const entry = entryMap.get(row.entry_id);
+                                const diff = row.points_for - row.points_against;
+                                return (
+                                  <tr key={row.id}>
+                                    <td className="px-6 py-3 font-mono-num font-bold">
+                                      #{row.rank}
+                                    </td>
+                                    <td className="px-6 py-3 font-semibold">
+                                      {entry?.label ?? row.entry_id}
+                                    </td>
+                                    <td className="px-4 py-3 text-right font-mono-num">
+                                      {row.played}
+                                    </td>
+                                    <td className="px-4 py-3 text-right font-mono-num font-bold text-[#127475]">
+                                      {row.wins}
+                                    </td>
+                                    <td className="px-4 py-3 text-right font-mono-num">
+                                      {row.losses}
+                                    </td>
+                                    <td className="px-4 py-3 text-right font-mono-num">
+                                      {row.points_for}
+                                    </td>
+                                    <td className="px-4 py-3 text-right font-mono-num">
+                                      {row.points_against}
+                                    </td>
+                                    <td className="px-4 py-3 text-right font-mono-num font-bold">
+                                      {diff > 0 ? `+${diff}` : diff}
+                                    </td>
+                                    <td className="px-6 py-3 text-xs text-[#565A70]">
+                                      {[
+                                        row.is_provisional ? 'Provisional (unsigned)' : null,
+                                        row.tiebreak_note,
+                                      ]
+                                        .filter(Boolean)
+                                        .join(' · ') || '—'}
+                                    </td>
+                                  </tr>
+                                );
+                              })}
+                            </tbody>
+                          </table>
+                        </div>
+                      </div>
+                    );
+                  })}
+              </div>
+            )}
+          </div>
+        )}
+
+        {tab === 'player' && (
+          <div className="space-y-5">
+            <div className="rounded-[28px] bg-[#E4FFE6] p-7 border border-[#CBE9D3] space-y-4">
+              <h2 className="font-display text-3xl font-semibold tracking-[-0.04em]">
+                Match history & <span className="font-serif-accent">signed</span> verification
+              </h2>
+              <p className="text-sm text-[#565A70] max-w-2xl">
+                Select your name or doubles pair to view court assignments, verify final scores, or
+                file a dispute for Head Umpire review.
+              </p>
+              <select
+                value={selectedEntryId}
+                onChange={(e) => setSelectedEntryId(e.target.value)}
+                className="h-11 w-full max-w-lg rounded-full border border-[#CBE9D3] bg-white px-4 text-sm font-semibold"
+              >
+                <option value="">Select your player or doubles entry...</option>
+                {entries.map((ent) => (
+                  <option key={ent.id} value={ent.id}>
+                    {ent.label} ({ent.reference_code})
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            {selectedEntry && (
+              <div className="space-y-4">
+                {playerMatches.length === 0 ? (
+                  <div className="rounded-[28px] bg-white p-8 text-center border border-[#CBE9D3]">
+                    No matches scheduled yet for {selectedEntry.label}.
+                  </div>
+                ) : (
+                  playerMatches.map((m) => {
+                    const isSideA =
+                      m.participantA?.entry_id === selectedEntry.id ||
+                      m.participantA?.entry?.players.some((p) =>
+                        selectedEntry.players.some((sp) => sp.id === p.id)
+                      );
+                    const mySide: 'A' | 'B' = isSideA ? 'A' : 'B';
+                    const myEntry = isSideA ? m.participantA?.entry : m.participantB?.entry;
+                    const oppEntry = isSideA ? m.participantB?.entry : m.participantA?.entry;
+                    const mySigned = myEntry
+                      ? m.verifications.some((v) => v.entry_id === myEntry.id && !v.voided_at)
+                      : false;
+
+                    return (
+                      <div
+                        key={m.id}
+                        className="rounded-[24px] bg-white p-6 border border-[#CBE9D3] flex flex-col md:flex-row md:items-center justify-between gap-4"
+                      >
+                        <div className="space-y-1">
+                          <div className="label-caps text-[#127475]">
+                            Match #{m.match_number} · {m.event?.label} · {m.stage}
+                          </div>
+                          <div className="text-lg font-semibold">
+                            {myEntry?.label ?? 'You'} vs {oppEntry?.label ?? 'TBD'}
+                          </div>
+                          <div className="text-sm text-[#565A70] tabular-nums">
+                            {m.court?.name ?? 'Court TBD'} ·{' '}
+                            {formatTime(
+                              m.schedule_item?.estimated_start_at ??
+                                m.schedule_item?.planned_start_at
+                            )}{' '}
+                            · Status: <span className="font-semibold text-[#272838]">{m.status}</span>
+                          </div>
+                          {m.games.length > 0 && (
+                            <div className="pt-1 font-mono-num text-base font-bold text-[#272838]">
+                              Score: {m.games.map((g) => `${g.score_a}-${g.score_b}`).join(' / ')}
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-3">
+                          {mySigned ? (
+                            <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#127475]">
+                              <CheckCircle2 className="h-4 w-4" />
+                              Score Signed
+                            </span>
+                          ) : (
+                            myEntry &&
+                            (m.status === 'Pending Signature' || m.status === 'Completed') && (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setModalState({
+                                      match: m,
+                                      side: mySide,
+                                      entry: myEntry,
+                                      mode: 'sign',
+                                    })
+                                  }
+                                  className="h-10 rounded-full bg-[#E4FF1A] px-5 text-xs font-semibold text-[#272838] cursor-pointer"
+                                >
+                                  Verify & Sign Score
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setModalState({
+                                      match: m,
+                                      side: mySide,
+                                      entry: myEntry,
+                                      mode: 'dispute',
+                                    })
+                                  }
+                                  className="h-10 rounded-full border border-[#CBE9D3] px-4 text-xs font-semibold text-[#272838] cursor-pointer"
+                                >
+                                  Dispute Score
+                                </button>
+                              </>
+                            )
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
+        {tab === 'winners' && (
+          <div className="space-y-6">
+            <div>
+              <h2 className="font-display text-3xl md:text-4xl font-semibold tracking-[-0.04em]">
+                Championship <span className="font-serif-accent">podium</span>
+              </h2>
+              <p className="text-sm text-[#565A70] mt-1">
+                Confirmed Gold, Silver, and Bronze medalists across every completed event.
+              </p>
+            </div>
+
+            {scheduleBlocks.filter((b) => b.block_type === 'Awarding').length > 0 && (
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+                {scheduleBlocks
+                  .filter((b) => b.block_type === 'Awarding')
+                  .slice()
+                  .sort((a, b) => new Date(a.starts_at).getTime() - new Date(b.starts_at).getTime())
+                  .map((b) => {
+                    const courtName = courts.find((c) => c.id === b.court_id)?.name;
+                    return (
+                      <div
+                        key={b.id}
+                        className="rounded-[24px] bg-[#E4FFE6] p-5 border border-[#CBE9D3] space-y-1.5"
+                      >
+                        <div className="label-caps text-[#127475]">Ceremony Time</div>
+                        <div className="font-semibold text-sm text-[#272838]">
+                          {b.label || 'Awarding Ceremony'}
+                        </div>
+                        <div className="font-mono-num text-xs font-semibold text-[#127475]">
+                          {new Date(b.starts_at).toLocaleDateString()} ·{' '}
+                          {new Date(b.starts_at).toLocaleTimeString([], {
+                            hour: '2-digit',
+                            minute: '2-digit',
+                          })}
+                          –
+                          {new Date(b.ends_at).toLocaleTimeString([], {
+                            hour: '2-digit',
+                            minute: '2-digit',
+                          })}
+                          {courtName ? ` · ${courtName}` : ''}
+                        </div>
+                      </div>
+                    );
+                  })}
+              </div>
+            )}
+
+            {awards.length === 0 ? (
+              <div className="rounded-[28px] bg-[#E4FFE6]/50 p-10 text-center border border-[#CBE9D3]">
+                <p className="font-semibold">Awards have not been finalized yet.</p>
+                <p className="text-sm text-[#565A70] mt-1">
+                  Medal winners appear automatically once confirmed by the Tournament Handler.
+                </p>
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+                {events.map((ev) => {
+                  const evAwards = awards.filter((a) => a.event_id === ev.id);
+                  if (evAwards.length === 0) return null;
+                  const entryMap = new Map(entries.map((e) => [e.id, e]));
+                  const gold = evAwards.find((a) => a.medal === 'Gold');
+                  const silver = evAwards.find((a) => a.medal === 'Silver');
+                  const bronze = evAwards.find((a) => a.medal === 'Bronze');
+
+                  return (
+                    <div
+                      key={ev.id}
+                      className="rounded-[28px] bg-[#272838] p-7 text-white space-y-4"
+                    >
+                      <div className="label-caps text-[#E4FF1A]">{ev.label}</div>
+                      <div className="space-y-3 text-sm">
+                        {gold && (
+                          <div className="flex items-center justify-between border-b border-[#3B3C55] pb-2.5">
+                            <span className="label-caps text-[#E4FF1A]">Gold</span>
+                            <span className="font-semibold">
+                              {entryMap.get(gold.entry_id)?.label ?? 'Winner'}
+                            </span>
+                          </div>
+                        )}
+                        {silver && (
+                          <div className="flex items-center justify-between border-b border-[#3B3C55] pb-2.5">
+                            <span className="label-caps text-[#B1E4E3]">Silver</span>
+                            <span className="font-semibold">
+                              {entryMap.get(silver.entry_id)?.label ?? 'Runner-up'}
+                            </span>
+                          </div>
+                        )}
+                        {bronze && (
+                          <div className="flex items-center justify-between">
+                            <span className="label-caps text-amber-300">Bronze</span>
+                            <span className="font-semibold">
+                              {entryMap.get(bronze.entry_id)?.label ?? '3rd Place'}
+                            </span>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
+      </main>
+
+      {modalState && (
+        <SignaturePadModal
+          match={modalState.match}
+          side={modalState.side}
+          entry={modalState.entry}
+          mode={modalState.mode}
+          onClose={() => setModalState(null)}
+          onSubmitSignature={handleSubmitSignature}
+          onSubmitDispute={handleSubmitDispute}
+        />
+      )}
+    </div>
+  );
+};
