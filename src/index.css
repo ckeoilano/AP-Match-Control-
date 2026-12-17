@@ -98,6 +98,97 @@
   filter: saturate(0.9) contrast(1.04);
 }
 
+@keyframes callOverlayPop {
+  0% {
+    opacity: 0;
+    transform: translateY(28px) scale(0.94);
+  }
+  65% {
+    opacity: 1;
+    transform: translateY(-4px) scale(1.01);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes callSlashSweep {
+  0% {
+    transform: translateX(-120%) skewX(-18deg);
+    opacity: 0.9;
+  }
+  100% {
+    transform: translateX(260%) skewX(-18deg);
+    opacity: 0;
+  }
+}
+
+@keyframes callSlideLeft {
+  0% {
+    opacity: 0;
+    transform: translateX(-28px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@keyframes callSlideRight {
+  0% {
+    opacity: 0;
+    transform: translateX(28px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@keyframes callProgressShrink {
+  0% {
+    transform: scaleX(1);
+  }
+  100% {
+    transform: scaleX(0);
+  }
+}
+
+@keyframes courtPulseGlow {
+  0%, 100% {
+    box-shadow: 0 0 0 0 rgba(228, 255, 26, 0.45);
+  }
+  50% {
+    box-shadow: 0 0 0 10px rgba(228, 255, 26, 0);
+  }
+}
+
+.animate-call-overlay {
+  animation: callOverlayPop 480ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.animate-call-slash {
+  animation: callSlashSweep 900ms cubic-bezier(0.16, 1, 0.3, 1) 120ms forwards;
+}
+
+.animate-call-left {
+  animation: callSlideLeft 460ms cubic-bezier(0.22, 1, 0.36, 1) 120ms both;
+}
+
+.animate-call-right {
+  animation: callSlideRight 460ms cubic-bezier(0.22, 1, 0.36, 1) 120ms both;
+}
+
+.animate-call-progress {
+  transform-origin: left center;
+  animation: callProgressShrink 9000ms linear forwards;
+}
+
+.animate-court-pulse {
+  animation: courtPulseGlow 1.8s ease-in-out infinite;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     animation-duration: 0.01ms !important;

@@ -3,6 +3,7 @@ import { Award, Bell, Check, Copy, Link2, Plus, QrCode, UserPlus } from 'lucide-
 import { QRCodeSVG } from 'qrcode.react';
 import { useAuth } from '../../contexts/AuthContext';
 import { useTournament } from '../../contexts/TournamentContext';
+import { getCourtMatchQueue } from '../../lib/courtQueue';
 import { tournamentBasePath } from '../../lib/routing';
 import { clearUnneededBestOf5ScheduleMatches } from '../../lib/seriesCleanup';
 import { supabase } from '../../lib/supabase';
@@ -22,10 +23,13 @@ export const MatchControlTab: React.FC = () => {
     awards,
     activityLogs,
     refreshActiveTournament,
+    publishCallAlert,
     logActivity,
   } = useTournament();
 
+  const [viewMode, setViewMode] = useState<'courts' | 'all'>('courts');
   const [filterEventId, setFilterEventId] = useState<string>('all');
+  const [callingMatchId, setCallingMatchId] = useState<string | null>(null);
 
   const [umpName, setUmpName] = useState('');
   const [umpPhone, setUmpPhone] = useState('');
@@ -42,37 +46,80 @@ export const MatchControlTab: React.FC = () => {
 
   const base = tournamentBasePath(activeTournament.slug);
 
-  const handleCallPlayers = async (match: HydratedMatch) => {
-    const courtId = match.court_id ?? match.schedule_item?.court_id ?? courts[0]?.id;
+  const handleCallPlayers = async (match: HydratedMatch, overrideCourtId?: string) => {
+    const courtId =
+      overrideCourtId ?? match.court_id ?? match.schedule_item?.court_id ?? courts[0]?.id;
     if (!courtId) return;
 
-    const existingCall = match.active_call;
-    const nextCallNum = existingCall ? existingCall.call_number + 1 : 1;
+    setCallingMatchId(match.id);
+    try {
+      const existingCall = match.active_call;
+      const nextCallNum = existingCall ? existingCall.call_number + 1 : 1;
+      const calledAt = new Date().toISOString();
 
-    await supabase.from('player_calls').insert({
-      tournament_id: activeTournament.id,
-      match_id: match.id,
-      court_id: courtId,
-      called_by: profile?.id ?? null,
-      called_at: new Date().toISOString(),
-      call_number: nextCallNum,
-    });
+      const courtObj = courts.find((c) => c.id === courtId);
+      const courtName = courtObj?.name ?? 'Court';
+      const numMatch = courtName.match(/\d+/);
+      const courtNumberLabel = numMatch
+        ? numMatch[0].padStart(2, '0')
+        : String((courtObj?.display_order ?? 0) + 1).padStart(2, '0');
 
-    await supabase
-      .from('matches')
-      .update({ status: 'Called', court_id: courtId })
-      .eq('id', match.id);
+      const localPoolMap = new Map(pools.map((p) => [p.id, p]));
+      const localMatchMap = new Map(matches.map((m) => [m.id, m]));
+      const sA = resolveMatchSide(match.participantA, localPoolMap, localMatchMap);
+      const sB = resolveMatchSide(match.participantB, localPoolMap, localMatchMap);
 
-    await logActivity({
-      tournamentId: activeTournament.id,
-      actorUserId: profile?.id,
-      action: 'CALL_PLAYERS',
-      entityType: 'matches',
-      entityId: match.id,
-      newData: { call_number: nextCallNum, court_id: courtId },
-    });
+      const categoryName = match.event?.category?.name ?? '';
+      const divisionName = match.event?.division?.name ?? '';
+      const eventLabel =
+        [categoryName, divisionName].filter(Boolean).join(' · ') ||
+        match.event?.label ||
+        'Tournament Match';
 
-    await refreshActiveTournament();
+      publishCallAlert({
+        nonce: crypto.randomUUID(),
+        matchId: match.id,
+        matchNumber: match.match_number,
+        courtId,
+        courtName,
+        courtNumberLabel,
+        categoryName: categoryName || eventLabel,
+        divisionName: divisionName || match.stage,
+        eventLabel,
+        eventColor: match.event?.calendar_color || '#E4FF1A',
+        sideANames: sA.names,
+        sideBNames: sB.names,
+        callNumber: nextCallNum,
+        calledAt,
+      });
+
+      await supabase.from('player_calls').insert({
+        tournament_id: activeTournament.id,
+        match_id: match.id,
+        court_id: courtId,
+        called_by: profile?.id ?? null,
+        called_at: calledAt,
+        call_number: nextCallNum,
+      });
+
+      await supabase
+        .from('matches')
+        .update({ status: 'Called', court_id: courtId })
+        .eq('id', match.id);
+
+      await logActivity({
+        tournamentId: activeTournament.id,
+        actorUserId: profile?.id,
+        action: 'CALL_PLAYERS',
+        entityType: 'matches',
+        entityId: match.id,
+        newData: { call_number: nextCallNum, court_id: courtId },
+      });
+
+      await refreshActiveTournament();
+    } finally {
+      setCallingMatchId(null);
+    }
   };
 
   const handleAcknowledgeCall = async (callId: string) => {
@@ -220,167 +267,517 @@ export const MatchControlTab: React.FC = () => {
   const visibleMatches =
     filterEventId === 'all' ? matches : matches.filter((m) => m.event_id === filterEventId);
 
+  const orderedCourts = [...courts]
+    .filter((c) => c.is_active)
+    .sort((a, b) => a.display_order - b.display_order);
+
+  const courtSummaries = orderedCourts.map((court, idx) => ({
+    court,
+    courtNumber: idx + 1,
+    queue: getCourtMatchQueue(court.id, matches),
+  }));
+
+  const liveNowCount = courtSummaries.filter(
+    (c) => c.queue.spotlightMatch?.status === 'In Progress'
+  ).length;
+  const calledNowCount = courtSummaries.filter(
+    (c) => c.queue.spotlightMatch?.status === 'Called'
+  ).length;
+  const queuedMatchesCount = courtSummaries.reduce(
+    (sum, c) => sum + c.queue.queuedMatches.length,
+    0
+  );
+
+  const formatScheduledTime = (m: HydratedMatch | null) => {
+    if (!m) return null;
+    const iso = m.schedule_item?.estimated_start_at ?? m.schedule_item?.planned_start_at;
+    if (!iso) return null;
+    return new Date(iso).toLocaleTimeString([], {
+      hour: 'numeric',
+      minute: '2-digit',
+      timeZone: activeTournament.time_zone || undefined,
+    });
+  };
+
   return (
     <div className="space-y-4">
-      {/* Match Control Queue */}
+      {/* Courts 1–6 Overview & Live Match Control */}
       <section className="rounded-[20px] bg-white p-4 sm:p-5 border border-[#CBE9D3] space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <h2 className="font-display text-xl sm:text-2xl font-semibold tracking-[-0.03em] text-[#272838]">
-            Match Control
-          </h2>
-          {events.length > 0 && (
-            <select
-              aria-label="Filter matches by division"
-              value={filterEventId}
-              onChange={(e) => setFilterEventId(e.target.value)}
-              className="h-9 rounded-[10px] border border-[#CBE9D3] bg-white px-3 text-xs font-semibold text-[#272838] cursor-pointer"
-            >
-              <option value="all">All Divisions ({matches.length})</option>
-              {events.map((ev) => (
-                <option key={ev.id} value={ev.id}>
-                  {ev.label} ({matches.filter((m) => m.event_id === ev.id).length})
-                </option>
-              ))}
-            </select>
-          )}
+          <div>
+            <h2 className="font-display text-xl sm:text-2xl font-semibold tracking-[-0.03em] text-[#272838]">
+              Court Control <span className="font-serif-accent text-[#127475]">overview</span>
+            </h2>
+            <p className="text-xs text-[#565A70] mt-0.5">
+              {liveNowCount} Live · {calledNowCount} Called · {queuedMatchesCount} Queued across{' '}
+              {orderedCourts.length} active courts
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="inline-flex rounded-[10px] border border-[#CBE9D3] bg-[#F8FDF9] p-0.5 text-xs">
+              <button
+                type="button"
+                onClick={() => setViewMode('courts')}
+                className={`h-8 rounded-[8px] px-3 font-semibold cursor-pointer transition-colors ${
+                  viewMode === 'courts'
+                    ? 'bg-[#272838] text-[#E4FF1A]'
+                    : 'text-[#565A70] hover:text-[#272838]'
+                }`}
+              >
+                Courts 1–{Math.max(orderedCourts.length, 6)}
+              </button>
+              <button
+                type="button"
+                onClick={() => setViewMode('all')}
+                className={`h-8 rounded-[8px] px-3 font-semibold cursor-pointer transition-colors ${
+                  viewMode === 'all'
+                    ? 'bg-[#272838] text-[#E4FF1A]'
+                    : 'text-[#565A70] hover:text-[#272838]'
+                }`}
+              >
+                All Matches ({matches.length})
+              </button>
+            </div>
+
+            {viewMode === 'all' && events.length > 0 && (
+              <select
+                aria-label="Filter matches by division"
+                value={filterEventId}
+                onChange={(e) => setFilterEventId(e.target.value)}
+                className="h-9 rounded-[10px] border border-[#CBE9D3] bg-white px-3 text-xs font-semibold text-[#272838] cursor-pointer"
+              >
+                <option value="all">All Divisions ({matches.length})</option>
+                {events.map((ev) => (
+                  <option key={ev.id} value={ev.id}>
+                    {ev.label} ({matches.filter((m) => m.event_id === ev.id).length})
+                  </option>
+                ))}
+              </select>
+            )}
+          </div>
         </div>
 
-        <div className="overflow-x-auto rounded-[18px] border border-[#CBE9D3]">
-          <table className="w-full text-left text-xs">
-            <thead className="bg-[#E4FFE6]/60 border-b border-[#CBE9D3] label-caps text-[#565A70]">
-              <tr>
-                <th className="py-3 px-4">Match</th>
-                <th className="py-3 px-3">Event</th>
-                <th className="py-3 px-3">Matchup</th>
-                <th className="py-3 px-3">Score</th>
-                <th className="py-3 px-3">Court</th>
-                <th className="py-3 px-3">Status</th>
-                <th className="py-3 px-4 text-right">Call Players</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-[#CBE9D3]">
-              {visibleMatches.length === 0 ? (
-                <tr>
-                  <td colSpan={7} className="py-8 text-center text-[#565A70]">
-                    No matches generated yet for this selection.
-                  </td>
-                </tr>
-              ) : (
-                visibleMatches.map((m) => {
-                  const sideA = resolveMatchSide(m.participantA, poolMap, matchMap);
-                  const sideB = resolveMatchSide(m.participantB, poolMap, matchMap);
-                  const scoreText =
-                    m.games.length > 0
-                      ? m.games.map((g) => `${g.score_a}–${g.score_b}`).join(' · ')
-                      : m.status === 'In Progress'
-                        ? '0–0'
-                        : '—';
-                  return (
-                <tr key={m.id}>
-                  <td className="py-2 px-3 font-mono-num font-semibold">#{m.match_number}</td>
-                  <td className="py-2 px-3">
-                    <div className="font-semibold">{m.event?.label ?? 'Unlinked Event'}</div>
-                    <div className="text-[#565A70]">{m.stage}</div>
-                  </td>
-                  <td className="py-2 px-3">
-                    <div className="space-y-1">
-                      <EntryPlayers
-                        names={sideA.names}
-                        isPlaceholder={sideA.isPlaceholder}
-                        layout="inline"
-                        className="font-semibold text-[#272838]"
-                      />
-                      <div className="border-t border-[#CBE9D3]/70 pt-1">
-                        <EntryPlayers
-                          names={sideB.names}
-                          isPlaceholder={sideB.isPlaceholder}
-                          layout="inline"
-                          className="font-semibold text-[#272838]"
+        {viewMode === 'courts' ? (
+          orderedCourts.length === 0 ? (
+            <div className="rounded-[18px] border border-[#CBE9D3] bg-[#F8FDF9] py-10 text-center text-sm text-[#565A70]">
+              No active courts configured. Add Courts 1–6 in Tournament Setup to manage live play.
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
+              {courtSummaries.map(({ court, courtNumber, queue }) => {
+                const m = queue.spotlightMatch;
+                const nextM = queue.nextQueuedMatch;
+                const sideA = m ? resolveMatchSide(m.participantA, poolMap, matchMap) : null;
+                const sideB = m ? resolveMatchSide(m.participantB, poolMap, matchMap) : null;
+                const latestGame = m && m.games.length > 0 ? m.games[m.games.length - 1] : null;
+                const isLive = m?.status === 'In Progress';
+                const isCalled = m?.status === 'Called';
+                const isPendingSig = m?.status === 'Pending Signature';
+                const catDiv = m
+                  ? [m.event?.category?.name, m.event?.division?.name].filter(Boolean).join(' · ') ||
+                    m.event?.label ||
+                    'Match'
+                  : '';
+                const accentColor = m?.event?.calendar_color || '#127475';
+                const schedTime = formatScheduledTime(m);
+                const nextTime = formatScheduledTime(nextM);
+
+                return (
+                  <div
+                    key={court.id}
+                    className={`rounded-[22px] border overflow-hidden flex flex-col justify-between bg-white transition-shadow ${
+                      isLive
+                        ? 'border-[#127475] ring-2 ring-[#127475]/20'
+                        : isCalled
+                          ? 'border-[#272838] ring-2 ring-[#E4FF1A]'
+                          : 'border-[#CBE9D3]'
+                    }`}
+                  >
+                    {/* Sporty Court Header */}
+                    <div>
+                      <div className="bg-[#272838] text-white px-4 py-3 flex items-center justify-between gap-2 relative overflow-hidden">
+                        <div
+                          className="absolute left-0 top-0 bottom-0 w-1.5"
+                          style={{
+                            backgroundColor: isLive || isCalled ? '#E4FF1A' : accentColor,
+                          }}
                         />
+                        <div className="flex items-center gap-2.5 pl-1.5">
+                          <span
+                            className={`stat-num inline-flex h-8 w-8 items-center justify-center rounded-[10px] text-sm font-bold ${
+                              isLive || isCalled
+                                ? 'bg-[#E4FF1A] text-[#272838]'
+                                : 'bg-[#1B1C28] text-[#E4FF1A] border border-[#3B3C55]'
+                            }`}
+                          >
+                            {String(courtNumber).padStart(2, '0')}
+                          </span>
+                          <div>
+                            <div className="font-display text-base font-semibold tracking-[-0.02em] leading-tight">
+                              {court.name}
+                            </div>
+                            <div className="text-[10.5px] text-[#B1E4E3] font-mono-num">
+                              {m?.active_umpire
+                                ? `Umpire: ${m.active_umpire.display_name}`
+                                : queue.completedCount > 0
+                                  ? `${queue.completedCount} Completed`
+                                  : 'Court Ready'}
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-1.5">
+                          {isLive && (
+                            <span className="inline-flex items-center gap-1 rounded-[7px] bg-[#E4FF1A] px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-[#272838]">
+                              <span className="h-1.5 w-1.5 rounded-full bg-[#127475] animate-pulse" />
+                              Live
+                            </span>
+                          )}
+                          {isCalled && (
+                            <span className="rounded-[7px] bg-[#127475] px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-[#E4FF1A]">
+                              Called{m?.active_call ? ` #${m.active_call.call_number}` : ''}
+                            </span>
+                          )}
+                          {isPendingSig && (
+                            <span className="rounded-[7px] bg-amber-300 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-[#272838]">
+                              Sign
+                            </span>
+                          )}
+                          {!isLive && !isCalled && !isPendingSig && (
+                            <span className="rounded-[7px] bg-[#1B1C28] border border-[#3B3C55] px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-[#B1E4E3]">
+                              {m ? 'Next Up' : 'Open'}
+                            </span>
+                          )}
+                        </div>
                       </div>
-                    </div>
-                  </td>
-                  <td className="py-2 px-3 font-mono-num font-bold whitespace-nowrap">
-                    <div className="flex items-center gap-1.5">
-                      <span>{scoreText}</span>
-                      {m.status === 'In Progress' && (
-                        <span className="rounded bg-[#127475] px-1.5 py-0.5 text-[9px] font-bold text-[#E4FF1A]">
-                          LIVE
-                        </span>
+
+                      {/* Spotlight Match & Live Scoreboard */}
+                      {m && sideA && sideB ? (
+                        <div className="p-4 space-y-3">
+                          <div className="flex items-center justify-between gap-2 text-[11px]">
+                            <div className="flex items-center gap-1.5 min-w-0">
+                              <span
+                                className="h-2.5 w-2.5 rounded-full shrink-0"
+                                style={{ backgroundColor: accentColor }}
+                              />
+                              <span className="font-bold text-[#272838] truncate">{catDiv}</span>
+                            </div>
+                            <span className="font-mono-num text-[#565A70] shrink-0 font-semibold">
+                              #{m.match_number}
+                              {schedTime ? ` · ${schedTime}` : ''}
+                            </span>
+                          </div>
+
+                          {/* Live Score Rows */}
+                          <div className="rounded-[14px] border border-[#CBE9D3] bg-[#F8FDF9] divide-y divide-[#CBE9D3]">
+                            <div className="flex items-center justify-between gap-3 px-3 py-2.5">
+                              <div className="min-w-0 flex items-center gap-2">
+                                {isLive && latestGame?.serving_side === 'A' && (
+                                  <span
+                                    title="Serving"
+                                    className="h-2 w-2 rounded-full bg-[#127475] shrink-0"
+                                  />
+                                )}
+                                <div className="text-xs font-semibold text-[#272838] truncate">
+                                  <EntryPlayers
+                                    names={sideA.names}
+                                    isPlaceholder={sideA.isPlaceholder}
+                                    layout="inline"
+                                  />
+                                </div>
+                              </div>
+                              <span
+                                className={`stat-num text-2xl font-bold leading-none shrink-0 ${
+                                  isLive ? 'text-[#127475]' : 'text-[#272838]'
+                                }`}
+                              >
+                                {latestGame?.score_a ?? 0}
+                              </span>
+                            </div>
+
+                            <div className="flex items-center justify-between gap-3 px-3 py-2.5">
+                              <div className="min-w-0 flex items-center gap-2">
+                                {isLive && latestGame?.serving_side === 'B' && (
+                                  <span
+                                    title="Serving"
+                                    className="h-2 w-2 rounded-full bg-[#127475] shrink-0"
+                                  />
+                                )}
+                                <div className="text-xs font-semibold text-[#272838] truncate">
+                                  <EntryPlayers
+                                    names={sideB.names}
+                                    isPlaceholder={sideB.isPlaceholder}
+                                    layout="inline"
+                                  />
+                                </div>
+                              </div>
+                              <span
+                                className={`stat-num text-2xl font-bold leading-none shrink-0 ${
+                                  isLive ? 'text-[#127475]' : 'text-[#272838]'
+                                }`}
+                              >
+                                {latestGame?.score_b ?? 0}
+                              </span>
+                            </div>
+                          </div>
+
+                          {m.games.length > 1 && (
+                            <div className="text-[11px] font-mono-num text-[#127475] font-semibold">
+                              Sets:{' '}
+                              {m.games
+                                .map((g) => `G${g.game_number} (${g.score_a}–${g.score_b})`)
+                                .join(' · ')}
+                            </div>
+                          )}
+
+                          {/* Next Queued Preview */}
+                          {nextM && (
+                            <div className="rounded-[10px] bg-[#E4FFE6]/65 border border-[#CBE9D3] px-2.5 py-1.5 text-[11px] flex items-center justify-between gap-2">
+                              <div className="min-w-0 truncate text-[#272838]">
+                                <span className="font-bold text-[#127475]">On Deck:</span>{' '}
+                                <span className="font-mono-num font-semibold">
+                                  #{nextM.match_number}
+                                </span>{' '}
+                                {nextM.event?.division?.name || nextM.event?.label}
+                              </div>
+                              {nextTime && (
+                                <span className="font-mono-num text-[#565A70] shrink-0">
+                                  {nextTime}
+                                </span>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      ) : (
+                        <div className="p-6 text-center space-y-1">
+                          <div className="text-sm font-semibold text-[#272838]">
+                            No matches queued
+                          </div>
+                          <p className="text-xs text-[#565A70]">
+                            Assign or schedule matches to {court.name}.
+                          </p>
+                        </div>
                       )}
                     </div>
-                  </td>
-                  <td className="py-2.5 px-3">
-                    <select
-                      aria-label={`Court for match #${m.match_number}`}
-                      value={m.court_id ?? m.schedule_item?.court_id ?? ''}
-                      onChange={(e) =>
-                        handleMatchMoveOrStatus(m.id, { court_id: e.target.value })
-                      }
-                      className="h-8 rounded-[8px] border border-[#CBE9D3] bg-white px-2.5 text-xs cursor-pointer"
-                    >
-                      <option value="">Unassigned</option>
-                      {courts.map((c) => (
-                        <option key={c.id} value={c.id}>
-                          {c.name}
-                        </option>
-                      ))}
-                    </select>
-                  </td>
-                  <td className="py-2.5 px-3">
-                    <select
-                      aria-label={`Status for match #${m.match_number}`}
-                      value={m.status}
-                      onChange={(e) =>
-                        handleMatchMoveOrStatus(m.id, {
-                          status: e.target.value as MatchStatus,
-                        })
-                      }
-                      className="h-8 rounded-[8px] border border-[#CBE9D3] bg-white px-2.5 text-xs font-semibold cursor-pointer"
-                    >
-                      {[
-                        'Upcoming',
-                        'Called',
-                        'In Progress',
-                        'Pending Signature',
-                        'Completed',
-                        'Delayed',
-                        'Cancelled',
-                        'Forfeited',
-                        'Disputed',
-                      ].map((st) => (
-                        <option key={st} value={st}>
-                          {st}
-                        </option>
-                      ))}
-                    </select>
-                  </td>
-                  <td className="py-2.5 px-4 text-right space-x-1.5 whitespace-nowrap">
-                    <button
-                      type="button"
-                      onClick={() => handleCallPlayers(m)}
-                      className="inline-flex h-8 items-center gap-1 rounded-[8px] bg-[#E4FF1A] px-3 text-[11px] font-semibold text-[#272838] cursor-pointer"
-                    >
-                      <Bell className="h-3 w-3" />
-                      {m.active_call ? `Call #${m.active_call.call_number + 1}` : 'Call'}
-                    </button>
-                    {m.active_call && (
-                      <button
-                        type="button"
-                        onClick={() => handleAcknowledgeCall(m.active_call!.id)}
-                        className="inline-flex h-8 items-center gap-1 rounded-[8px] border border-[#CBE9D3] px-2.5 text-[11px] font-semibold cursor-pointer"
-                      >
-                        Arrived
-                      </button>
+
+                    {/* Bottom Control Bar with Sporty Call Players Button */}
+                    {m && (
+                      <div className="border-t border-[#CBE9D3] bg-[#F8FDF9] px-3.5 py-2.5 space-y-2">
+                        <div className="grid grid-cols-2 gap-1.5">
+                          <select
+                            aria-label={`Court for match #${m.match_number}`}
+                            value={m.court_id ?? m.schedule_item?.court_id ?? ''}
+                            onChange={(e) =>
+                              handleMatchMoveOrStatus(m.id, { court_id: e.target.value })
+                            }
+                            className="h-8 rounded-[8px] border border-[#CBE9D3] bg-white px-2 text-[11px] font-medium cursor-pointer"
+                          >
+                            <option value="">Unassigned</option>
+                            {courts.map((c) => (
+                              <option key={c.id} value={c.id}>
+                                {c.name}
+                              </option>
+                            ))}
+                          </select>
+                          <select
+                            aria-label={`Status for match #${m.match_number}`}
+                            value={m.status}
+                            onChange={(e) =>
+                              handleMatchMoveOrStatus(m.id, {
+                                status: e.target.value as MatchStatus,
+                              })
+                            }
+                            className="h-8 rounded-[8px] border border-[#CBE9D3] bg-white px-2 text-[11px] font-semibold cursor-pointer"
+                          >
+                            {[
+                              'Upcoming',
+                              'Called',
+                              'In Progress',
+                              'Pending Signature',
+                              'Completed',
+                              'Delayed',
+                              'Cancelled',
+                              'Forfeited',
+                              'Disputed',
+                            ].map((st) => (
+                              <option key={st} value={st}>
+                                {st}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            disabled={callingMatchId === m.id}
+                            onClick={() => handleCallPlayers(m, court.id)}
+                            className="flex-1 inline-flex h-9 items-center justify-center gap-1.5 rounded-[10px] bg-[#E4FF1A] px-3 text-xs font-bold text-[#272838] hover:brightness-95 cursor-pointer disabled:opacity-60"
+                          >
+                            <Bell className="h-3.5 w-3.5" />
+                            {callingMatchId === m.id
+                              ? 'Calling…'
+                              : m.active_call
+                                ? `Call Again (#${m.active_call.call_number + 1})`
+                                : 'Call Players'}
+                          </button>
+                          {m.active_call && (
+                            <button
+                              type="button"
+                              onClick={() => handleAcknowledgeCall(m.active_call!.id)}
+                              className="inline-flex h-9 items-center gap-1 rounded-[10px] border border-[#CBE9D3] bg-white px-3 text-xs font-semibold text-[#272838] cursor-pointer"
+                            >
+                              <Check className="h-3.5 w-3.5 text-[#127475]" />
+                              Arrived
+                            </button>
+                          )}
+                        </div>
+                      </div>
                     )}
-                  </td>
+                  </div>
+                );
+              })}
+            </div>
+          )
+        ) : (
+          <div className="overflow-x-auto rounded-[18px] border border-[#CBE9D3]">
+            <table className="w-full text-left text-xs">
+              <thead className="bg-[#E4FFE6]/60 border-b border-[#CBE9D3] label-caps text-[#565A70]">
+                <tr>
+                  <th className="py-3 px-4">Match</th>
+                  <th className="py-3 px-3">Event</th>
+                  <th className="py-3 px-3">Matchup</th>
+                  <th className="py-3 px-3">Score</th>
+                  <th className="py-3 px-3">Court</th>
+                  <th className="py-3 px-3">Status</th>
+                  <th className="py-3 px-4 text-right">Call Players</th>
                 </tr>
-                  );
-                })
-              )}
-            </tbody>
-          </table>
-        </div>
+              </thead>
+              <tbody className="divide-y divide-[#CBE9D3]">
+                {visibleMatches.length === 0 ? (
+                  <tr>
+                    <td colSpan={7} className="py-8 text-center text-[#565A70]">
+                      No matches generated yet for this selection.
+                    </td>
+                  </tr>
+                ) : (
+                  visibleMatches.map((m) => {
+                    const sideA = resolveMatchSide(m.participantA, poolMap, matchMap);
+                    const sideB = resolveMatchSide(m.participantB, poolMap, matchMap);
+                    const scoreText =
+                      m.games.length > 0
+                        ? m.games.map((g) => `${g.score_a}–${g.score_b}`).join(' · ')
+                        : m.status === 'In Progress'
+                          ? '0–0'
+                          : '—';
+                    return (
+                      <tr key={m.id}>
+                        <td className="py-2 px-3 font-mono-num font-semibold">#{m.match_number}</td>
+                        <td className="py-2 px-3">
+                          <div className="font-semibold">{m.event?.label ?? 'Unlinked Event'}</div>
+                          <div className="text-[#565A70]">{m.stage}</div>
+                        </td>
+                        <td className="py-2 px-3">
+                          <div className="space-y-1">
+                            <EntryPlayers
+                              names={sideA.names}
+                              isPlaceholder={sideA.isPlaceholder}
+                              layout="inline"
+                              className="font-semibold text-[#272838]"
+                            />
+                            <div className="border-t border-[#CBE9D3]/70 pt-1">
+                              <EntryPlayers
+                                names={sideB.names}
+                                isPlaceholder={sideB.isPlaceholder}
+                                layout="inline"
+                                className="font-semibold text-[#272838]"
+                              />
+                            </div>
+                          </div>
+                        </td>
+                        <td className="py-2 px-3 font-mono-num font-bold whitespace-nowrap">
+                          <div className="flex items-center gap-1.5">
+                            <span>{scoreText}</span>
+                            {m.status === 'In Progress' && (
+                              <span className="rounded bg-[#127475] px-1.5 py-0.5 text-[9px] font-bold text-[#E4FF1A]">
+                                LIVE
+                              </span>
+                            )}
+                          </div>
+                        </td>
+                        <td className="py-2.5 px-3">
+                          <select
+                            aria-label={`Court for match #${m.match_number}`}
+                            value={m.court_id ?? m.schedule_item?.court_id ?? ''}
+                            onChange={(e) =>
+                              handleMatchMoveOrStatus(m.id, { court_id: e.target.value })
+                            }
+                            className="h-8 rounded-[8px] border border-[#CBE9D3] bg-white px-2.5 text-xs cursor-pointer"
+                          >
+                            <option value="">Unassigned</option>
+                            {courts.map((c) => (
+                              <option key={c.id} value={c.id}>
+                                {c.name}
+                              </option>
+                            ))}
+                          </select>
+                        </td>
+                        <td className="py-2.5 px-3">
+                          <select
+                            aria-label={`Status for match #${m.match_number}`}
+                            value={m.status}
+                            onChange={(e) =>
+                              handleMatchMoveOrStatus(m.id, {
+                                status: e.target.value as MatchStatus,
+                              })
+                            }
+                            className="h-8 rounded-[8px] border border-[#CBE9D3] bg-white px-2.5 text-xs font-semibold cursor-pointer"
+                          >
+                            {[
+                              'Upcoming',
+                              'Called',
+                              'In Progress',
+                              'Pending Signature',
+                              'Completed',
+                              'Delayed',
+                              'Cancelled',
+                              'Forfeited',
+                              'Disputed',
+                            ].map((st) => (
+                              <option key={st} value={st}>
+                                {st}
+                              </option>
+                            ))}
+                          </select>
+                        </td>
+                        <td className="py-2.5 px-4 text-right space-x-1.5 whitespace-nowrap">
+                          <button
+                            type="button"
+                            onClick={() => handleCallPlayers(m)}
+                            className="inline-flex h-8 items-center gap-1 rounded-[8px] bg-[#E4FF1A] px-3 text-[11px] font-semibold text-[#272838] cursor-pointer"
+                          >
+                            <Bell className="h-3 w-3" />
+                            {m.active_call ? `Call #${m.active_call.call_number + 1}` : 'Call'}
+                          </button>
+                          {m.active_call && (
+                            <button
+                              type="button"
+                              onClick={() => handleAcknowledgeCall(m.active_call!.id)}
+                              className="inline-flex h-8 items-center gap-1 rounded-[8px] border border-[#CBE9D3] px-2.5 text-[11px] font-semibold cursor-pointer"
+                            >
+                              Arrived
+                            </button>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })
+                )}
+              </tbody>
+            </table>
+          </div>
+        )}
       </section>
 
       {/* Umpire Registry & Personal Links */}

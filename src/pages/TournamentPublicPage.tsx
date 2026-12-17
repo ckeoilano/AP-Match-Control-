@@ -160,8 +160,7 @@ export const TournamentPublicPage: React.FC<TournamentPublicPageProps> = ({
   }) => {
     if (!modalState) return;
     const match = modalState.match;
-    const { error } = await supabase.from('score_verifications').insert({
-      tournament_id: match.tournament_id,
+    const baseVerification = {
       match_id: match.id,
       entry_id: entryId,
       signed_by_player_id: playerId,
@@ -174,7 +173,15 @@ export const TournamentPublicPage: React.FC<TournamentPublicPageProps> = ({
         })),
       },
       signed_at: new Date().toISOString(),
-    });
+    };
+    let { error } = await supabase.from('score_verifications').insert(baseVerification);
+    if (error && error.code === '23502') {
+      const retry = await supabase.from('score_verifications').insert({
+        ...baseVerification,
+        tournament_id: match.tournament_id,
+      });
+      error = retry.error;
+    }
     if (error) throw new Error(error.message);
 
     const existingOther = match.verifications.some(

@@ -10,9 +10,10 @@ import {
   WifiOff,
 } from 'lucide-react';
 import { Navbar } from '../components/Navbar';
-import { EntryPlayers, MatchupCard } from '../components/MatchupDisplay';
+import { EntryPlayers, MatchupCard, resolveMatchSide } from '../components/MatchupDisplay';
 import { SignaturePadModal } from '../components/SignaturePadModal';
 import { useTournament } from '../contexts/TournamentContext';
+import { getCourtMatchQueue } from '../lib/courtQueue';
 import {
   cascadeCourtEstimates,
   evaluateBestOf5SeriesMatches,
@@ -45,6 +46,7 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
     loadTournamentBySlug,
     refreshActiveTournament,
     publishLiveScorePatch,
+    publishCallAlert,
     enqueueOrSendScoreEvent,
     flushOfflineQueue,
   } = useTournament();
@@ -62,6 +64,12 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
     mode: 'sign' | 'dispute';
   } | null>(null);
   const [resolutionNotes, setResolutionNotes] = useState<Record<string, string>>({});
+  const [endingMatch, setEndingMatch] = useState(false);
+  const [nextQueuedPrompt, setNextQueuedPrompt] = useState<{
+    courtId: string;
+    courtName: string;
+    match: HydratedMatch;
+  } | null>(null);
   const seqRef = useRef<number>(1);
   const writeQueueRef = useRef<Promise<void>>(Promise.resolve());
   const liveGameRef = useRef<{
@@ -230,12 +238,45 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
 
     if (queuedMatch) {
       setActiveMatchId(queuedMatch.id);
+      const calledAt = new Date().toISOString();
+      const courtObj = courts.find((c) => c.id === courtId);
+      const courtName = courtObj?.name ?? 'Court';
+      const numMatch = courtName.match(/\d+/);
+      const courtNumberLabel = numMatch
+        ? numMatch[0].padStart(2, '0')
+        : String((courtObj?.display_order ?? 0) + 1).padStart(2, '0');
+      const sA = resolveMatchSide(queuedMatch.participantA, poolLookup, matchLookup);
+      const sB = resolveMatchSide(queuedMatch.participantB, poolLookup, matchLookup);
+      const categoryName = queuedMatch.event?.category?.name ?? '';
+      const divisionName = queuedMatch.event?.division?.name ?? '';
+      const eventLabel =
+        [categoryName, divisionName].filter(Boolean).join(' · ') ||
+        queuedMatch.event?.label ||
+        'Tournament Match';
+
+      publishCallAlert({
+        nonce: crypto.randomUUID(),
+        matchId: queuedMatch.id,
+        matchNumber: queuedMatch.match_number,
+        courtId,
+        courtName,
+        courtNumberLabel,
+        categoryName: categoryName || eventLabel,
+        divisionName: divisionName || queuedMatch.stage,
+        eventLabel,
+        eventColor: queuedMatch.event?.calendar_color || '#E4FF1A',
+        sideANames: sA.names,
+        sideBNames: sB.names,
+        callNumber: 1,
+        calledAt,
+      });
+
       if (activeUmpire) {
         const muPayload = {
           match_id: queuedMatch.id,
           umpire_id: activeUmpire.id,
           court_id: courtId,
-          assigned_at: new Date().toISOString(),
+          assigned_at: calledAt,
         };
         const { error: muErr } = await supabase.from('match_umpires').insert(muPayload);
         if (muErr && muErr.code === '23502') {
@@ -249,7 +290,7 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
         match_id: queuedMatch.id,
         court_id: courtId,
         call_number: 1,
-        called_at: new Date().toISOString(),
+        called_at: calledAt,
       });
       const { error: matchErr } = await supabase
         .from('matches')
@@ -424,46 +465,55 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
     const matchId = activeMatch.id;
     const umpireId = activeUmpire?.id ?? null;
 
-    writeQueueRef.current = writeQueueRef.current.then(async () => {
-      if (shouldPromoteToLive) {
-        await supabase
-          .from('matches')
-          .update({
-            status: 'In Progress',
-            ...(effectiveCourtId ? { court_id: effectiveCourtId } : {}),
-            actual_start_at: startIso,
-          })
-          .eq('id', matchId);
-      }
+    writeQueueRef.current = writeQueueRef.current
+      .then(async () => {
+        if (shouldPromoteToLive) {
+          const { error: startErr } = await supabase
+            .from('matches')
+            .update({
+              status: 'In Progress',
+              ...(effectiveCourtId ? { court_id: effectiveCourtId } : {}),
+              actual_start_at: startIso,
+            })
+            .eq('id', matchId);
+          if (startErr) {
+            setStatusFeedback(`Match status sync error: ${startErr.message}`);
+          }
+        }
 
-      const gameErr = await persistMatchGameRow({
-        tournamentId,
-        matchId,
-        gameNumber: gNum,
-        scoreA: newA,
-        scoreB: newB,
-        servingSide: servSide,
-        serverNumber: servNum,
-        isFinal: false,
+        const gameErr = await persistMatchGameRow({
+          tournamentId,
+          matchId,
+          gameNumber: gNum,
+          scoreA: newA,
+          scoreB: newB,
+          servingSide: servSide,
+          serverNumber: servNum,
+          isFinal: false,
+        });
+
+        if (gameErr) {
+          setStatusFeedback(`Score sync error: ${gameErr.message}`);
+        }
+
+        await enqueueOrSendScoreEvent({
+          tournament_id: tournamentId,
+          match_id: matchId,
+          game_number: gNum,
+          sequence_number: nextSeq,
+          event_type: type,
+          score_a_after: newA,
+          score_b_after: newB,
+          recorded_by_umpire_id: umpireId,
+          client_event_id: crypto.randomUUID(),
+          recorded_at: new Date().toISOString(),
+        });
+      })
+      .catch((err) => {
+        setStatusFeedback(
+          `Score sync interrupted: ${err instanceof Error ? err.message : 'Network error'}`
+        );
       });
-
-      if (gameErr) {
-        setStatusFeedback(`Score sync error: ${gameErr.message}`);
-      }
-
-      await enqueueOrSendScoreEvent({
-        tournament_id: tournamentId,
-        match_id: matchId,
-        game_number: gNum,
-        sequence_number: nextSeq,
-        event_type: type,
-        score_a_after: newA,
-        score_b_after: newB,
-        recorded_by_umpire_id: umpireId,
-        client_event_id: crypto.randomUUID(),
-        recorded_at: new Date().toISOString(),
-      });
-    });
   };
 
   const handleSideOut = () => {
@@ -485,98 +535,170 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
     }
   };
 
-  const handleEndMatch = async () => {
-    if (!activeMatch) return;
-    await writeQueueRef.current;
-
-    const totalA = activeMatch.games.reduce((acc, g) => acc + (g.score_a > g.score_b ? 1 : 0), 0);
-    const totalB = activeMatch.games.reduce((acc, g) => acc + (g.score_b > g.score_a ? 1 : 0), 0);
-
-    const winnerEntryId =
-      totalA > totalB
-        ? activeMatch.participantA?.entry_id
-        : totalB > totalA
-          ? activeMatch.participantB?.entry_id
-          : (currentGame?.score_a ?? 0) >= (currentGame?.score_b ?? 0)
-            ? activeMatch.participantA?.entry_id
-            : activeMatch.participantB?.entry_id;
-
-    const bothSigned =
+  const signedA = Boolean(
+    activeMatch?.participantA?.entry_id &&
       activeMatch.verifications.some(
         (v) => v.entry_id === activeMatch.participantA?.entry_id && !v.voided_at
-      ) &&
+      )
+  );
+  const signedB = Boolean(
+    activeMatch?.participantB?.entry_id &&
       activeMatch.verifications.some(
         (v) => v.entry_id === activeMatch.participantB?.entry_id && !v.voided_at
-      );
+      )
+  );
 
-    const requireSig = settings?.require_score_signature ?? true;
-    const nextStatus = !requireSig || bothSigned ? 'Completed' : 'Pending Signature';
-    const actualEnd = new Date().toISOString();
+  const handleEndMatch = async () => {
+    if (!activeMatch || endingMatch) return;
+    setEndingMatch(true);
+    try {
+      await writeQueueRef.current;
 
-    if (currentGame) {
-      publishLiveScorePatch({
-        matchId: activeMatch.id,
-        gameNumber: currentGame.game_number,
-        scoreA: currentGame.score_a,
-        scoreB: currentGame.score_b,
-        servingSide: currentGame.serving_side,
-        serverNumber: currentGame.server_number,
-        isFinal: true,
-        matchStatus: nextStatus,
-      });
-      await supabase
-        .from('match_games')
-        .update({ is_final: true })
-        .eq('match_id', activeMatch.id)
-        .eq('game_number', currentGame.game_number);
-    }
+      const totalA = activeMatch.games.reduce((acc, g) => acc + (g.score_a > g.score_b ? 1 : 0), 0);
+      const totalB = activeMatch.games.reduce((acc, g) => acc + (g.score_b > g.score_a ? 1 : 0), 0);
 
-    await supabase
-      .from('matches')
-      .update({
-        status: nextStatus,
-        winner_entry_id: winnerEntryId ?? null,
-        actual_end_at: actualEnd,
-      })
-      .eq('id', activeMatch.id);
+      const finalScoreA =
+        liveGameRef.current?.matchId === activeMatch.id &&
+        liveGameRef.current.gameNumber === (currentGame?.game_number ?? 1)
+          ? liveGameRef.current.scoreA
+          : (currentGame?.score_a ?? 0);
+      const finalScoreB =
+        liveGameRef.current?.matchId === activeMatch.id &&
+        liveGameRef.current.gameNumber === (currentGame?.game_number ?? 1)
+          ? liveGameRef.current.scoreB
+          : (currentGame?.score_b ?? 0);
 
-    if (selectedCourtId && scheduleItems.length > 0) {
-      const updatedItems = cascadeCourtEstimates(
-        selectedCourtId,
-        actualEnd,
-        scheduleItems,
-        matches
-      );
-      for (const it of updatedItems) {
-        await supabase
-          .from('schedule_items')
-          .update({
-            estimated_start_at: it.estimated_start_at,
-            estimated_end_at: it.estimated_end_at,
-          })
-          .eq('id', it.id);
+      const winnerEntryId =
+        totalA > totalB
+          ? activeMatch.participantA?.entry_id
+          : totalB > totalA
+            ? activeMatch.participantB?.entry_id
+            : finalScoreA >= finalScoreB
+              ? activeMatch.participantA?.entry_id
+              : activeMatch.participantB?.entry_id;
+
+      const bothSigned = signedA && signedB;
+      const requireSig = settings?.require_score_signature ?? true;
+      const nextStatus = !requireSig || bothSigned ? 'Completed' : 'Pending Signature';
+      const actualEnd = new Date().toISOString();
+
+      if (currentGame) {
+        publishLiveScorePatch({
+          matchId: activeMatch.id,
+          gameNumber: currentGame.game_number,
+          scoreA: finalScoreA,
+          scoreB: finalScoreB,
+          servingSide: currentGame.serving_side,
+          serverNumber: currentGame.server_number,
+          isFinal: true,
+          matchStatus: nextStatus,
+        });
+        const gameErr = await persistMatchGameRow({
+          tournamentId: activeMatch.tournament_id,
+          matchId: activeMatch.id,
+          gameNumber: currentGame.game_number,
+          scoreA: finalScoreA,
+          scoreB: finalScoreB,
+          servingSide: currentGame.serving_side,
+          serverNumber: currentGame.server_number,
+          isFinal: true,
+        });
+        if (gameErr) {
+          setStatusFeedback(`Unable to finalize game score: ${gameErr.message}`);
+          return;
+        }
       }
-    }
 
-    const cleanup = await clearUnneededBestOf5ScheduleMatches(activeMatch.event_id);
+      const { error: matchUpdateErr } = await supabase
+        .from('matches')
+        .update({
+          status: nextStatus,
+          winner_entry_id: winnerEntryId ?? null,
+          actual_end_at: actualEnd,
+        })
+        .eq('id', activeMatch.id);
 
-    if (cleanup.clearedMatchNumbers.length > 0) {
+      if (matchUpdateErr) {
+        setStatusFeedback(`Unable to save match result: ${matchUpdateErr.message}`);
+        return;
+      }
+
+      const effectiveCourtId =
+        selectedCourtId || activeMatch.court_id || activeMatch.schedule_item?.court_id || '';
+      if (effectiveCourtId && scheduleItems.length > 0) {
+        const updatedItems = cascadeCourtEstimates(
+          effectiveCourtId,
+          actualEnd,
+          scheduleItems,
+          matches
+        );
+        for (const it of updatedItems) {
+          await supabase
+            .from('schedule_items')
+            .update({
+              estimated_start_at: it.estimated_start_at,
+              estimated_end_at: it.estimated_end_at,
+            })
+            .eq('id', it.id);
+        }
+      }
+
+      let clearedMatchNumbers: number[] = [];
+      let seriesWinsA = 0;
+      let seriesWinsB = 0;
+      try {
+        const cleanup = await clearUnneededBestOf5ScheduleMatches(activeMatch.event_id);
+        clearedMatchNumbers = cleanup.clearedMatchNumbers;
+        seriesWinsA = cleanup.winsA;
+        seriesWinsB = cleanup.winsB;
+      } catch {
+        // non-blocking cleanup
+      }
+
+      if (clearedMatchNumbers.length > 0) {
+        setStatusFeedback(
+          `Series clinched (${seriesWinsA}–${seriesWinsB})! Cleared unneeded scheduled match${clearedMatchNumbers.length > 1 ? 'es' : ''} #${clearedMatchNumbers.join(', #')} from the court schedule.`
+        );
+      } else {
+        setStatusFeedback(
+          nextStatus === 'Pending Signature'
+            ? 'Match ended and saved as Pending Signature until both sides sign.'
+            : 'Match completed and verified.'
+        );
+      }
+      await refreshActiveTournament();
+
+      if (nextStatus === 'Completed' && effectiveCourtId) {
+        const clearedSet = new Set(clearedMatchNumbers);
+        const remainingMatches = matches.filter(
+          (m) => m.id !== activeMatch.id && !clearedSet.has(m.match_number)
+        );
+        const nextQueue = getCourtMatchQueue(effectiveCourtId, remainingMatches);
+        const nextUp = nextQueue.queuedMatches[0] ?? null;
+        if (nextUp) {
+          const cObj = courts.find((c) => c.id === effectiveCourtId);
+          setNextQueuedPrompt({
+            courtId: effectiveCourtId,
+            courtName: cObj?.name ?? 'Court',
+            match: nextUp,
+          });
+        }
+      }
+    } catch (err) {
       setStatusFeedback(
-        `Series clinched (${cleanup.winsA}–${cleanup.winsB})! Cleared unneeded scheduled match${cleanup.clearedMatchNumbers.length > 1 ? 'es' : ''} #${cleanup.clearedMatchNumbers.join(', #')} from the court schedule.`
+        `Unable to end match: ${err instanceof Error ? err.message : 'Unexpected error'}`
       );
-    } else {
-      setStatusFeedback(
-        nextStatus === 'Pending Signature'
-          ? 'Match ended and marked Pending Signature until both pairs sign.'
-          : 'Match completed and verified.'
-      );
+    } finally {
+      setEndingMatch(false);
     }
-    await refreshActiveTournament();
   };
 
   const handleReleaseCourt = async () => {
     if (!activeMatch) return;
     const nowIso = new Date().toISOString();
+    const releasedCourtId =
+      selectedCourtId || activeMatch.court_id || activeMatch.schedule_item?.court_id || '';
+
     await supabase
       .from('matches')
       .update({ court_released_at: nowIso })
@@ -591,10 +713,25 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
       await supabase.from('umpires').update({ status: 'Available' }).eq('id', activeUmpire.id);
     }
 
+    const finishedId = activeMatch.id;
     setActiveMatchId('');
     setSelectedCourtId('');
     setStatusFeedback('Court released. Tournament Handler notified for next match call.');
     await refreshActiveTournament();
+
+    if (releasedCourtId) {
+      const remaining = matches.filter((m) => m.id !== finishedId);
+      const nextQueue = getCourtMatchQueue(releasedCourtId, remaining);
+      const nextUp = nextQueue.queuedMatches[0] ?? null;
+      if (nextUp) {
+        const cObj = courts.find((c) => c.id === releasedCourtId);
+        setNextQueuedPrompt({
+          courtId: releasedCourtId,
+          courtName: cObj?.name ?? 'Court',
+          match: nextUp,
+        });
+      }
+    }
   };
 
   const handleResolveChallenge = async (
@@ -711,12 +848,9 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3.5">
               {courts
                 .filter((c) => c.is_active)
+                .sort((a, b) => a.display_order - b.display_order)
                 .map((court) => {
-                  const nextMatch = matches.find(
-                    (m) =>
-                      (m.court_id === court.id || m.schedule_item?.court_id === court.id) &&
-                      ['Upcoming', 'Called', 'In Progress', 'Pending Signature'].includes(m.status)
-                  );
+                  const nextMatch = getCourtMatchQueue(court.id, matches).spotlightMatch;
                   return (
                     <div
                       key={court.id}
@@ -760,7 +894,7 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
                       </div>
                       <button
                         type="button"
-                        onClick={() => handleEnterCourt(court.id, nextMatch)}
+                        onClick={() => handleEnterCourt(court.id, nextMatch ?? undefined)}
                         className="h-10 w-full rounded-full bg-[#E4FF1A] text-xs font-semibold text-[#272838] cursor-pointer"
                       >
                         {nextMatch ? 'Enter Court & Call Players' : 'Claim Court'}
@@ -950,10 +1084,14 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
                         mode: 'sign',
                       })
                     }
-                    className="inline-flex h-11 items-center gap-2 rounded-full border border-[#3B3C55] px-4 text-xs font-semibold cursor-pointer"
+                    className={`inline-flex h-11 items-center gap-2 rounded-full border px-4 text-xs font-semibold cursor-pointer ${
+                      signedA
+                        ? 'border-[#127475] bg-[#127475]/25 text-[#B1E4E3]'
+                        : 'border-[#3B3C55] text-white'
+                    }`}
                   >
-                    <PenTool className="h-3.5 w-3.5" />
-                    Sign Side A
+                    {signedA ? <CheckCircle2 className="h-3.5 w-3.5 text-[#E4FF1A]" /> : <PenTool className="h-3.5 w-3.5" />}
+                    {signedA ? 'Side A Signed' : 'Sign Side A'}
                   </button>
                 )}
                 {activeMatch.participantB?.entry && (
@@ -967,10 +1105,14 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
                         mode: 'sign',
                       })
                     }
-                    className="inline-flex h-11 items-center gap-2 rounded-full border border-[#3B3C55] px-4 text-xs font-semibold cursor-pointer"
+                    className={`inline-flex h-11 items-center gap-2 rounded-full border px-4 text-xs font-semibold cursor-pointer ${
+                      signedB
+                        ? 'border-[#127475] bg-[#127475]/25 text-[#B1E4E3]'
+                        : 'border-[#3B3C55] text-white'
+                    }`}
                   >
-                    <PenTool className="h-3.5 w-3.5" />
-                    Sign Side B
+                    {signedB ? <CheckCircle2 className="h-3.5 w-3.5 text-[#E4FF1A]" /> : <PenTool className="h-3.5 w-3.5" />}
+                    {signedB ? 'Side B Signed' : 'Sign Side B'}
                   </button>
                 )}
               </div>
@@ -978,11 +1120,12 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
               <div className="flex flex-wrap gap-2">
                 <button
                   type="button"
+                  disabled={endingMatch}
                   onClick={handleEndMatch}
-                  className="inline-flex h-11 items-center gap-2 rounded-full bg-[#E4FF1A] px-5 text-xs font-semibold text-[#272838] cursor-pointer"
+                  className="inline-flex h-11 items-center gap-2 rounded-full bg-[#E4FF1A] px-5 text-xs font-semibold text-[#272838] cursor-pointer disabled:opacity-60"
                 >
                   <CheckCircle2 className="h-4 w-4" />
-                  End Match & Save
+                  {endingMatch ? 'Saving…' : 'End Match & Save'}
                 </button>
                 <button
                   type="button"
@@ -1075,25 +1218,138 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
           mode={signModal.mode}
           onClose={() => setSignModal(null)}
           onSubmitSignature={async ({ entryId, playerId, signatureDataUrl }) => {
-            await supabase.from('score_verifications').insert({
-              tournament_id: signModal.match.tournament_id,
-              match_id: signModal.match.id,
+            const match = signModal.match;
+            const baseVerification = {
+              match_id: match.id,
               entry_id: entryId,
               signed_by_player_id: playerId,
               signature_path: signatureDataUrl,
               signed_score: {
-                games: signModal.match.games.map((g) => ({
+                games: match.games.map((g) => ({
                   game_number: g.game_number,
                   score_a: g.score_a,
                   score_b: g.score_b,
                 })),
               },
               signed_at: new Date().toISOString(),
-            });
+            };
+
+            let { error: sigErr } = await supabase
+              .from('score_verifications')
+              .insert(baseVerification);
+
+            if (sigErr && sigErr.code === '23502') {
+              const retryRes = await supabase.from('score_verifications').insert({
+                ...baseVerification,
+                tournament_id: match.tournament_id,
+              });
+              sigErr = retryRes.error;
+            }
+
+            if (sigErr) {
+              throw new Error(sigErr.message);
+            }
+
+            const existingOther = match.verifications.some(
+              (v) => v.entry_id !== entryId && !v.voided_at
+            );
+            if (existingOther && match.status === 'Pending Signature') {
+              const { error: completeErr } = await supabase
+                .from('matches')
+                .update({ status: 'Completed' })
+                .eq('id', match.id);
+              if (completeErr) {
+                throw new Error(completeErr.message);
+              }
+              try {
+                await clearUnneededBestOf5ScheduleMatches(match.event_id);
+              } catch {
+                // non-blocking
+              }
+              setStatusFeedback('Both sides signed. Match completed and verified.');
+              const cId =
+                selectedCourtId || match.court_id || match.schedule_item?.court_id || '';
+              if (cId) {
+                const remaining = matches.filter((x) => x.id !== match.id);
+                const nextUp = getCourtMatchQueue(cId, remaining).queuedMatches[0] ?? null;
+                if (nextUp) {
+                  const cObj = courts.find((c) => c.id === cId);
+                  setNextQueuedPrompt({
+                    courtId: cId,
+                    courtName: cObj?.name ?? 'Court',
+                    match: nextUp,
+                  });
+                }
+              }
+            } else {
+              setStatusFeedback(`Signature saved for Side ${signModal.side}.`);
+            }
             await refreshActiveTournament();
           }}
           onSubmitDispute={async () => {}}
         />
+      )}
+
+      {nextQueuedPrompt && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#1B1C28]/80 p-4 backdrop-blur-sm">
+          <div className="animate-call-overlay w-full max-w-md rounded-[26px] border-2 border-[#E4FF1A] bg-[#272838] p-6 text-white space-y-4 shadow-2xl">
+            <div className="flex items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-1.5 rounded-[8px] bg-[#E4FF1A] px-2.5 py-1 text-[11px] font-bold uppercase tracking-[0.14em] text-[#272838]">
+                Next Up · {nextQueuedPrompt.courtName}
+              </span>
+              <span className="font-mono-num text-xs font-semibold text-[#B1E4E3]">
+                Match #{nextQueuedPrompt.match.match_number}
+              </span>
+            </div>
+
+            <div>
+              <div className="label-caps text-[#B1E4E3]">
+                {[
+                  nextQueuedPrompt.match.event?.category?.name,
+                  nextQueuedPrompt.match.event?.division?.name,
+                ]
+                  .filter(Boolean)
+                  .join(' · ') || nextQueuedPrompt.match.event?.label}
+              </div>
+              <h3 className="font-display text-2xl font-semibold tracking-[-0.03em] mt-1">
+                Ready for next queued match
+              </h3>
+            </div>
+
+            <MatchupCard
+              match={nextQueuedPrompt.match}
+              poolLookup={poolLookup}
+              matchLookup={matchLookup}
+              variant="dark"
+              accentHighlight
+            />
+
+            <div className="flex flex-wrap gap-2 pt-1">
+              <button
+                type="button"
+                onClick={async () => {
+                  const target = nextQueuedPrompt;
+                  setNextQueuedPrompt(null);
+                  await handleEnterCourt(target.courtId, target.match);
+                }}
+                className="flex-1 h-11 rounded-full bg-[#E4FF1A] px-5 text-xs font-bold text-[#272838] cursor-pointer"
+              >
+                Load &amp; Call Next Match
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setNextQueuedPrompt(null);
+                  setActiveMatchId('');
+                  setSelectedCourtId('');
+                }}
+                className="h-11 rounded-full border border-[#3B3C55] px-4 text-xs font-semibold text-white cursor-pointer"
+              >
+                Back to Courts
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

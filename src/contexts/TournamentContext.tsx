@@ -54,6 +54,23 @@ export interface LiveScorePatchPayload {
   actualStartAt?: string;
 }
 
+export interface LiveCallAlertPayload {
+  nonce: string;
+  matchId: string;
+  matchNumber: number;
+  courtId: string;
+  courtName: string;
+  courtNumberLabel: string;
+  categoryName: string;
+  divisionName: string;
+  eventLabel: string;
+  eventColor: string;
+  sideANames: string[];
+  sideBNames: string[];
+  callNumber: number;
+  calledAt: string;
+}
+
 interface QueuedScoreEvent {
   payload: Omit<ScoreEvent, 'id' | 'created_at' | 'updated_at'>;
   queuedAt: string;
@@ -91,11 +108,13 @@ interface TournamentContextValue {
   activityLogs: ActivityLog[];
   realtimeConnected: boolean;
   offlineQueueCount: number;
+  latestCallAlert: LiveCallAlertPayload | null;
   loadingTournamentData: boolean;
   loadTournaments: () => Promise<void>;
   loadTournamentBySlug: (slug: string) => Promise<void>;
   refreshActiveTournament: () => Promise<void>;
   publishLiveScorePatch: (patch: LiveScorePatchPayload) => void;
+  publishCallAlert: (alert: LiveCallAlertPayload) => void;
   enqueueOrSendScoreEvent: (
     event: Omit<ScoreEvent, 'id' | 'created_at' | 'updated_at'>
   ) => Promise<boolean>;
@@ -152,6 +171,7 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
   const [activityLogs, setActivityLogs] = useState<ActivityLog[]>([]);
 
   const [realtimeConnected, setRealtimeConnected] = useState(false);
+  const [latestCallAlert, setLatestCallAlert] = useState<LiveCallAlertPayload | null>(null);
   const [offlineQueueCount, setOfflineQueueCount] = useState<number>(() => {
     try {
       const raw = localStorage.getItem(OFFLINE_QUEUE_KEY);
@@ -522,12 +542,50 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         });
       }
       try {
-        broadcastTabChannelRef.current?.postMessage(patch);
+        broadcastTabChannelRef.current?.postMessage({ kind: 'score', data: patch });
       } catch {
         // ignore BroadcastChannel errors in unsupported contexts
       }
     },
     [applyLiveScorePatch]
+  );
+
+  const applyLiveCallAlert = useCallback((alert: LiveCallAlertPayload) => {
+    setLatestCallAlert(alert);
+    setRawMatches((prev) =>
+      prev.map((m) =>
+        m.id === alert.matchId
+          ? {
+              ...m,
+              status: m.status === 'In Progress' ? m.status : 'Called',
+              court_id: alert.courtId || m.court_id,
+              updated_at: alert.calledAt,
+            }
+          : m
+      )
+    );
+  }, []);
+
+  const publishCallAlert = useCallback(
+    (alert: LiveCallAlertPayload) => {
+      applyLiveCallAlert(alert);
+      const ch = realtimeChannelRef.current as
+        | { send?: (msg: { type: 'broadcast'; event: string; payload: unknown }) => Promise<unknown> | void }
+        | null;
+      if (ch && typeof ch.send === 'function') {
+        void ch.send({
+          type: 'broadcast',
+          event: 'player_call_alert',
+          payload: alert,
+        });
+      }
+      try {
+        broadcastTabChannelRef.current?.postMessage({ kind: 'call', data: alert });
+      } catch {
+        // ignore BroadcastChannel errors in unsupported contexts
+      }
+    },
+    [applyLiveCallAlert]
   );
 
   const scheduleRealtimeRefresh = useCallback(() => {
@@ -555,8 +613,17 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       if (typeof BroadcastChannel !== 'undefined') {
         tabCh = new BroadcastChannel(`rallypoint-live:${tid}`);
         tabCh.onmessage = (ev) => {
-          if (ev.data && typeof ev.data === 'object') {
-            applyLiveScorePatch(ev.data as LiveScorePatchPayload);
+          const msg = ev.data as
+            | { kind?: string; data?: LiveScorePatchPayload | LiveCallAlertPayload }
+            | LiveScorePatchPayload
+            | null;
+          if (!msg || typeof msg !== 'object') return;
+          if ('kind' in msg && msg.kind === 'call' && msg.data) {
+            applyLiveCallAlert(msg.data as LiveCallAlertPayload);
+          } else if ('kind' in msg && msg.kind === 'score' && msg.data) {
+            applyLiveScorePatch(msg.data as LiveScorePatchPayload);
+          } else if ('matchId' in msg) {
+            applyLiveScorePatch(msg as LiveScorePatchPayload);
           }
         };
       }
@@ -573,6 +640,12 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         const payload = (msg as { payload?: LiveScorePatchPayload })?.payload;
         if (payload?.matchId) {
           applyLiveScorePatch(payload);
+        }
+      })
+      .on('broadcast', { event: 'player_call_alert' }, (msg) => {
+        const payload = (msg as { payload?: LiveCallAlertPayload })?.payload;
+        if (payload?.matchId) {
+          applyLiveCallAlert(payload);
         }
       })
       .on(
@@ -661,7 +734,7 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       supabase.removeChannel(channel);
       setRealtimeConnected(false);
     };
-  }, [activeTournament, applyLiveScorePatch, scheduleRealtimeRefresh]);
+  }, [activeTournament, applyLiveCallAlert, applyLiveScorePatch, scheduleRealtimeRefresh]);
 
   // Fallback sync when phone wakes up or when WebSockets are blocked on venue Wi-Fi
   useEffect(() => {
@@ -950,11 +1023,13 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         activityLogs,
         realtimeConnected,
         offlineQueueCount,
+        latestCallAlert,
         loadingTournamentData,
         loadTournaments,
         loadTournamentBySlug,
         refreshActiveTournament,
         publishLiveScorePatch,
+        publishCallAlert,
         enqueueOrSendScoreEvent,
         flushOfflineQueue,
         logActivity,
