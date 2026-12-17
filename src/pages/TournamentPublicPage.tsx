@@ -17,6 +17,8 @@ import { DatabaseSetupNotice } from '../components/DatabaseSetupNotice';
 import { SignaturePadModal } from '../components/SignaturePadModal';
 import { useTournament } from '../contexts/TournamentContext';
 import { buildTournamentSubdomainUrl, navigate, tournamentBasePath } from '../lib/routing';
+import { clearUnneededBestOf5ScheduleMatches } from '../lib/seriesCleanup';
+import { evaluateBestOf5SeriesMatches } from '../lib/tournamentEngine';
 import { supabase } from '../lib/supabase';
 import type { HydratedEntry, HydratedMatch } from '../types/database';
 import { EntryPlayers, resolveMatchSide } from '../components/MatchupDisplay';
@@ -96,6 +98,20 @@ export const TournamentPublicPage: React.FC<TournamentPublicPageProps> = ({
       .filter((x) => Boolean(x.match));
   }, [playerCalls, matches, courts]);
 
+  const seriesEventIds = useMemo(() => {
+    const grouped = new Map<string, HydratedMatch[]>();
+    for (const m of matches) {
+      const arr = grouped.get(m.event_id) ?? [];
+      arr.push(m);
+      grouped.set(m.event_id, arr);
+    }
+    const set = new Set<string>();
+    grouped.forEach((evMatches, evId) => {
+      if (evaluateBestOf5SeriesMatches(evMatches).isSeries) set.add(evId);
+    });
+    return set;
+  }, [matches]);
+
   const filteredMatches = useMemo(() => {
     return matches.filter((m) => {
       if (catFilter !== 'all' && m.event?.category_id !== catFilter) return false;
@@ -166,6 +182,7 @@ export const TournamentPublicPage: React.FC<TournamentPublicPageProps> = ({
     );
     if (existingOther && match.status === 'Pending Signature') {
       await supabase.from('matches').update({ status: 'Completed' }).eq('id', match.id);
+      await clearUnneededBestOf5ScheduleMatches(match.event_id);
     }
     await refreshActiveTournament();
   };
@@ -473,7 +490,9 @@ export const TournamentPublicPage: React.FC<TournamentPublicPageProps> = ({
                             <td className="px-3 py-2.5">
                               <div className="font-semibold">{m.event?.label ?? 'Event'}</div>
                               <div className="text-[11px] text-[#565A70]">
-                                {m.stage}
+                                {seriesEventIds.has(m.event_id) && m.stage === 'Gold'
+                                  ? `Gold · Game ${m.round_number}/5${m.round_number >= 4 ? ' (If Needed)' : ''}`
+                                  : m.stage}
                                 {m.pool ? ` · ${m.pool.name}` : ''}
                               </div>
                             </td>
@@ -841,11 +860,19 @@ export const TournamentPublicPage: React.FC<TournamentPublicPageProps> = ({
                 className="h-11 w-full max-w-lg rounded-full border border-[#CBE9D3] bg-white px-4 text-sm font-semibold"
               >
                 <option value="">Select your player or doubles entry...</option>
-                {entries.map((ent) => (
-                  <option key={ent.id} value={ent.id}>
-                    {ent.label} ({ent.reference_code})
-                  </option>
-                ))}
+                {events.map((ev) => {
+                  const evEntries = entries.filter((ent) => ent.event_id === ev.id);
+                  if (evEntries.length === 0) return null;
+                  return (
+                    <optgroup key={ev.id} label={ev.label}>
+                      {evEntries.map((ent) => (
+                        <option key={ent.id} value={ent.id}>
+                          {ent.label} ({ent.reference_code})
+                        </option>
+                      ))}
+                    </optgroup>
+                  );
+                })}
               </select>
             </div>
 

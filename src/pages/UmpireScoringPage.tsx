@@ -13,7 +13,12 @@ import { Navbar } from '../components/Navbar';
 import { EntryPlayers, MatchupCard } from '../components/MatchupDisplay';
 import { SignaturePadModal } from '../components/SignaturePadModal';
 import { useTournament } from '../contexts/TournamentContext';
-import { cascadeCourtEstimates } from '../lib/tournamentEngine';
+import {
+  cascadeCourtEstimates,
+  evaluateBestOf5SeriesMatches,
+  type BestOf5SeriesEvaluation,
+} from '../lib/tournamentEngine';
+import { clearUnneededBestOf5ScheduleMatches } from '../lib/seriesCleanup';
 import { supabase } from '../lib/supabase';
 import type { HydratedEntry, HydratedMatch, UmpireStatus } from '../types/database';
 
@@ -58,6 +63,21 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
 
   const poolLookup = useMemo(() => new Map(pools.map((p) => [p.id, p])), [pools]);
   const matchLookup = useMemo(() => new Map(matches.map((m) => [m.id, m])), [matches]);
+
+  const seriesByEventId = useMemo(() => {
+    const grouped = new Map<string, HydratedMatch[]>();
+    matches.forEach((m) => {
+      const arr = grouped.get(m.event_id) ?? [];
+      arr.push(m);
+      grouped.set(m.event_id, arr);
+    });
+    const out = new Map<string, BestOf5SeriesEvaluation>();
+    grouped.forEach((evMatches, evId) => {
+      const evalRes = evaluateBestOf5SeriesMatches(evMatches);
+      if (evalRes.isSeries) out.set(evId, evalRes);
+    });
+    return out;
+  }, [matches]);
 
   useEffect(() => {
     loadTournamentBySlug(slug);
@@ -335,11 +355,19 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
       }
     }
 
-    setStatusFeedback(
-      nextStatus === 'Pending Signature'
-        ? 'Match ended and marked Pending Signature until both pairs sign.'
-        : 'Match completed and verified.'
-    );
+    const cleanup = await clearUnneededBestOf5ScheduleMatches(activeMatch.event_id);
+
+    if (cleanup.clearedMatchNumbers.length > 0) {
+      setStatusFeedback(
+        `Series clinched (${cleanup.winsA}–${cleanup.winsB})! Cleared unneeded scheduled match${cleanup.clearedMatchNumbers.length > 1 ? 'es' : ''} #${cleanup.clearedMatchNumbers.join(', #')} from the court schedule.`
+      );
+    } else {
+      setStatusFeedback(
+        nextStatus === 'Pending Signature'
+          ? 'Match ended and marked Pending Signature until both pairs sign.'
+          : 'Match completed and verified.'
+      );
+    }
     await refreshActiveTournament();
   };
 
@@ -495,6 +523,17 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
                             <div className="label-caps text-[#E4FF1A]">
                               Match #{nextMatch.match_number} · {nextMatch.event?.label}
                             </div>
+                            {(() => {
+                              const seriesEval = seriesByEventId.get(nextMatch.event_id);
+                              if (!seriesEval) return null;
+                              return (
+                                <div className="text-[11px] font-semibold text-[#B1E4E3]">
+                                  Best-of-5 Series · Game {nextMatch.round_number} of 5
+                                  {nextMatch.round_number >= 4 ? ' (If Needed)' : ''} · Series{' '}
+                                  {seriesEval.winsA}–{seriesEval.winsB}
+                                </div>
+                              );
+                            })()}
                             <MatchupCard
                               match={nextMatch}
                               poolLookup={poolLookup}
@@ -530,6 +569,11 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
                   {scoringType} to {targetScore} (Win by {winBy}) · Best of {bestOf} · Status:{' '}
                   {activeMatch.status}
                   {bestOf > 1 && ` · Games: ${gamesWonA} – ${gamesWonB}`}
+                  {(() => {
+                    const seriesEval = seriesByEventId.get(activeMatch.event_id);
+                    if (!seriesEval) return null;
+                    return ` · Series Game ${activeMatch.round_number}/5${activeMatch.round_number >= 4 ? ' (If Needed)' : ''} (Series ${seriesEval.winsA}–${seriesEval.winsB})`;
+                  })()}
                 </div>
               </div>
               <div className="flex flex-wrap gap-2">

@@ -429,6 +429,7 @@ export const DrawsAndScheduleTab: React.FC = () => {
 
       let totalMatchesCreated = 0;
       const bo5Cache = new Map<string, string>();
+      const singleGameCache = new Map<string, string>();
 
       const resolveBestOf5FormatId = async (ev: (typeof eventsWithPools)[number]): Promise<string | null> => {
         if (ev.match_format?.best_of === 5) return ev.match_format.id;
@@ -451,12 +452,6 @@ export const DrawsAndScheduleTab: React.FC = () => {
           return existingExact.id;
         }
 
-        const existingAnyBo5 = matchFormats.find((f) => f.best_of === 5);
-        if (existingAnyBo5 && !ev.match_format) {
-          bo5Cache.set(key, existingAnyBo5.id);
-          return existingAnyBo5.id;
-        }
-
         const { data: createdFmt } = await supabase
           .from('match_formats')
           .insert({
@@ -473,6 +468,50 @@ export const DrawsAndScheduleTab: React.FC = () => {
 
         if (createdFmt?.id) {
           bo5Cache.set(key, createdFmt.id);
+          return createdFmt.id;
+        }
+        return ev.match_format_id ?? null;
+      };
+
+      const resolveSingleGameFormatId = async (
+        ev: (typeof eventsWithPools)[number]
+      ): Promise<string | null> => {
+        if ((ev.match_format?.best_of ?? 1) === 1) return ev.match_format_id ?? null;
+        const baseType = ev.match_format?.scoring_type ?? 'Side-out';
+        const baseTarget = ev.match_format?.target_score ?? 11;
+        const baseWinBy = ev.match_format?.win_by ?? 2;
+        const baseCap = ev.match_format?.score_cap ?? 15;
+        const key = `${baseType}|${baseTarget}|${baseWinBy}|${baseCap}`;
+        if (singleGameCache.has(key)) return singleGameCache.get(key)!;
+
+        const existingExact = matchFormats.find(
+          (f) =>
+            f.best_of === 1 &&
+            f.scoring_type === baseType &&
+            f.target_score === baseTarget &&
+            f.win_by === baseWinBy
+        );
+        if (existingExact) {
+          singleGameCache.set(key, existingExact.id);
+          return existingExact.id;
+        }
+
+        const { data: createdFmt } = await supabase
+          .from('match_formats')
+          .insert({
+            tournament_id: activeTournament.id,
+            name: `${baseType} to ${baseTarget} (Single Game)`,
+            scoring_type: baseType,
+            target_score: baseTarget,
+            win_by: baseWinBy,
+            score_cap: baseCap,
+            best_of: 1,
+          })
+          .select('id')
+          .single();
+
+        if (createdFmt?.id) {
+          singleGameCache.set(key, createdFmt.id);
           return createdFmt.id;
         }
         return ev.match_format_id ?? null;
@@ -520,7 +559,9 @@ export const DrawsAndScheduleTab: React.FC = () => {
           const matchFormatId =
             spec.recommendedBestOf === 5
               ? await resolveBestOf5FormatId(ev)
-              : (ev.match_format_id ?? null);
+              : spec.recommendedBestOf === 1
+                ? await resolveSingleGameFormatId(ev)
+                : (ev.match_format_id ?? null);
           const { data: matchRow, error: matchErr } = await supabase
             .from('matches')
             .insert({
@@ -1034,7 +1075,7 @@ export const DrawsAndScheduleTab: React.FC = () => {
                                 </div>
                                 {evPools.length === 1 && items.length === 2 ? (
                                   <span className="text-[11px] font-semibold text-[#127475] shrink-0">
-                                    Best of 5
+                                    Best of 5 (3–5 games)
                                   </span>
                                 ) : (
                                   <div

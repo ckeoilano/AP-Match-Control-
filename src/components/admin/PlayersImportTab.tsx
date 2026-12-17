@@ -1,10 +1,13 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
+  ChevronDown,
   Download,
   Edit3,
   FileSpreadsheet,
+  RotateCcw,
+  Search,
   Trash2,
   Upload,
   X,
@@ -17,8 +20,9 @@ import {
   validateParsedRow,
   type ParsedImportRow,
 } from '../../lib/excelImport';
+import { getEventSurfaceColors } from '../../lib/tournamentEngine';
 import { supabase } from '../../lib/supabase';
-import type { HydratedEntry, PlayerImport } from '../../types/database';
+import type { Category, HydratedEntry, HydratedEvent, PlayerImport } from '../../types/database';
 import { EntryPlayers } from '../MatchupDisplay';
 
 export const PlayersImportTab: React.FC = () => {
@@ -59,6 +63,11 @@ export const PlayersImportTab: React.FC = () => {
   const [manualP2Last, setManualP2Last] = useState('');
   const [manualTeamName, setManualTeamName] = useState('');
 
+  // Roster organization filters
+  const [rosterCatFilter, setRosterCatFilter] = useState<string>('all');
+  const [rosterDivFilter, setRosterDivFilter] = useState<string>('all');
+  const [rosterSearch, setRosterSearch] = useState('');
+
   useEffect(() => {
     if (!manualEventId && events[0]) setManualEventId(events[0].id);
   }, [events, manualEventId]);
@@ -74,6 +83,113 @@ export const PlayersImportTab: React.FC = () => {
         setImportHistory((data as PlayerImport[]) ?? []);
       });
   }, [activeTournament, importSummary]);
+
+  const eventMap = useMemo(() => new Map(events.map((ev) => [ev.id, ev])), [events]);
+
+  const filteredRosterEntries = useMemo(() => {
+    const q = rosterSearch.trim().toLowerCase();
+    return entries.filter((ent) => {
+      const ev = eventMap.get(ent.event_id);
+      if (rosterCatFilter !== 'all' && ev?.category_id !== rosterCatFilter) return false;
+      if (rosterDivFilter !== 'all' && ev?.division_id !== rosterDivFilter) return false;
+      if (q) {
+        const playerNames = ent.players
+          .map((p) => `${p.first_name} ${p.middle_name ?? ''} ${p.last_name} ${p.display_name}`)
+          .join(' ')
+          .toLowerCase();
+        const hay = `${ent.reference_code} ${ent.label} ${ent.team_name ?? ''} ${playerNames} ${ev?.label ?? ''}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [entries, eventMap, rosterCatFilter, rosterDivFilter, rosterSearch]);
+
+  const organizedRoster = useMemo(() => {
+    interface DivisionBucket {
+      event: HydratedEvent | null;
+      divisionName: string;
+      bracketName?: string;
+      color: string;
+      entries: HydratedEntry[];
+    }
+    interface CategoryBucket {
+      categoryId: string;
+      category?: Category;
+      categoryName: string;
+      playSummary?: string;
+      order: number;
+      divisions: DivisionBucket[];
+      totalEntries: number;
+    }
+
+    const catBuckets = new Map<string, CategoryBucket>();
+
+    for (const ent of filteredRosterEntries) {
+      const ev = eventMap.get(ent.event_id) ?? null;
+      const catId = ev?.category_id ?? '__unassigned__';
+      let catBucket = catBuckets.get(catId);
+      if (!catBucket) {
+        catBucket = {
+          categoryId: catId,
+          category: ev?.category,
+          categoryName: ev?.category?.name ?? 'Unassigned',
+          playSummary: ev?.category
+            ? `${ev.category.play_type} · ${ev.category.gender_rule}`
+            : undefined,
+          order: ev?.category?.display_order ?? 9999,
+          divisions: [],
+          totalEntries: 0,
+        };
+        catBuckets.set(catId, catBucket);
+      }
+
+      const divKey = ev?.id ?? '__unassigned_ev__';
+      let divBucket = catBucket.divisions.find(
+        (d) => (d.event?.id ?? '__unassigned_ev__') === divKey
+      );
+      if (!divBucket) {
+        divBucket = {
+          event: ev,
+          divisionName: ev?.division?.name ?? 'General',
+          bracketName: ev?.age_bracket?.name,
+          color: ev?.calendar_color || '#0EA5E9',
+          entries: [],
+        };
+        catBucket.divisions.push(divBucket);
+      }
+      divBucket.entries.push(ent);
+      catBucket.totalEntries++;
+    }
+
+    const sortedCategories = Array.from(catBuckets.values()).sort(
+      (a, b) => a.order - b.order || a.categoryName.localeCompare(b.categoryName)
+    );
+
+    for (const cat of sortedCategories) {
+      cat.divisions.sort((a, b) => {
+        const orderA = a.event?.division?.display_order ?? 9999;
+        const orderB = b.event?.division?.display_order ?? 9999;
+        if (orderA !== orderB) return orderA - orderB;
+        return a.divisionName.localeCompare(b.divisionName);
+      });
+      for (const div of cat.divisions) {
+        div.entries.sort((a, b) => {
+          const seedA = a.seed ?? 9999;
+          const seedB = b.seed ?? 9999;
+          if (seedA !== seedB) return seedA - seedB;
+          const nameA = a.players[0]
+            ? `${a.players[0].first_name} ${a.players[0].last_name}`
+            : a.label;
+          const nameB = b.players[0]
+            ? `${b.players[0].first_name} ${b.players[0].last_name}`
+            : b.label;
+          return nameA.localeCompare(nameB);
+        });
+      }
+    }
+
+    return sortedCategories;
+  }, [filteredRosterEntries, eventMap]);
 
   if (!activeTournament) return null;
 
@@ -759,65 +875,245 @@ export const PlayersImportTab: React.FC = () => {
         </div>
       </form>
 
-      {/* Active Entries & Partner/Event Editor */}
-      <div className="rounded-[20px] bg-white p-4 sm:p-5 border border-[#CBE9D3] space-y-3.5">
-        <div className="flex items-baseline gap-2.5">
-          <h3 className="font-display text-lg font-semibold tracking-[-0.02em]">
-            Registered Entries
-          </h3>
-          <span className="text-xs text-[#565A70] tabular-nums">{entries.length} total</span>
+      {/* Active Entries & Partner/Event Editor — Organized by Category & Division */}
+      <div className="rounded-[20px] bg-white p-4 sm:p-5 border border-[#CBE9D3] space-y-4">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+          <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-1">
+            <h3 className="font-display text-lg sm:text-xl font-semibold tracking-[-0.02em] text-[#272838]">
+              Player Roster
+            </h3>
+            <span className="text-xs text-[#565A70] tabular-nums">
+              {rosterCatFilter !== 'all' || rosterDivFilter !== 'all' || rosterSearch.trim()
+                ? `${filteredRosterEntries.length} of ${entries.length} entries`
+                : `${entries.length} entries`}{' '}
+              across {organizedRoster.length}{' '}
+              {organizedRoster.length === 1 ? 'category' : 'categories'}
+            </span>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="relative">
+              <Search className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-[#565A70]" />
+              <input
+                type="text"
+                value={rosterSearch}
+                onChange={(e) => setRosterSearch(e.target.value)}
+                placeholder="Search player or ref..."
+                className="h-8 w-44 rounded-[9px] border border-[#CBE9D3] bg-[#F8FDF9] pl-8 pr-2.5 text-xs text-[#272838] placeholder:text-[#565A70]/70"
+              />
+            </div>
+
+            <div className="relative">
+              <select
+                aria-label="Filter player roster by category"
+                value={rosterCatFilter}
+                onChange={(e) => setRosterCatFilter(e.target.value)}
+                className="h-8 appearance-none rounded-[9px] border border-[#CBE9D3] bg-[#F8FDF9] pl-3 pr-8 text-xs font-semibold text-[#272838] hover:border-[#127475] cursor-pointer"
+              >
+                <option value="all">All Categories ({categories.length})</option>
+                {categories.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.name}
+                  </option>
+                ))}
+              </select>
+              <ChevronDown className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-[#565A70]" />
+            </div>
+
+            <div className="relative">
+              <select
+                aria-label="Filter player roster by division"
+                value={rosterDivFilter}
+                onChange={(e) => setRosterDivFilter(e.target.value)}
+                className="h-8 appearance-none rounded-[9px] border border-[#CBE9D3] bg-[#F8FDF9] pl-3 pr-8 text-xs font-semibold text-[#272838] hover:border-[#127475] cursor-pointer"
+              >
+                <option value="all">All Divisions ({divisions.length})</option>
+                {divisions.map((d) => (
+                  <option key={d.id} value={d.id}>
+                    {d.name}
+                  </option>
+                ))}
+              </select>
+              <ChevronDown className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-[#565A70]" />
+            </div>
+
+            {(rosterCatFilter !== 'all' || rosterDivFilter !== 'all' || rosterSearch.trim()) && (
+              <button
+                type="button"
+                onClick={() => {
+                  setRosterCatFilter('all');
+                  setRosterDivFilter('all');
+                  setRosterSearch('');
+                }}
+                className="inline-flex h-8 items-center gap-1 rounded-[9px] border border-[#CBE9D3] bg-white px-2.5 text-xs font-semibold text-[#127475] hover:border-[#127475] cursor-pointer"
+              >
+                <RotateCcw className="h-3 w-3" />
+                Reset
+              </button>
+            )}
+          </div>
         </div>
-        <div className="overflow-x-auto rounded-[16px] border border-[#CBE9D3]">
-          <table className="w-full text-left text-xs">
-            <thead className="bg-[#E4FFE6]/60 border-b border-[#CBE9D3] label-caps text-[#565A70]">
-              <tr>
-                <th className="py-2.5 px-3">Ref</th>
-                <th className="py-2.5 px-3">Pair / Player</th>
-                <th className="py-2.5 px-3">Event</th>
-                <th className="py-2.5 px-3">Seed</th>
-                <th className="py-2.5 px-3">Source</th>
-                <th className="py-2.5 px-3 text-right">Actions</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-[#CBE9D3]">
-              {entries.map((ent) => {
-                const ev = events.find((x) => x.id === ent.event_id);
-                return (
-                  <tr key={ent.id}>
-                    <td className="py-2 px-3 font-mono-num font-semibold">{ent.reference_code}</td>
-                    <td className="py-2 px-3 font-semibold">
-                      <EntryPlayers entry={ent} layout="stacked" />
-                    </td>
-                    <td className="py-2 px-3">{ev?.label ?? 'Unassigned'}</td>
-                    <td className="py-2 px-3 font-mono-num">{ent.seed ?? '—'}</td>
-                    <td className="py-2 px-3 text-[#565A70]">{ent.source}</td>
-                    <td className="py-2 px-3 text-right">
-                      <div className="inline-flex items-center gap-3">
-                        <button
-                          type="button"
-                          onClick={() => openEditEntry(ent)}
-                          className="inline-flex items-center gap-1 font-semibold text-[#127475] hover:underline cursor-pointer"
+
+        {/* Consistent Fun Event Color Key */}
+        {events.length > 0 && (
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 border-t border-b border-[#CBE9D3]/70 py-2 text-[11px]">
+            {events
+              .filter(
+                (ev) =>
+                  (rosterCatFilter === 'all' || ev.category_id === rosterCatFilter) &&
+                  (rosterDivFilter === 'all' || ev.division_id === rosterDivFilter)
+              )
+              .map((ev) => (
+                <span key={ev.id} className="inline-flex items-center gap-1.5 whitespace-nowrap">
+                  <span
+                    className="h-2.5 w-2.5 rounded-full shrink-0"
+                    style={{ backgroundColor: ev.calendar_color }}
+                  />
+                  <span className="font-medium text-[#272838]">
+                    {[ev.category?.name, ev.division?.name].filter(Boolean).join(' · ') ||
+                      ev.label}
+                  </span>
+                </span>
+              ))}
+          </div>
+        )}
+
+        {organizedRoster.length === 0 ? (
+          <div className="rounded-[14px] bg-[#F8FDF9] p-6 text-center text-xs text-[#565A70] border border-[#CBE9D3]">
+            {entries.length === 0
+              ? 'No players registered yet. Upload an Excel/CSV roster or add an entry above.'
+              : 'No roster entries match the selected Category, Division, or search query.'}
+          </div>
+        ) : (
+          <div className="space-y-5">
+            {organizedRoster.map((catGroup) => (
+              <div key={catGroup.categoryId} className="space-y-3">
+                {/* Category Header */}
+                <div className="flex flex-wrap items-baseline justify-between gap-2 border-b border-[#CBE9D3] pb-1.5">
+                  <div className="flex flex-wrap items-baseline gap-2">
+                    <h4 className="font-display text-base font-semibold tracking-[-0.02em] text-[#272838]">
+                      {catGroup.categoryName}
+                    </h4>
+                    {catGroup.playSummary && (
+                      <span className="text-[11px] font-medium text-[#565A70]">
+                        {catGroup.playSummary}
+                      </span>
+                    )}
+                  </div>
+                  <span className="font-mono-num text-[11px] font-semibold text-[#565A70]">
+                    {catGroup.totalEntries} {catGroup.totalEntries === 1 ? 'entry' : 'entries'}
+                  </span>
+                </div>
+
+                {/* Divisions inside this Category */}
+                <div className="space-y-3">
+                  {catGroup.divisions.map((divGroup) => {
+                    const surface = getEventSurfaceColors(divGroup.color, false);
+                    return (
+                      <div
+                        key={divGroup.event?.id ?? 'unassigned'}
+                        className="relative overflow-hidden border bg-white"
+                        style={{ borderColor: surface.borderColor }}
+                      >
+                        {/* Solid vertical color band matching Court Schedule iOS style */}
+                        <div
+                          className="absolute left-0 top-0 bottom-0 w-[4px]"
+                          style={{ backgroundColor: surface.bandColor }}
+                        />
+
+                        {/* Division Banner */}
+                        <div
+                          className="pl-3.5 pr-3 py-2 flex flex-wrap items-center justify-between gap-2 border-b"
+                          style={{
+                            backgroundColor: surface.backgroundColor,
+                            borderColor: surface.borderColor,
+                          }}
                         >
-                          <Edit3 className="h-3.5 w-3.5" />
-                          Reassign
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => deleteEntry(ent)}
-                          className="inline-flex items-center gap-1 font-semibold text-red-600 hover:underline cursor-pointer"
-                          title="Delete entry"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                          Delete
-                        </button>
+                          <div className="flex items-center gap-2 min-w-0">
+                            <span
+                              className="h-2.5 w-2.5 rounded-full shrink-0"
+                              style={{ backgroundColor: surface.bandColor }}
+                            />
+                            <span className="text-xs font-bold text-[#272838]">
+                              {divGroup.divisionName}
+                            </span>
+                            {divGroup.bracketName && (
+                              <span
+                                className="text-[11px] font-semibold"
+                                style={{ color: surface.accentTextColor }}
+                              >
+                                · {divGroup.bracketName}
+                              </span>
+                            )}
+                          </div>
+                          <span
+                            className="font-mono-num text-[11px] font-semibold"
+                            style={{ color: surface.accentTextColor }}
+                          >
+                            {divGroup.entries.length}{' '}
+                            {divGroup.entries.length === 1 ? 'entry' : 'entries'}
+                          </span>
+                        </div>
+
+                        {/* Division Entries Table */}
+                        <div className="overflow-x-auto pl-1">
+                          <table className="w-full text-left text-xs">
+                            <thead className="border-b border-[#CBE9D3]/70 text-[10px] font-semibold uppercase tracking-[0.08em] text-[#565A70] bg-white">
+                              <tr>
+                                <th className="py-2 px-3">Ref</th>
+                                <th className="py-2 px-3">Pair / Player</th>
+                                <th className="py-2 px-3">Seed</th>
+                                <th className="py-2 px-3">Source</th>
+                                <th className="py-2 px-3 text-right">Actions</th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-[#CBE9D3]/60">
+                              {divGroup.entries.map((ent) => (
+                                <tr key={ent.id} className="hover:bg-[#F8FDF9]/80">
+                                  <td className="py-2 px-3 font-mono-num font-semibold text-[#272838]">
+                                    {ent.reference_code}
+                                  </td>
+                                  <td className="py-2 px-3 font-semibold text-[#272838]">
+                                    <EntryPlayers entry={ent} layout="stacked" preferFullName />
+                                  </td>
+                                  <td className="py-2 px-3 font-mono-num">
+                                    {ent.seed ?? '—'}
+                                  </td>
+                                  <td className="py-2 px-3 text-[#565A70]">{ent.source}</td>
+                                  <td className="py-2 px-3 text-right">
+                                    <div className="inline-flex items-center gap-3">
+                                      <button
+                                        type="button"
+                                        onClick={() => openEditEntry(ent)}
+                                        className="inline-flex items-center gap-1 font-semibold text-[#127475] hover:underline cursor-pointer"
+                                      >
+                                        <Edit3 className="h-3.5 w-3.5" />
+                                        Reassign
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => deleteEntry(ent)}
+                                        className="inline-flex items-center gap-1 font-semibold text-red-600 hover:underline cursor-pointer"
+                                        title="Delete entry"
+                                      >
+                                        <Trash2 className="h-3.5 w-3.5" />
+                                        Delete
+                                      </button>
+                                    </div>
+                                  </td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
                       </div>
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        </div>
+                    );
+                  })}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
       </div>
 
       {/* Import History */}

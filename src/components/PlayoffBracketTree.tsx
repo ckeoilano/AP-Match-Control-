@@ -1,6 +1,7 @@
 import React from 'react';
 import { Award, Trophy } from 'lucide-react';
 import type { HydratedMatch, Pool } from '../types/database';
+import { evaluateBestOf5SeriesMatches } from '../lib/tournamentEngine';
 import { EntryPlayers, MatchupCard } from './MatchupDisplay';
 
 interface PlayoffBracketTreeProps {
@@ -23,6 +24,135 @@ export const PlayoffBracketTree: React.FC<PlayoffBracketTreeProps> = ({
 
   const poolLookup = new Map(pools.map((p) => [p.id, p]));
   const matchLookup = new Map(allMatches.map((m) => [m.id, m]));
+
+  const seriesEval = evaluateBestOf5SeriesMatches(allMatches);
+  if (seriesEval.isSeries) {
+    const seriesMatches = seriesEval.orderedSeriesMatches;
+    const coreMatches = seriesMatches.slice(0, 3);
+    const extraMatches = seriesMatches.slice(3, 5);
+    const first = seriesMatches[0];
+    const sideAEntry = first?.participantA?.entry;
+    const sideBEntry = first?.participantB?.entry;
+    const championEntry =
+      seriesEval.seriesWinnerEntryId === first?.participantA?.entry_id
+        ? sideAEntry
+        : seriesEval.seriesWinnerEntryId === first?.participantB?.entry_id
+          ? sideBEntry
+          : undefined;
+
+    return (
+      <div className="rounded-[20px] bg-[#272838] text-white p-3.5 sm:p-4 space-y-3.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Trophy className="h-3.5 w-3.5 text-[#E4FF1A]" />
+            <span className="label-caps text-[#E4FF1A]">Championship Series (Best of 5)</span>
+          </div>
+          <span className="text-[11px] font-mono-num text-[#B1E4E3]">
+            Min 3 · Max 5 Games · First to 3 wins
+          </span>
+        </div>
+
+        {/* Live Series Scoreboard */}
+        <div className="rounded-[14px] bg-[#1B1C28] border border-[#3B3C55] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-2 text-xs font-semibold">
+            <EntryPlayers
+              entry={sideAEntry}
+              fallback="Pair A"
+              layout="inline"
+              tone="dark"
+              preferFullName
+            />
+            <span className="text-[#565A70]">vs</span>
+            <EntryPlayers
+              entry={sideBEntry}
+              fallback="Pair B"
+              layout="inline"
+              tone="dark"
+              preferFullName
+            />
+          </div>
+          <div className="flex items-center gap-2.5">
+            <span className="font-mono-num text-sm font-bold text-[#E4FF1A]">
+              Series: {seriesEval.winsA} – {seriesEval.winsB}
+            </span>
+            {seriesEval.isClinched && (
+              <span className="rounded-[6px] bg-[#127475] px-2 py-0.5 text-[10px] font-semibold text-white">
+                Series Clinched
+              </span>
+            )}
+          </div>
+        </div>
+
+        {/* Core Minimum 3 Matches */}
+        <div className="space-y-1.5">
+          <div className="text-[10px] font-semibold uppercase tracking-[0.12em] text-[#B1E4E3] px-0.5">
+            Scheduled Core Matches (Min 3 · Games 1–3)
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+            {coreMatches.map((m) => (
+              <MatchupCard
+                key={m.id}
+                match={m}
+                poolLookup={poolLookup}
+                matchLookup={matchLookup}
+                variant="dark"
+                badge={`Game ${m.round_number}`}
+                accentHighlight={m.status === 'In Progress' || m.status === 'Completed'}
+              />
+            ))}
+          </div>
+        </div>
+
+        {/* Extra Scheduled Matches (Max 5 · Cleared if clinched 3-0 or 3-1) */}
+        {extraMatches.length > 0 && (
+          <div className="space-y-1.5 pt-1 border-t border-[#3B3C55]">
+            <div className="flex flex-wrap items-center justify-between gap-2 px-0.5">
+              <span className="text-[10px] font-semibold uppercase tracking-[0.12em] text-[#A9ABC2]">
+                Extra Scheduled Matches (Max 5 · Cleared automatically if clinched)
+              </span>
+            </div>
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+              {extraMatches.map((m) => (
+                <div
+                  key={m.id}
+                  className={m.status === 'Cancelled' ? 'opacity-60' : ''}
+                >
+                  <MatchupCard
+                    match={m}
+                    poolLookup={poolLookup}
+                    matchLookup={matchLookup}
+                    variant="dark"
+                    badge={
+                      m.status === 'Cancelled'
+                        ? `Game ${m.round_number} · Cleared`
+                        : `Game ${m.round_number} · If Needed`
+                    }
+                    accentHighlight={m.status === 'In Progress' || m.status === 'Completed'}
+                  />
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {championEntry && (
+          <div className="rounded-[12px] bg-[#E4FF1A] text-[#272838] px-3.5 py-2 flex items-center justify-between gap-2">
+            <span className="inline-flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-wider shrink-0">
+              <Trophy className="h-3.5 w-3.5" />
+              Series Champion ({seriesEval.winsA}–{seriesEval.winsB})
+            </span>
+            <EntryPlayers
+              entry={championEntry}
+              layout="inline"
+              tone="light"
+              preferFullName
+              className="text-xs font-bold justify-end"
+            />
+          </div>
+        )}
+      </div>
+    );
+  }
 
   const semifinals = playoffMatches.filter((m) => m.stage === 'Semifinal');
   const goldMatch = playoffMatches.find((m) => m.stage === 'Gold') ?? null;

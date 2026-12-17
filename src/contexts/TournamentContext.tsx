@@ -1,6 +1,10 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import { supabase } from '../lib/supabase';
-import { calculatePoolStandings } from '../lib/tournamentEngine';
+import {
+  calculatePoolStandings,
+  readScheduleConstraintConfig,
+  resolveEventColorMap,
+} from '../lib/tournamentEngine';
 import type {
   ActivityLog,
   AgeBracket,
@@ -226,7 +230,6 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       supabase.from('activity_logs').select('*').eq('tournament_id', tid).order('created_at', { ascending: false }).limit(50),
     ]);
 
-    setSettings((settingsRes.data as TournamentSettings) ?? null);
     setCategories((catRes.data as Category[]) ?? []);
     setDivisions((divRes.data as Division[]) ?? []);
     setAgeBrackets((ageRes.data as AgeBracket[]) ?? []);
@@ -242,6 +245,21 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     setRawMatches(matchRows);
     const svRows = (svRes.data as ScheduleVersion[]) ?? [];
     setScheduleVersions(svRows);
+    const activeSv = svRows[0];
+    const rawSettings = (settingsRes.data as TournamentSettings) ?? null;
+    if (rawSettings) {
+      const constraintCfg = readScheduleConstraintConfig(
+        tid,
+        activeSv?.generation_settings,
+        rawSettings
+      );
+      setSettings({
+        ...rawSettings,
+        prevent_simultaneous_matches: constraintCfg.preventSimultaneousMatches,
+      });
+    } else {
+      setSettings(null);
+    }
     setUmpires((umpRes.data as Umpire[]) ?? []);
     setPlayerCalls((callRes.data as PlayerCall[]) ?? []);
     setCheckIns((checkInRes.data as CheckIn[]) ?? []);
@@ -252,7 +270,6 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     const poolIds = poolRows.map((p) => p.id);
     const matchIds = matchRows.map((m) => m.id);
     const eventIds = evRows.map((e) => e.id);
-    const activeSv = svRows[0];
 
     const fetchInChunks = async <T,>(
       table: string,
@@ -587,13 +604,28 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     const ageMap = new Map(ageBrackets.map((a) => [a.id, a]));
     const fmtMap = new Map(matchFormats.map((f) => [f.id, f]));
 
-    return rawEvents.map((ev) => {
+    const sortedRaw = [...rawEvents].sort((a, b) => {
+      const catA = catMap.get(a.category_id);
+      const catB = catMap.get(b.category_id);
+      const catOrderDiff = (catA?.display_order ?? 999) - (catB?.display_order ?? 999);
+      if (catOrderDiff !== 0) return catOrderDiff;
+      const divA = divMap.get(a.division_id);
+      const divB = divMap.get(b.division_id);
+      const divOrderDiff = (divA?.display_order ?? 999) - (divB?.display_order ?? 999);
+      if (divOrderDiff !== 0) return divOrderDiff;
+      return a.id.localeCompare(b.id);
+    });
+
+    const colorById = resolveEventColorMap(sortedRaw);
+
+    return sortedRaw.map((ev) => {
       const cat = catMap.get(ev.category_id);
       const div = divMap.get(ev.division_id);
       const age = ageMap.get(ev.age_bracket_id);
       const fmt = ev.match_format_id ? fmtMap.get(ev.match_format_id) : undefined;
       return {
         ...ev,
+        calendar_color: colorById.get(ev.id) ?? ev.calendar_color,
         category: cat,
         division: div,
         age_bracket: age,

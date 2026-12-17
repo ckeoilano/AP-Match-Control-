@@ -4,10 +4,20 @@ import type { HydratedEntry, HydratedMatch, MatchParticipant, Pool } from '../ty
 
 export function extractEntryPlayerNames(
   entry?: HydratedEntry | null,
-  fallbackLabel?: string | null
+  fallbackLabel?: string | null,
+  preferFullName = false
 ): string[] {
   if (entry?.players && entry.players.length > 0) {
-    return entry.players.map((p) => p.display_name || `${p.first_name} ${p.last_name}`.trim());
+    return entry.players.map((p) => {
+      const fullName = [p.first_name, p.middle_name, p.last_name]
+        .filter((part) => Boolean(part && part.trim()))
+        .join(' ')
+        .trim();
+      if (preferFullName) {
+        return fullName || p.display_name;
+      }
+      return p.display_name || fullName;
+    });
   }
   const raw = (entry?.label ?? fallbackLabel ?? '').trim();
   if (!raw) return [];
@@ -30,13 +40,14 @@ export interface ResolvedSide {
 export function resolveMatchSide(
   part: (MatchParticipant & { entry?: HydratedEntry }) | undefined,
   poolLookup: Map<string, Pool>,
-  matchLookup: Map<string, HydratedMatch>
+  matchLookup: Map<string, HydratedMatch>,
+  preferFullName = false
 ): ResolvedSide {
   if (!part) {
     return { names: ['TBD'], isPlaceholder: true };
   }
   if (part.entry) {
-    const names = extractEntryPlayerNames(part.entry);
+    const names = extractEntryPlayerNames(part.entry, undefined, preferFullName);
     return {
       names: names.length > 0 ? names : ['TBD'],
       isPlaceholder: names.length === 0,
@@ -76,6 +87,7 @@ interface EntryPlayersProps {
   layout?: 'stacked' | 'inline';
   tone?: 'light' | 'dark';
   isPlaceholder?: boolean;
+  preferFullName?: boolean;
   className?: string;
 }
 
@@ -86,9 +98,10 @@ export const EntryPlayers: React.FC<EntryPlayersProps> = ({
   layout = 'stacked',
   tone = 'light',
   isPlaceholder = false,
+  preferFullName = false,
   className = '',
 }) => {
-  const names = explicitNames ?? extractEntryPlayerNames(entry, fallback);
+  const names = explicitNames ?? extractEntryPlayerNames(entry, fallback, preferFullName);
   const displayNames = names.length > 0 ? names : [fallback || 'TBD'];
 
   if (isPlaceholder) {

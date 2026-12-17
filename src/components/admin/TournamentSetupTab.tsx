@@ -4,9 +4,12 @@ import { useAuth } from '../../contexts/AuthContext';
 import { useTournament } from '../../contexts/TournamentContext';
 import { supabase } from '../../lib/supabase';
 import {
+  FUN_EVENT_COLORS,
   parseTimeOnDate,
   readAwardingTimeConfig,
+  readScheduleConstraintConfig,
   saveAwardingTimeConfig,
+  saveScheduleConstraintConfig,
   scheduleBlocksToAwardingSlots,
   type AwardingSlotConfig,
 } from '../../lib/tournamentEngine';
@@ -17,8 +20,6 @@ import type {
   ScoringType,
   TournamentStatus,
 } from '../../types/database';
-
-const EVENT_COLORS = ['#127475', '#272838', '#0EA5E9', '#8B5CF6', '#D97706', '#059669'];
 
 export const TournamentSetupTab: React.FC = () => {
   const { profile } = useAuth();
@@ -50,6 +51,7 @@ export const TournamentSetupTab: React.FC = () => {
   const [maxWait, setMaxWait] = useState(20);
   const [transferMin, setTransferMin] = useState(5);
   const [restMin, setRestMin] = useState(10);
+  const [preventSimultaneous, setPreventSimultaneous] = useState(true);
   const [awardMode, setAwardMode] = useState<'Per Event' | 'End of Tournament' | 'Specific Time'>(
     'Per Event'
   );
@@ -102,6 +104,12 @@ export const TournamentSetupTab: React.FC = () => {
       setMaxWait(settings.max_wait_minutes);
       setTransferMin(settings.court_transfer_minutes);
       setRestMin(settings.min_rest_minutes);
+      const constraintCfg = readScheduleConstraintConfig(
+        activeTournament.id,
+        activeScheduleVersion?.generation_settings,
+        settings
+      );
+      setPreventSimultaneous(constraintCfg.preventSimultaneousMatches);
       const defaultDate = activeTournament.end_date || activeTournament.start_date;
       const cfg = readAwardingTimeConfig(
         activeTournament.id,
@@ -210,14 +218,18 @@ export const TournamentSetupTab: React.FC = () => {
             },
           ];
 
+    const safeMaxWait = Math.max(0, Math.round(Number.isFinite(maxWait) ? maxWait : 20));
+    const safeTransferMin = Math.max(0, Math.round(Number.isFinite(transferMin) ? transferMin : 5));
+    const safeRestMin = Math.max(0, Math.round(Number.isFinite(restMin) ? restMin : 10));
+
     await supabase.from('tournament_settings').upsert(
       {
         tournament_id: activeTournament.id,
         day_start_time: dayStart,
         day_end_time: dayEnd,
-        max_wait_minutes: maxWait,
-        court_transfer_minutes: transferMin,
-        min_rest_minutes: restMin,
+        max_wait_minutes: safeMaxWait,
+        court_transfer_minutes: safeTransferMin,
+        min_rest_minutes: safeRestMin,
         awarding_mode: dbAwardMode,
         awarding_minutes: awardMin,
         allow_multiple_events: allowMulti,
@@ -225,6 +237,10 @@ export const TournamentSetupTab: React.FC = () => {
       },
       { onConflict: 'tournament_id' }
     );
+
+    saveScheduleConstraintConfig(activeTournament.id, {
+      preventSimultaneousMatches: preventSimultaneous,
+    });
 
     saveAwardingTimeConfig(activeTournament.id, {
       useSpecificTime,
@@ -239,6 +255,10 @@ export const TournamentSetupTab: React.FC = () => {
         .update({
           generation_settings: {
             ...(activeScheduleVersion.generation_settings || {}),
+            prevent_simultaneous_matches: preventSimultaneous,
+            min_rest_minutes: safeRestMin,
+            court_transfer_minutes: safeTransferMin,
+            max_wait_minutes: safeMaxWait,
             awarding_use_specific_time: useSpecificTime,
             awarding_date: normalizedSlots[0].date,
             awarding_time: normalizedSlots[0].time,
@@ -431,8 +451,11 @@ export const TournamentSetupTab: React.FC = () => {
   };
 
   const getNextAutoColor = () => {
-    const used = new Set(events.map((e) => e.calendar_color));
-    return EVENT_COLORS.find((hex) => !used.has(hex)) ?? EVENT_COLORS[events.length % EVENT_COLORS.length];
+    const used = new Set(events.map((e) => e.calendar_color.toUpperCase()));
+    return (
+      FUN_EVENT_COLORS.find((hex) => !used.has(hex.toUpperCase())) ??
+      FUN_EVENT_COLORS[events.length % FUN_EVENT_COLORS.length]
+    );
   };
 
   const addEvent = async () => {
@@ -452,6 +475,15 @@ export const TournamentSetupTab: React.FC = () => {
       calendar_color: getNextAutoColor(),
       status: 'Setup',
     });
+    await refreshActiveTournament();
+  };
+
+  const cycleEventColor = async (id: string, currentColor: string) => {
+    const curIdx = FUN_EVENT_COLORS.findIndex(
+      (hex) => hex.toUpperCase() === currentColor.toUpperCase()
+    );
+    const nextColor = FUN_EVENT_COLORS[(curIdx + 1) % FUN_EVENT_COLORS.length];
+    await supabase.from('events').update({ calendar_color: nextColor }).eq('id', id);
     await refreshActiveTournament();
   };
 
@@ -588,7 +620,7 @@ export const TournamentSetupTab: React.FC = () => {
           </div>
         </div>
 
-        <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-4 pt-5 border-t border-[#CBE9D3]">
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 pt-5 border-t border-[#CBE9D3]">
           <div>
             <label className="block label-caps text-[#565A70] mb-1.5">Start Time</label>
             <input
@@ -605,33 +637,6 @@ export const TournamentSetupTab: React.FC = () => {
               value={dayEnd}
               onChange={(e) => setDayEnd(e.target.value)}
               className="h-10 w-full rounded-full border border-[#CBE9D3] px-3 text-sm bg-white"
-            />
-          </div>
-          <div>
-            <label className="block label-caps text-[#565A70] mb-1.5">Max Wait</label>
-            <input
-              type="number"
-              value={maxWait}
-              onChange={(e) => setMaxWait(Number(e.target.value))}
-              className="h-10 w-full rounded-full border border-[#CBE9D3] px-3 text-sm font-mono-num bg-white"
-            />
-          </div>
-          <div>
-            <label className="block label-caps text-[#565A70] mb-1.5">Transfer</label>
-            <input
-              type="number"
-              value={transferMin}
-              onChange={(e) => setTransferMin(Number(e.target.value))}
-              className="h-10 w-full rounded-full border border-[#CBE9D3] px-3 text-sm font-mono-num bg-white"
-            />
-          </div>
-          <div>
-            <label className="block label-caps text-[#565A70] mb-1.5">Min Rest</label>
-            <input
-              type="number"
-              value={restMin}
-              onChange={(e) => setRestMin(Number(e.target.value))}
-              className="h-10 w-full rounded-full border border-[#CBE9D3] px-3 text-sm font-mono-num bg-white"
             />
           </div>
           <div>
@@ -654,10 +659,79 @@ export const TournamentSetupTab: React.FC = () => {
             <label className="block label-caps text-[#565A70] mb-1.5">Award Min</label>
             <input
               type="number"
+              min={5}
               value={awardMin}
               onChange={(e) => setAwardMin(Number(e.target.value))}
               className="h-10 w-full rounded-full border border-[#CBE9D3] px-3 text-sm font-mono-num bg-white"
             />
+          </div>
+        </div>
+
+        {/* Player Conflict & Rest Constraints */}
+        <div className="rounded-[20px] bg-[#F8FDF9] p-5 border border-[#CBE9D3] space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div className="label-caps text-[#127475]">Player Conflict &amp; Rest Constraints</div>
+              <p className="text-xs text-[#565A70] mt-0.5">
+                Configure rest gaps, court transfers, wait warnings, and simultaneous match protection for Auto-Schedule &amp; conflict checks.
+              </p>
+            </div>
+            <label className="inline-flex items-center gap-2.5 rounded-full bg-white border border-[#CBE9D3] px-4 py-2 text-xs font-semibold text-[#272838] cursor-pointer">
+              <input
+                type="checkbox"
+                checked={preventSimultaneous}
+                onChange={(e) => setPreventSimultaneous(e.target.checked)}
+                className="h-4 w-4 accent-[#127475]"
+              />
+              No simultaneous matches
+            </label>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+            <div className="rounded-[14px] bg-white p-3.5 border border-[#CBE9D3] space-y-1.5">
+              <label className="block label-caps text-[#565A70]">Minimum Rest Time (min)</label>
+              <input
+                type="number"
+                min={0}
+                value={restMin}
+                onChange={(e) => setRestMin(Number(e.target.value))}
+                className="h-9 w-full rounded-full border border-[#CBE9D3] px-3 text-sm font-mono-num bg-white"
+              />
+              <p className="text-[11px] text-[#565A70]">
+                Minimum gap between consecutive matches on the same court.
+              </p>
+            </div>
+            <div className="rounded-[14px] bg-white p-3.5 border border-[#CBE9D3] space-y-1.5">
+              <label className="block label-caps text-[#565A70]">Court Transfer Buffer (min)</label>
+              <input
+                type="number"
+                min={0}
+                value={transferMin}
+                onChange={(e) => setTransferMin(Number(e.target.value))}
+                className="h-9 w-full rounded-full border border-[#CBE9D3] px-3 text-sm font-mono-num bg-white"
+              />
+              <p className="text-[11px] text-[#565A70]">
+                Added when changing courts (cross-court gap:{' '}
+                <strong className="font-mono-num text-[#272838]">
+                  {Math.max(0, restMin) + Math.max(0, transferMin)} min
+                </strong>
+                ).
+              </p>
+            </div>
+            <div className="rounded-[14px] bg-white p-3.5 border border-[#CBE9D3] space-y-1.5">
+              <label className="block label-caps text-[#565A70]">Maximum Wait Warning (min)</label>
+              <input
+                type="number"
+                min={0}
+                value={maxWait}
+                onChange={(e) => setMaxWait(Number(e.target.value))}
+                className="h-9 w-full rounded-full border border-[#CBE9D3] px-3 text-sm font-mono-num bg-white"
+              />
+              <p className="text-[11px] text-[#565A70]">
+                Flags same-day player waits longer than this with{' '}
+                <strong className="text-amber-700">Long wait</strong>.
+              </p>
+            </div>
           </div>
         </div>
 
@@ -1201,7 +1275,7 @@ export const TournamentSetupTab: React.FC = () => {
                 <th className="py-3 px-4">Event</th>
                 <th className="py-3 px-3">Format</th>
                 <th className="py-3 px-3">Max Entries</th>
-                <th className="py-3 px-3">Min / Game</th>
+                <th className="py-3 px-3">Min / Match</th>
                 <th className="py-3 px-4 text-right">Action</th>
               </tr>
             </thead>
@@ -1209,8 +1283,11 @@ export const TournamentSetupTab: React.FC = () => {
               {events.map((ev) => (
                 <tr key={ev.id}>
                   <td className="py-3 px-4 font-semibold flex items-center gap-2.5">
-                    <span
-                      className="inline-block h-3 w-3 rounded-full shrink-0"
+                    <button
+                      type="button"
+                      onClick={() => cycleEventColor(ev.id, ev.calendar_color)}
+                      title="Click to switch event color"
+                      className="inline-block h-3.5 w-3.5 rounded-full shrink-0 ring-2 ring-white shadow-sm cursor-pointer transition-transform hover:scale-110"
                       style={{ backgroundColor: ev.calendar_color }}
                     />
                     <span>{ev.label}</span>

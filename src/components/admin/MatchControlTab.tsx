@@ -4,6 +4,7 @@ import { QRCodeSVG } from 'qrcode.react';
 import { useAuth } from '../../contexts/AuthContext';
 import { useTournament } from '../../contexts/TournamentContext';
 import { tournamentBasePath } from '../../lib/routing';
+import { clearUnneededBestOf5ScheduleMatches } from '../../lib/seriesCleanup';
 import { supabase } from '../../lib/supabase';
 import type { HydratedMatch, MatchStatus, MedalType } from '../../types/database';
 import { EntryPlayers, resolveMatchSide } from '../MatchupDisplay';
@@ -87,6 +88,14 @@ export const MatchControlTab: React.FC = () => {
     updates: { court_id?: string; status?: MatchStatus }
   ) => {
     await supabase.from('matches').update(updates).eq('id', matchId);
+    const targetMatch = matches.find((m) => m.id === matchId);
+    if (
+      targetMatch &&
+      updates.status &&
+      ['Completed', 'Pending Signature', 'Forfeited'].includes(updates.status)
+    ) {
+      await clearUnneededBestOf5ScheduleMatches(targetMatch.event_id);
+    }
     await logActivity({
       tournamentId: activeTournament.id,
       actorUserId: profile?.id,
