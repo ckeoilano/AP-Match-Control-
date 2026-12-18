@@ -1,8 +1,9 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Award,
   Bell,
   Check,
+  Clock,
   Copy,
   Edit2,
   Link2,
@@ -30,7 +31,18 @@ import type {
   UmpireStatus,
 } from '../../types/database';
 import { EntryPlayers, resolveMatchSide } from '../MatchupDisplay';
-import { UmpireSelectDropdown, getUmpireStatusBadgeClasses } from './UmpireSelectDropdown';
+import { getUmpireStatusBadgeClasses } from './UmpireSelectDropdown';
+
+function formatElapsedMs(ms: number): string {
+  const totalSecs = Math.max(0, Math.floor(ms / 1000));
+  const hrs = Math.floor(totalSecs / 3600);
+  const mins = Math.floor((totalSecs % 3600) / 60);
+  const secs = totalSecs % 60;
+  if (hrs > 0) {
+    return `${hrs}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  }
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
 
 export const MatchControlTab: React.FC = () => {
   const { profile } = useAuth();
@@ -41,7 +53,6 @@ export const MatchControlTab: React.FC = () => {
     matches,
     scheduleVersions,
     umpires,
-    matchUmpires,
     events,
     entries,
     awards,
@@ -55,10 +66,10 @@ export const MatchControlTab: React.FC = () => {
   const [viewMode, setViewMode] = useState<'courts' | 'all'>('courts');
   const [filterEventId, setFilterEventId] = useState<string>('all');
   const [callingMatchId, setCallingMatchId] = useState<string | null>(null);
-  const [assigningMatchId, setAssigningMatchId] = useState<string | null>(null);
   const [assignmentError, setAssignmentError] = useState<string | null>(null);
   const [confirmResetProgress, setConfirmResetProgress] = useState(false);
   const [resettingProgress, setResettingProgress] = useState(false);
+  const [nowMs, setNowMs] = useState(() => Date.now());
 
   const [umpName, setUmpName] = useState('');
   const [umpPhone, setUmpPhone] = useState('');
@@ -83,6 +94,19 @@ export const MatchControlTab: React.FC = () => {
   const [goldEntryId, setGoldEntryId] = useState('');
   const [silverEntryId, setSilverEntryId] = useState('');
   const [bronzeEntryId, setBronzeEntryId] = useState('');
+
+  const hasActiveTimers = matches.some(
+    (m) => m.status === 'In Progress' || m.status === 'Called'
+  );
+
+  useEffect(() => {
+    if (!hasActiveTimers) return;
+    setNowMs(Date.now());
+    const timer = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [hasActiveTimers]);
 
   if (!activeTournament) return null;
 
@@ -197,107 +221,6 @@ export const MatchControlTab: React.FC = () => {
       newData: updates,
     });
     await refreshActiveTournament();
-  };
-
-  const handleAssignUmpire = async (match: HydratedMatch, nextUmpireId: string) => {
-    setAssigningMatchId(match.id);
-    setAssignmentError(null);
-    try {
-      const nowIso = new Date().toISOString();
-      const prevUmpireIds = Array.from(
-        new Set(
-          [
-            match.active_umpire?.id,
-            ...matchUmpires
-              .filter((mu) => mu.match_id === match.id && !mu.released_at)
-              .map((mu) => mu.umpire_id),
-          ].filter((id): id is string => Boolean(id))
-        )
-      );
-
-      if (prevUmpireIds.length === 1 && prevUmpireIds[0] === nextUmpireId) {
-        return;
-      }
-
-      const { error: relErr } = await supabase
-        .from('match_umpires')
-        .update({ released_at: nowIso })
-        .eq('match_id', match.id)
-        .is('released_at', null);
-
-      if (relErr) {
-        setAssignmentError(`Could not update umpire assignment: ${relErr.message}`);
-        return;
-      }
-
-      if (nextUmpireId) {
-        // Release this umpire from any other currently open match so they aren't double-booked
-        await supabase
-          .from('match_umpires')
-          .update({ released_at: nowIso })
-          .eq('umpire_id', nextUmpireId)
-          .neq('match_id', match.id)
-          .is('released_at', null);
-
-        const targetCourtId =
-          match.court_id ??
-          match.schedule_item?.court_id ??
-          courts.find((c) => c.is_active)?.id ??
-          courts[0]?.id ??
-          '';
-
-        const muPayload = {
-          match_id: match.id,
-          umpire_id: nextUmpireId,
-          court_id: targetCourtId,
-          assigned_at: nowIso,
-        };
-        let { error: insErr } = await supabase.from('match_umpires').insert(muPayload);
-        if (insErr && insErr.code === '23502') {
-          const retry = await supabase.from('match_umpires').insert({
-            ...muPayload,
-            tournament_id: activeTournament.id,
-          });
-          insErr = retry.error;
-        }
-        if (insErr) {
-          setAssignmentError(`Could not assign umpire: ${insErr.message}`);
-          return;
-        }
-
-        await supabase.from('umpires').update({ status: 'Assigned' }).eq('id', nextUmpireId);
-      }
-
-      for (const prevUid of prevUmpireIds) {
-        if (prevUid === nextUmpireId) continue;
-        const stillBusyElsewhere = matchUmpires.some(
-          (mu) =>
-            mu.umpire_id === prevUid &&
-            mu.match_id !== match.id &&
-            !mu.released_at &&
-            !['Completed', 'Cancelled', 'Forfeited'].includes(
-              matches.find((x) => x.id === mu.match_id)?.status ?? ''
-            )
-        );
-        const prevObj = umpires.find((u) => u.id === prevUid);
-        if (!stillBusyElsewhere && prevObj?.status === 'Assigned') {
-          await supabase.from('umpires').update({ status: 'Available' }).eq('id', prevUid);
-        }
-      }
-
-      await logActivity({
-        tournamentId: activeTournament.id,
-        actorUserId: profile?.id,
-        action: nextUmpireId ? 'ASSIGN_UMPIRE' : 'UNASSIGN_UMPIRE',
-        entityType: 'matches',
-        entityId: match.id,
-        newData: { umpire_id: nextUmpireId || null },
-      });
-
-      await refreshActiveTournament();
-    } finally {
-      setAssigningMatchId(null);
-    }
   };
 
   const handleAddUmpire = async (e: React.FormEvent) => {
@@ -593,6 +516,30 @@ export const MatchControlTab: React.FC = () => {
     });
   };
 
+  const getMatchTimerInfo = (m: HydratedMatch | null): { label: string; tone: 'live' | 'called' | 'final' } | null => {
+    if (!m) return null;
+    if (m.status === 'In Progress' && m.actual_start_at) {
+      const startMs = Date.parse(m.actual_start_at);
+      if (Number.isFinite(startMs)) {
+        return { label: formatElapsedMs(nowMs - startMs), tone: 'live' };
+      }
+    }
+    if (m.status === 'Called' && m.active_call?.called_at) {
+      const callMs = Date.parse(m.active_call.called_at);
+      if (Number.isFinite(callMs)) {
+        return { label: `Wait ${formatElapsedMs(nowMs - callMs)}`, tone: 'called' };
+      }
+    }
+    if (m.status === 'Completed' && m.actual_start_at && m.actual_end_at) {
+      const sMs = Date.parse(m.actual_start_at);
+      const eMs = Date.parse(m.actual_end_at);
+      if (Number.isFinite(sMs) && Number.isFinite(eMs) && eMs >= sMs) {
+        return { label: formatElapsedMs(eMs - sMs), tone: 'final' };
+      }
+    }
+    return null;
+  };
+
   return (
     <div className="space-y-4">
       {/* Courts 1–6 Overview & Live Match Control */}
@@ -723,6 +670,7 @@ export const MatchControlTab: React.FC = () => {
                 const accentColor = m?.event?.calendar_color || '#127475';
                 const schedTime = formatScheduledTime(m);
                 const nextTime = formatScheduledTime(nextM);
+                const timerInfo = getMatchTimerInfo(m);
 
                 return (
                   <div
@@ -760,15 +708,31 @@ export const MatchControlTab: React.FC = () => {
                             </div>
                             <div className="text-[10.5px] text-[#B1E4E3] font-mono-num">
                               {m?.active_umpire
-                                ? `Umpire: ${m.active_umpire.display_name}`
-                                : queue.completedCount > 0
-                                  ? `${queue.completedCount} Completed`
-                                  : 'Court Ready'}
+                                ? `On Court: ${m.active_umpire.display_name}`
+                                : isCalled
+                                  ? 'Waiting for umpire…'
+                                  : queue.completedCount > 0
+                                    ? `${queue.completedCount} Completed`
+                                    : 'Court Ready'}
                             </div>
                           </div>
                         </div>
 
                         <div className="flex items-center gap-1.5">
+                          {timerInfo && (
+                            <span
+                              className={`inline-flex items-center gap-1 rounded-[7px] px-2 py-0.5 text-[10px] font-bold font-mono-num ${
+                                timerInfo.tone === 'live'
+                                  ? 'bg-[#127475] text-white'
+                                  : timerInfo.tone === 'called'
+                                    ? 'bg-[#1B1C28] border border-[#E4FF1A]/50 text-[#E4FF1A]'
+                                    : 'bg-[#1B1C28] text-[#B1E4E3]'
+                              }`}
+                            >
+                              <Clock className="h-2.5 w-2.5" />
+                              {timerInfo.label}
+                            </span>
+                          )}
                           {isLive && (
                             <span className="inline-flex items-center gap-1 rounded-[7px] bg-[#E4FF1A] px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-[#272838]">
                               <span className="h-1.5 w-1.5 rounded-full bg-[#127475] animate-pulse" />
@@ -943,14 +907,22 @@ export const MatchControlTab: React.FC = () => {
                           </select>
                         </div>
 
-                        <UmpireSelectDropdown
-                          umpires={umpires}
-                          matches={matches}
-                          courts={courts}
-                          currentMatch={m}
-                          disabled={assigningMatchId === m.id}
-                          onAssign={(uid) => handleAssignUmpire(m, uid)}
-                        />
+                        <div className="flex items-center justify-between gap-2 rounded-[9px] border border-[#CBE9D3] bg-white px-2.5 py-1.5 text-[11px]">
+                          <span className="font-semibold text-[#565A70]">Umpire on Court</span>
+                          {m.active_umpire ? (
+                            <span className="inline-flex items-center gap-1.5 font-semibold text-emerald-700">
+                              <span className="h-2 w-2 rounded-full bg-emerald-500" />
+                              {m.active_umpire.display_name}
+                            </span>
+                          ) : m.status === 'Called' ? (
+                            <span className="inline-flex items-center gap-1.5 font-semibold text-amber-700">
+                              <span className="h-2 w-2 rounded-full bg-amber-500 animate-pulse" />
+                              Waiting for accept…
+                            </span>
+                          ) : (
+                            <span className="font-medium text-[#565A70]">Not yet on court</span>
+                          )}
+                        </div>
 
                         <div className="flex items-center gap-2">
                           <button
@@ -1016,6 +988,7 @@ export const MatchControlTab: React.FC = () => {
                         : m.status === 'In Progress'
                           ? '0–0'
                           : '—';
+                    const rowTimer = getMatchTimerInfo(m);
                     return (
                       <tr key={m.id}>
                         <td className="py-2 px-3 font-mono-num font-semibold">#{m.match_number}</td>
@@ -1049,6 +1022,12 @@ export const MatchControlTab: React.FC = () => {
                                 LIVE
                               </span>
                             )}
+                            {rowTimer && (
+                              <span className="inline-flex items-center gap-1 rounded bg-[#F8FDF9] border border-[#CBE9D3] px-1.5 py-0.5 text-[10px] font-semibold text-[#272838]">
+                                <Clock className="h-2.5 w-2.5 text-[#127475]" />
+                                {rowTimer.label}
+                              </span>
+                            )}
                           </div>
                         </td>
                         <td className="py-2.5 px-3">
@@ -1068,15 +1047,20 @@ export const MatchControlTab: React.FC = () => {
                             ))}
                           </select>
                         </td>
-                        <td className="py-2.5 px-3 min-w-[175px]">
-                          <UmpireSelectDropdown
-                            umpires={umpires}
-                            matches={matches}
-                            courts={courts}
-                            currentMatch={m}
-                            disabled={assigningMatchId === m.id}
-                            onAssign={(uid) => handleAssignUmpire(m, uid)}
-                          />
+                        <td className="py-2.5 px-3 whitespace-nowrap">
+                          {m.active_umpire ? (
+                            <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-50 border border-emerald-200 px-2.5 py-1 text-[11px] font-semibold text-emerald-800">
+                              <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
+                              {m.active_umpire.display_name}
+                            </span>
+                          ) : m.status === 'Called' ? (
+                            <span className="inline-flex items-center gap-1.5 rounded-full bg-amber-50 border border-amber-200 px-2.5 py-1 text-[11px] font-semibold text-amber-800">
+                              <span className="h-1.5 w-1.5 rounded-full bg-amber-500 animate-pulse" />
+                              Waiting accept…
+                            </span>
+                          ) : (
+                            <span className="text-[11px] text-[#565A70]">No umpire yet</span>
+                          )}
                         </td>
                         <td className="py-2.5 px-3">
                           <select

@@ -1,4 +1,5 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { clearOfflineScoreQueueForMatches } from '../lib/resetMatchProgress';
 import { isSupabaseConfigured, supabase } from '../lib/supabase';
 import {
   calculatePoolStandings,
@@ -109,6 +110,7 @@ interface TournamentContextValue {
   realtimeConnected: boolean;
   offlineQueueCount: number;
   latestCallAlert: LiveCallAlertPayload | null;
+  resetSequence: number;
   loadingTournamentData: boolean;
   loadTournaments: () => Promise<void>;
   loadTournamentBySlug: (slug: string) => Promise<void>;
@@ -177,6 +179,7 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
 
   const [realtimeConnected, setRealtimeConnected] = useState(false);
   const [latestCallAlert, setLatestCallAlert] = useState<LiveCallAlertPayload | null>(null);
+  const [resetSequence, setResetSequence] = useState(0);
   const [offlineQueueCount, setOfflineQueueCount] = useState<number>(() => {
     try {
       const raw = localStorage.getItem(OFFLINE_QUEUE_KEY);
@@ -723,9 +726,43 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     }
   }, []);
 
+  const applyLocalTournamentReset = useCallback(
+    (tid?: string | null) => {
+      recentPatchesRef.current.clear();
+      if (tid) {
+        clearOfflineScoreQueueForMatches(tid);
+      }
+      setLatestCallAlert(null);
+      syncOfflineQueueCount();
+      setMatchGames([]);
+      setPlayerCalls([]);
+      setMatchUmpires([]);
+      setScoreVerifications([]);
+      setMatchChallenges([]);
+      setAwards([]);
+      setRawMatches((prev) =>
+        prev.map((m) => ({
+          ...m,
+          status: 'Upcoming',
+          actual_start_at: null,
+          actual_end_at: null,
+          court_released_at: null,
+          winner_entry_id: null,
+        }))
+      );
+      setUmpires((prev) =>
+        prev.map((u) => ({
+          ...u,
+          status: 'Available',
+        }))
+      );
+      setResetSequence((s) => s + 1);
+    },
+    [syncOfflineQueueCount]
+  );
+
   const notifyTournamentReset = useCallback(() => {
-    setLatestCallAlert(null);
-    syncOfflineQueueCount();
+    applyLocalTournamentReset(activeTournament?.id);
     const ch = realtimeChannelRef.current as
       | { send?: (msg: { type: 'broadcast'; event: string; payload: unknown }) => Promise<unknown> | void }
       | null;
@@ -741,7 +778,7 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     } catch {
       // ignore BroadcastChannel errors in unsupported contexts
     }
-  }, [syncOfflineQueueCount]);
+  }, [activeTournament?.id, applyLocalTournamentReset]);
 
   const scheduleRealtimeRefresh = useCallback(() => {
     if (realtimeRefreshTimerRef.current !== null) {
@@ -774,8 +811,7 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
             | null;
           if (!msg || typeof msg !== 'object') return;
           if ('kind' in msg && msg.kind === 'reset') {
-            setLatestCallAlert(null);
-            syncOfflineQueueCount();
+            applyLocalTournamentReset(tid);
             scheduleRealtimeRefresh();
           } else if ('kind' in msg && msg.kind === 'call' && msg.data) {
             applyLiveCallAlert(msg.data as LiveCallAlertPayload);
@@ -808,8 +844,7 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         }
       })
       .on('broadcast', { event: 'tournament_reset' }, () => {
-        setLatestCallAlert(null);
-        syncOfflineQueueCount();
+        applyLocalTournamentReset(tid);
         scheduleRealtimeRefresh();
       })
       .on(
@@ -1204,6 +1239,7 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         realtimeConnected,
         offlineQueueCount,
         latestCallAlert,
+        resetSequence,
         loadingTournamentData,
         loadTournaments,
         loadTournamentBySlug,

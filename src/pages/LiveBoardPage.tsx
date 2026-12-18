@@ -24,6 +24,7 @@ export const LiveBoardPage: React.FC<LiveBoardPageProps> = ({ slug }) => {
     playerCalls,
     realtimeConnected,
     latestCallAlert,
+    resetSequence,
     loadTournamentBySlug,
   } = useTournament();
 
@@ -64,6 +65,12 @@ export const LiveBoardPage: React.FC<LiveBoardPageProps> = ({ slug }) => {
     if (!latestCallAlert) return;
     enqueueCallBanner(latestCallAlert);
   }, [latestCallAlert]);
+
+  useEffect(() => {
+    if (resetSequence === 0) return;
+    seenCallKeysRef.current.clear();
+    setCallQueue([]);
+  }, [resetSequence]);
 
   useEffect(() => {
     const matchMap = new Map(matches.map((m) => [m.id, m]));

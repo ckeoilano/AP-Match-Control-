@@ -70,8 +70,7 @@ export async function releaseIdleUmpires(
     const { error } = await supabase
       .from('umpires')
       .update({ status: 'Available' })
-      .eq('tournament_id', tournamentId)
-      .eq('status', 'Assigned');
+      .eq('tournament_id', tournamentId);
     return error?.message ?? null;
   }
 

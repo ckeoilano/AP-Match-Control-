@@ -1,13 +1,18 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  Bell,
+  Check,
   CheckCircle2,
+  Clock,
   DoorOpen,
+  Edit2,
   Gavel,
   Lock,
   RotateCcw,
   Wifi,
   WifiOff,
+  X,
 } from 'lucide-react';
 import { DatabaseSetupNotice } from '../components/DatabaseSetupNotice';
 import { Navbar } from '../components/Navbar';
@@ -31,6 +36,17 @@ interface UmpireScoringPageProps {
   umpireId?: string;
 }
 
+function formatElapsedMs(ms: number): string {
+  const totalSecs = Math.max(0, Math.floor(ms / 1000));
+  const hrs = Math.floor(totalSecs / 3600);
+  const mins = Math.floor((totalSecs % 3600) / 60);
+  const secs = totalSecs % 60;
+  if (hrs > 0) {
+    return `${hrs}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  }
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
 export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
   slug,
   token,
@@ -49,6 +65,7 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
     scheduleItems,
     realtimeConnected,
     offlineQueueCount,
+    resetSequence,
     loadTournamentBySlug,
     refreshActiveTournament,
     publishLiveScorePatch,
@@ -68,12 +85,21 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
   const [resolutionNotes, setResolutionNotes] = useState<Record<string, string>>({});
   const [endingMatch, setEndingMatch] = useState(false);
   const [pendingSyncCount, setPendingSyncCount] = useState(0);
+  const [editingOwnName, setEditingOwnName] = useState(false);
+  const [ownNameDraft, setOwnNameDraft] = useState('');
+  const [savingOwnName, setSavingOwnName] = useState(false);
+  const [acceptingCallMatchId, setAcceptingCallMatchId] = useState<string | null>(null);
+  const [dismissedCallMatchIds, setDismissedCallMatchIds] = useState<string[]>([]);
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const [nextQueuedPrompt, setNextQueuedPrompt] = useState<{
     courtId: string;
     courtName: string;
     match: HydratedMatch;
   } | null>(null);
   const seqRef = useRef<number>(1);
+  const resetEpochRef = useRef<number>(0);
+  const prevResetSeqRef = useRef<number>(resetSequence);
+  const openedMatchHadProgressRef = useRef<boolean>(false);
   const writeQueueRef = useRef<Promise<void>>(Promise.resolve());
   const manualCourtBrowseRef = useRef<boolean>(false);
   const lastLocalTapRef = useRef<{ matchId: string; gameNumber: number; at: number } | null>(null);
@@ -200,7 +226,29 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
   }, [activeMatch, activeGameNumber]);
 
   useEffect(() => {
+    if (resetSequence === prevResetSeqRef.current) return;
+    prevResetSeqRef.current = resetSequence;
+    resetEpochRef.current += 1;
+    openedMatchHadProgressRef.current = false;
+    manualCourtBrowseRef.current = false;
+    lastLocalTapRef.current = null;
+    liveGameRef.current = null;
+    seqRef.current = 1;
+    setSeqCounter(1);
+    setActiveGameNumber(1);
+    setActiveMatchId('');
+    setSelectedCourtId('');
+    setNextQueuedPrompt(null);
+    setDismissedCallMatchIds([]);
+    setAcceptingCallMatchId(null);
+    setEndingMatch(false);
+    setResolutionNotes({});
+    setStatusFeedback('Tournament progress was reset to zero. Ready for the next court call.');
+  }, [resetSequence]);
+
+  useEffect(() => {
     if (!activeMatch) {
+      openedMatchHadProgressRef.current = false;
       if (activeTournament && !loadingTournamentData && activeMatchId) {
         setActiveMatchId('');
         setActiveGameNumber(1);
@@ -210,18 +258,42 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
       }
       return;
     }
+
+    const matchCurrentlyHasProgress =
+      activeMatch.status !== 'Upcoming' ||
+      activeMatch.games.length > 0 ||
+      Boolean(activeMatch.active_umpire) ||
+      Boolean(activeMatch.active_call) ||
+      Boolean(activeMatch.actual_start_at);
+
+    if (matchCurrentlyHasProgress) {
+      openedMatchHadProgressRef.current = true;
+      return;
+    }
+
+    // Match returned to clean Upcoming 0-0 state (e.g. reset via DB refresh/polling)
     if (activeMatch.status === 'Upcoming' && activeMatch.games.length === 0) {
       setActiveGameNumber((prev) => (prev === 1 ? prev : 1));
       seqRef.current = 1;
       setSeqCounter((prev) => (prev === 1 ? prev : 1));
       setNextQueuedPrompt(null);
+      liveGameRef.current = null;
+      lastLocalTapRef.current = null;
+
       if (
-        activeMatchId &&
-        !activeMatch.court_id &&
-        !activeMatch.schedule_item &&
-        !activeMatch.active_umpire
+        openedMatchHadProgressRef.current ||
+        (activeMatchId &&
+          !activeMatch.court_id &&
+          !activeMatch.schedule_item &&
+          !activeMatch.active_umpire)
       ) {
+        resetEpochRef.current += 1;
+        openedMatchHadProgressRef.current = false;
+        manualCourtBrowseRef.current = false;
         setActiveMatchId('');
+        setSelectedCourtId('');
+        setDismissedCallMatchIds([]);
+        setStatusFeedback('Tournament progress was reset to zero. Ready for the next court call.');
       }
     }
   }, [activeMatch, activeMatchId, activeTournament, loadingTournamentData]);
@@ -277,6 +349,36 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
     [matches]
   );
 
+  const calledUnassignedMatches = useMemo(
+    () =>
+      matches
+        .filter(
+          (m) =>
+            m.status === 'Called' &&
+            !m.active_umpire &&
+            !dismissedCallMatchIds.includes(m.id)
+        )
+        .sort((a, b) => {
+          const ta = Date.parse(a.active_call?.called_at ?? a.updated_at ?? '') || 0;
+          const tb = Date.parse(b.active_call?.called_at ?? b.updated_at ?? '') || 0;
+          return tb - ta;
+        }),
+    [matches, dismissedCallMatchIds]
+  );
+
+  const hasTimerNeed =
+    Boolean(activeMatch && (activeMatch.status === 'In Progress' || activeMatch.status === 'Called')) ||
+    calledUnassignedMatches.length > 0;
+
+  useEffect(() => {
+    if (!hasTimerNeed) return;
+    setNowMs(Date.now());
+    const interval = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 1000);
+    return () => window.clearInterval(interval);
+  }, [hasTimerNeed]);
+
   const handleUmpireStatusChange = async (newStatus: UmpireStatus) => {
     if (!activeUmpire) return;
     const { error } = await supabase.from('umpires').update({ status: newStatus }).eq('id', activeUmpire.id);
@@ -285,6 +387,99 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
       return;
     }
     await refreshActiveTournament();
+  };
+
+  const handleSaveOwnName = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeUmpire) return;
+    const trimmed = ownNameDraft.trim();
+    if (!trimmed) return;
+    setSavingOwnName(true);
+    try {
+      const { error } = await supabase
+        .from('umpires')
+        .update({ display_name: trimmed })
+        .eq('id', activeUmpire.id);
+      if (error) {
+        setStatusFeedback(`Unable to update umpire name: ${error.message}`);
+        return;
+      }
+      setEditingOwnName(false);
+      setStatusFeedback(`Name updated to "${trimmed}".`);
+      await refreshActiveTournament();
+    } finally {
+      setSavingOwnName(false);
+    }
+  };
+
+  const handleAcceptCourtCall = async (match: HydratedMatch) => {
+    if (!activeTournament || !activeUmpire || acceptingCallMatchId) return;
+    setAcceptingCallMatchId(match.id);
+    setStatusFeedback(null);
+    try {
+      // Prevent two available umpires from double-claiming the same court call
+      const { data: existingRows } = await supabase
+        .from('match_umpires')
+        .select('id, umpire_id')
+        .eq('match_id', match.id)
+        .is('released_at', null);
+
+      const claimedByOther = (existingRows ?? []).find(
+        (r: { umpire_id?: string | null }) => r.umpire_id && r.umpire_id !== activeUmpire.id
+      );
+      if (claimedByOther) {
+        setStatusFeedback('This court call was already accepted by another umpire.');
+        await refreshActiveTournament();
+        return;
+      }
+
+      const effectiveCourtId =
+        match.court_id ||
+        match.schedule_item?.court_id ||
+        courts.find((c) => c.is_active)?.id ||
+        courts[0]?.id ||
+        '';
+      const nowIso = new Date().toISOString();
+
+      const alreadyMe = (existingRows ?? []).some(
+        (r: { umpire_id?: string | null }) => r.umpire_id === activeUmpire.id
+      );
+      if (!alreadyMe) {
+        const muPayload = {
+          tournament_id: activeTournament.id,
+          match_id: match.id,
+          umpire_id: activeUmpire.id,
+          court_id: effectiveCourtId,
+          assigned_at: nowIso,
+        };
+        const { error: muErr } = await supabase.from('match_umpires').insert(muPayload);
+        if (muErr && muErr.code === '42703') {
+          await supabase.from('match_umpires').insert({
+            match_id: match.id,
+            umpire_id: activeUmpire.id,
+            court_id: effectiveCourtId,
+            assigned_at: nowIso,
+          });
+        } else if (muErr) {
+          setStatusFeedback(`Unable to accept court call: ${muErr.message}`);
+          return;
+        }
+      }
+
+      await supabase.from('umpires').update({ status: 'Assigned' }).eq('id', activeUmpire.id);
+
+      manualCourtBrowseRef.current = false;
+      if (effectiveCourtId) setSelectedCourtId(effectiveCourtId);
+      setActiveMatchId(match.id);
+      const latestGameNum = match.games[match.games.length - 1]?.game_number ?? 1;
+      setActiveGameNumber(latestGameNum);
+      setStatusFeedback(
+        `Accepted Match #${match.match_number}. Tap Start Match when players are ready on court.`
+      );
+      await refreshActiveTournament();
+    } finally {
+      setAcceptingCallMatchId(null);
+    }
   };
 
   const persistMatchGameRow = async (params: {
@@ -658,10 +853,12 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
     const tournamentId = activeTournament.id;
     const matchId = activeMatch.id;
     const umpireId = activeUmpire?.id ?? null;
+    const tapEpoch = resetEpochRef.current;
 
     setPendingSyncCount((c) => c + 1);
     writeQueueRef.current = writeQueueRef.current
       .then(async () => {
+        if (resetEpochRef.current !== tapEpoch) return;
         let hadError = false;
         if (shouldPromoteToLive) {
           const { error: startErr } = await supabase
@@ -719,6 +916,27 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
       .finally(() => {
         setPendingSyncCount((c) => Math.max(0, c - 1));
       });
+  };
+
+  const handlePointForSide = (scoringSide: 'A' | 'B') => {
+    const gNum = currentGame?.game_number ?? activeGameNumber ?? 1;
+    const live = liveGameRef.current;
+    const useLive = Boolean(live && activeMatch && live.matchId === activeMatch.id && live.gameNumber === gNum);
+    const curServingSide = useLive && live ? live.servingSide : (currentGame?.serving_side ?? 'A');
+    const curServerNumber = useLive && live ? live.serverNumber : (currentGame?.server_number ?? 2);
+
+    // Pickleball rule:
+    // - Starting server begins at 0-0-2 (server_number = 2).
+    // - If the current serving side scores, serve stays with that side and server number.
+    // - If the receiving (other) side scores, possession switches to that side as Server 1.
+    const nextServerNumber: 1 | 2 = curServingSide === scoringSide ? curServerNumber : 1;
+    recordRallyAction(
+      'Point',
+      scoringSide === 'A' ? 1 : 0,
+      scoringSide === 'B' ? 1 : 0,
+      scoringSide,
+      nextServerNumber
+    );
   };
 
   const handleSideOut = () => {
@@ -1085,9 +1303,52 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
                 </span>
               </div>
               <div className="mt-1.5 flex flex-wrap items-center gap-2">
-                <span className="font-display text-xl font-semibold tracking-[-0.02em] text-white">
-                  {activeUmpire.display_name}
-                </span>
+                {editingOwnName ? (
+                  <form onSubmit={handleSaveOwnName} className="flex flex-wrap items-center gap-1.5">
+                    <input
+                      type="text"
+                      required
+                      autoFocus
+                      value={ownNameDraft}
+                      onChange={(e) => setOwnNameDraft(e.target.value)}
+                      placeholder="Your display name"
+                      className="h-8 w-44 rounded-[8px] bg-[#1B1C28] border border-[#E4FF1A]/60 px-2.5 text-sm font-semibold text-white"
+                    />
+                    <button
+                      type="submit"
+                      disabled={savingOwnName}
+                      className="inline-flex h-8 items-center gap-1 rounded-[8px] bg-[#E4FF1A] px-2.5 text-xs font-semibold text-[#272838] cursor-pointer disabled:opacity-60"
+                    >
+                      <Check className="h-3.5 w-3.5" />
+                      {savingOwnName ? 'Saving…' : 'Save'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setEditingOwnName(false)}
+                      className="inline-flex h-8 items-center rounded-[8px] border border-[#3B3C55] px-2 text-xs text-[#A9ABC2] hover:text-white cursor-pointer"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </form>
+                ) : (
+                  <>
+                    <span className="font-display text-xl font-semibold tracking-[-0.02em] text-white">
+                      {activeUmpire.display_name}
+                    </span>
+                    <button
+                      type="button"
+                      title="Edit your display name"
+                      onClick={() => {
+                        setOwnNameDraft(activeUmpire.display_name);
+                        setEditingOwnName(true);
+                      }}
+                      className="inline-flex h-7 items-center gap-1 rounded-full border border-[#3B3C55] bg-[#1B1C28] px-2.5 text-[11px] font-medium text-[#B1E4E3] hover:border-[#E4FF1A] hover:text-white cursor-pointer"
+                    >
+                      <Edit2 className="h-3 w-3" />
+                      Edit Name
+                    </button>
+                  </>
+                )}
                 {activeUmpire.is_head_umpire && (
                   <span className="rounded-full bg-[#E4FF1A] px-2.5 py-0.5 text-[11px] font-bold text-[#272838]">
                     Head Umpire
@@ -1165,6 +1426,86 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
           </div>
         )}
 
+        {(activeUmpire.status === 'Available' ||
+          (activeUmpire.status === 'Assigned' && !activeMatch)) &&
+          calledUnassignedMatches.length > 0 && (
+            <section className="rounded-[22px] bg-[#272838] p-4 sm:p-5 border-2 border-[#E4FF1A] space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <span className="inline-flex h-8 w-8 items-center justify-center rounded-full bg-[#E4FF1A] text-[#272838]">
+                    <Bell className="h-4 w-4 animate-bounce" />
+                  </span>
+                  <div>
+                    <div className="label-caps text-[#E4FF1A]">Incoming Court Call</div>
+                    <p className="text-xs text-[#B1E4E3]">
+                      Match Control called players for the court below. Accept to officiate.
+                    </p>
+                  </div>
+                </div>
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                {calledUnassignedMatches.map((cm) => {
+                  const cmCourtId = cm.court_id || cm.schedule_item?.court_id;
+                  const cmCourt = courts.find((c) => c.id === cmCourtId);
+                  const callMs = cm.active_call?.called_at
+                    ? Date.parse(cm.active_call.called_at)
+                    : NaN;
+                  const waitLabel = Number.isFinite(callMs)
+                    ? formatElapsedMs(nowMs - callMs)
+                    : '00:00';
+                  return (
+                    <div
+                      key={cm.id}
+                      className="rounded-[16px] bg-[#1B1C28] border border-[#3B3C55] p-3.5 space-y-2.5"
+                    >
+                      <div className="flex items-center justify-between gap-2 text-xs">
+                        <span className="font-bold text-[#E4FF1A]">
+                          {cmCourt?.name ?? 'Court'} · Match #{cm.match_number}
+                        </span>
+                        <span className="inline-flex items-center gap-1 rounded-full bg-[#272838] px-2 py-0.5 text-[10.5px] font-mono-num text-[#B1E4E3]">
+                          <Clock className="h-3 w-3 text-[#E4FF1A]" />
+                          Called {waitLabel} ago
+                        </span>
+                      </div>
+                      <div className="text-[11px] font-semibold text-[#B1E4E3]">
+                        {cm.event?.label}
+                      </div>
+                      <MatchupCard
+                        match={cm}
+                        poolLookup={poolLookup}
+                        matchLookup={matchLookup}
+                        variant="dark"
+                      />
+                      <div className="flex items-center gap-2 pt-1">
+                        <button
+                          type="button"
+                          disabled={acceptingCallMatchId === cm.id}
+                          onClick={() => handleAcceptCourtCall(cm)}
+                          className="flex-1 h-10 rounded-full bg-[#E4FF1A] px-4 text-xs font-bold text-[#272838] hover:brightness-95 cursor-pointer disabled:opacity-60"
+                        >
+                          {acceptingCallMatchId === cm.id
+                            ? 'Accepting…'
+                            : 'Accept Court Call'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setDismissedCallMatchIds((prev) =>
+                              prev.includes(cm.id) ? prev : [...prev, cm.id]
+                            )
+                          }
+                          className="h-10 rounded-full border border-[#3B3C55] px-3 text-xs font-medium text-[#A9ABC2] hover:text-white cursor-pointer"
+                        >
+                          Dismiss
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </section>
+          )}
+
         {!activeMatch ? (
           <section className="space-y-4">
             <h2 className="font-display text-3xl md:text-4xl font-semibold tracking-[-0.04em]">
@@ -1178,11 +1519,21 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
                   const nextMatch = getCourtMatchQueue(court.id, matches).spotlightMatch;
                   const isAssignedToMe =
                     Boolean(nextMatch && activeUmpire && nextMatch.active_umpire?.id === activeUmpire.id);
+                  const otherUmpireOnCourt =
+                    nextMatch?.active_umpire && nextMatch.active_umpire.id !== activeUmpire.id
+                      ? nextMatch.active_umpire.display_name
+                      : null;
+                  const isWaitingAccept =
+                    Boolean(nextMatch && nextMatch.status === 'Called' && !nextMatch.active_umpire);
                   return (
                     <div
                       key={court.id}
                       className={`rounded-[20px] bg-[#272838] p-4 border flex flex-col justify-between gap-3.5 ${
-                        isAssignedToMe ? 'border-[#E4FF1A] ring-1 ring-[#E4FF1A]/40' : 'border-[#3B3C55]'
+                        isAssignedToMe
+                          ? 'border-[#E4FF1A] ring-1 ring-[#E4FF1A]/40'
+                          : isWaitingAccept
+                            ? 'border-amber-400/70'
+                            : 'border-[#3B3C55]'
                       }`}
                     >
                       <div>
@@ -1194,6 +1545,11 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
                             {isAssignedToMe && (
                               <span className="rounded-full bg-[#E4FF1A] px-2 py-0.5 text-[10px] font-bold text-[#272838]">
                                 Assigned to You
+                              </span>
+                            )}
+                            {otherUmpireOnCourt && (
+                              <span className="rounded-full bg-emerald-500/20 border border-emerald-400/40 px-2 py-0.5 text-[10px] font-semibold text-emerald-200">
+                                On Court: {otherUmpireOnCourt}
                               </span>
                             )}
                             <span className="label-caps text-[#B1E4E3]">
@@ -1230,16 +1586,27 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
                       </div>
                       <button
                         type="button"
-                        onClick={() => handleEnterCourt(court.id, nextMatch ?? undefined)}
-                        className="h-10 w-full rounded-full bg-[#E4FF1A] text-xs font-semibold text-[#272838] cursor-pointer"
+                        disabled={Boolean(otherUmpireOnCourt) || acceptingCallMatchId === nextMatch?.id}
+                        onClick={() =>
+                          isWaitingAccept && nextMatch
+                            ? handleAcceptCourtCall(nextMatch)
+                            : handleEnterCourt(court.id, nextMatch ?? undefined)
+                        }
+                        className="h-10 w-full rounded-full bg-[#E4FF1A] text-xs font-semibold text-[#272838] cursor-pointer disabled:opacity-50"
                       >
-                        {nextMatch
-                          ? nextMatch.status === 'In Progress'
-                            ? 'Resume Live Match'
-                            : nextMatch.status === 'Called'
-                              ? 'Open Match Scoring'
-                              : 'Enter Court & Call Players'
-                          : 'Claim Court'}
+                        {otherUmpireOnCourt
+                          ? `Umpire On Court (${otherUmpireOnCourt})`
+                          : nextMatch
+                            ? nextMatch.status === 'In Progress'
+                              ? 'Resume Live Match'
+                              : isWaitingAccept
+                                ? acceptingCallMatchId === nextMatch.id
+                                  ? 'Accepting…'
+                                  : 'Accept Court Call'
+                                : nextMatch.status === 'Called'
+                                  ? 'Open Match Scoring'
+                                  : 'Enter Court & Call Players'
+                            : 'Claim Court'}
                       </button>
                     </div>
                   );
@@ -1265,7 +1632,45 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
                   })()}
                 </div>
               </div>
-              <div className="flex flex-wrap gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                {(() => {
+                  const startMs = activeMatch.actual_start_at
+                    ? Date.parse(activeMatch.actual_start_at)
+                    : NaN;
+                  const endMs = activeMatch.actual_end_at
+                    ? Date.parse(activeMatch.actual_end_at)
+                    : NaN;
+                  const callMs = activeMatch.active_call?.called_at
+                    ? Date.parse(activeMatch.active_call.called_at)
+                    : NaN;
+
+                  let timerText = '00:00';
+                  let timerPrefix = 'READY';
+                  if (activeMatch.status === 'In Progress' && Number.isFinite(startMs)) {
+                    timerText = formatElapsedMs(nowMs - startMs);
+                    timerPrefix = 'MATCH TIME';
+                  } else if (
+                    activeMatch.status === 'Completed' &&
+                    Number.isFinite(startMs) &&
+                    Number.isFinite(endMs)
+                  ) {
+                    timerText = formatElapsedMs(endMs - startMs);
+                    timerPrefix = 'DURATION';
+                  } else if (activeMatch.status === 'Called' && Number.isFinite(callMs)) {
+                    timerText = formatElapsedMs(nowMs - callMs);
+                    timerPrefix = 'WAIT';
+                  }
+
+                  return (
+                    <span className="inline-flex h-10 items-center gap-2 rounded-full bg-[#1B1C28] border border-[#3B3C55] px-4 text-xs font-mono-num font-bold text-[#E4FF1A]">
+                      <Clock className="h-3.5 w-3.5 text-[#B1E4E3]" />
+                      <span className="text-[10px] tracking-wider text-[#B1E4E3]">
+                        {timerPrefix}
+                      </span>
+                      <span>{timerText}</span>
+                    </span>
+                  );
+                })()}
                 {activeMatch.status !== 'In Progress' && (
                   <button
                     type="button"
@@ -1302,6 +1707,31 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
               </div>
             </div>
 
+            {(() => {
+              const sSide = currentGame?.serving_side ?? 'A';
+              const sNum = currentGame?.server_number ?? 2;
+              const sA = currentGame?.score_a ?? 0;
+              const sB = currentGame?.score_b ?? 0;
+              const callA = sSide === 'A' ? sA : sB;
+              const callB = sSide === 'A' ? sB : sA;
+              return (
+                <div className="rounded-[14px] bg-[#1B1C28] border border-[#3B3C55] px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div className="flex items-center gap-2.5">
+                    <span className="label-caps text-[#B1E4E3]">Pickleball Call</span>
+                    <span className="font-mono-num text-base font-bold text-[#E4FF1A]">
+                      {callA} – {callB} – {sNum}
+                    </span>
+                  </div>
+                  <div className="text-[#B1E4E3] font-medium">
+                    Serving:{' '}
+                    <span className="font-bold text-white">
+                      Side {sSide} · Server {sNum}
+                    </span>
+                  </div>
+                </div>
+              );
+            })()}
+
             {bestOf > 1 && activeMatch.games.length > 0 && (
               <div className="flex flex-wrap items-center gap-1.5">
                 {activeMatch.games.map((g) => {
@@ -1325,12 +1755,18 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
             )}
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
-              <div className="rounded-[18px] bg-[#1B1C28] p-4 border border-[#3B3C55] space-y-3">
+              <div
+                className={`rounded-[18px] bg-[#1B1C28] p-4 border space-y-3 ${
+                  (currentGame?.serving_side ?? 'A') === 'A'
+                    ? 'border-[#E4FF1A]/70'
+                    : 'border-[#3B3C55]'
+                }`}
+              >
                 <div className="flex items-center justify-between">
                   <span className="label-caps text-[#B1E4E3]">Side A</span>
-                  {currentGame?.serving_side === 'A' && (
+                  {(currentGame?.serving_side ?? 'A') === 'A' && (
                     <span className="label-caps text-[#E4FF1A]">
-                      Serving ({currentGame.server_number})
+                      Serving (Server {currentGame?.server_number ?? 2})
                     </span>
                   )}
                 </div>
@@ -1348,9 +1784,7 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
                 <div className="grid grid-cols-3 gap-2">
                   <button
                     type="button"
-                    onClick={() =>
-                      recordRallyAction('Point', 1, 0, 'A', currentGame?.server_number ?? 1)
-                    }
+                    onClick={() => handlePointForSide('A')}
                     className="col-span-2 h-13 rounded-full bg-[#E4FF1A] text-base font-semibold text-[#272838] cursor-pointer"
                   >
                     +1 Point
@@ -1365,12 +1799,18 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
                 </div>
               </div>
 
-              <div className="rounded-[18px] bg-[#1B1C28] p-4 border border-[#3B3C55] space-y-3">
+              <div
+                className={`rounded-[18px] bg-[#1B1C28] p-4 border space-y-3 ${
+                  currentGame?.serving_side === 'B'
+                    ? 'border-[#E4FF1A]/70'
+                    : 'border-[#3B3C55]'
+                }`}
+              >
                 <div className="flex items-center justify-between">
                   <span className="label-caps text-[#B1E4E3]">Side B</span>
                   {currentGame?.serving_side === 'B' && (
                     <span className="label-caps text-[#E4FF1A]">
-                      Serving ({currentGame.server_number})
+                      Serving (Server {currentGame.server_number})
                     </span>
                   )}
                 </div>
@@ -1388,9 +1828,7 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
                 <div className="grid grid-cols-3 gap-2">
                   <button
                     type="button"
-                    onClick={() =>
-                      recordRallyAction('Point', 0, 1, 'B', currentGame?.server_number ?? 1)
-                    }
+                    onClick={() => handlePointForSide('B')}
                     className="col-span-2 h-14 rounded-full bg-[#127475] text-base font-semibold text-white cursor-pointer"
                   >
                     +1 Point

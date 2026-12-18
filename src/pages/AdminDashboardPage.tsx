@@ -12,6 +12,7 @@ import {
   Mail,
   Plus,
   RefreshCw,
+  RotateCcw,
   Settings,
   ShieldCheck,
   Shuffle,
@@ -30,6 +31,7 @@ import { TournamentSetupTab } from '../components/admin/TournamentSetupTab';
 import { useAuth } from '../contexts/AuthContext';
 import { useTournament } from '../contexts/TournamentContext';
 import { copyTextToClipboard, getRecommendedShareOrigin, sha256Hex } from '../lib/clipboard';
+import { hasMatchProgress, resetTournamentMatchProgress } from '../lib/resetMatchProgress';
 import { navigate, tournamentBasePath } from '../lib/routing';
 import { supabase } from '../lib/supabase';
 import { buildUmpirePersonalUrl } from '../lib/umpireLinks';
@@ -65,6 +67,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ slug, in
     loadTournaments,
     loadTournamentBySlug,
     refreshActiveTournament,
+    notifyTournamentReset,
     logActivity,
   } = useTournament();
 
@@ -105,6 +108,9 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ slug, in
   const [newTEnd, setNewTEnd] = useState(() => new Date().toISOString().slice(0, 10));
   const [createErr, setCreateErr] = useState<string | null>(null);
   const [copiedSql, setCopiedSql] = useState(false);
+  const [confirmResetProgress, setConfirmResetProgress] = useState(false);
+  const [resettingProgress, setResettingProgress] = useState(false);
+  const [resetError, setResetError] = useState<string | null>(null);
 
   const accessibleTournaments = isSuperAdmin ? tournaments : [];
 
@@ -118,6 +124,8 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ slug, in
   }, [isSuperAdmin, slug, activeTournament, accessibleTournaments, loadTournamentBySlug]);
 
   useEffect(() => {
+    setConfirmResetProgress(false);
+    setResetError(null);
     if (!activeTournament) {
       setHandlerRawToken(null);
       return;
@@ -533,6 +541,40 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ slug, in
     }
   };
 
+  const matchesWithProgressCount = matches.reduce(
+    (sum, m) => sum + (hasMatchProgress(m) ? 1 : 0),
+    0
+  );
+
+  const handleSuperAdminResetProgress = async () => {
+    if (!activeTournament) return;
+    setResettingProgress(true);
+    setResetError(null);
+    try {
+      const res = await resetTournamentMatchProgress({
+        tournamentId: activeTournament.id,
+        clearCourtAssignment: false,
+        resetEventsStatus: true,
+      });
+      notifyTournamentReset();
+      if (res.error) {
+        setResetError(`Could not reset all match progress: ${res.error}`);
+      } else {
+        setConfirmResetProgress(false);
+        await logActivity({
+          tournamentId: activeTournament.id,
+          actorUserId: profile?.id,
+          action: 'SUPER_ADMIN_RESET_MATCH_PROGRESS',
+          entityType: 'matches',
+          newData: { resetMatches: res.resetMatchCount },
+        });
+      }
+      await refreshActiveTournament();
+    } finally {
+      setResettingProgress(false);
+    }
+  };
+
   return (
     <div className="min-h-screen bg-[#FFFFFF] text-[#272838]">
       <Navbar tournament={activeTournament} activeSection="admin" />
@@ -578,6 +620,40 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ slug, in
 
           {activeTournament && (
             <div className="flex flex-wrap items-center gap-1.5 text-xs">
+              {matchesWithProgressCount > 0 &&
+                (confirmResetProgress ? (
+                  <div className="inline-flex items-center gap-1.5 rounded-[9px] border border-rose-400/50 bg-[#1B1C28] px-2.5 py-1">
+                    <span className="font-semibold text-rose-200">
+                      Reset {matchesWithProgressCount} match
+                      {matchesWithProgressCount === 1 ? '' : 'es'}?
+                    </span>
+                    <button
+                      type="button"
+                      disabled={resettingProgress}
+                      onClick={handleSuperAdminResetProgress}
+                      className="h-6 rounded-[6px] bg-rose-500 px-2 font-semibold text-white hover:bg-rose-600 cursor-pointer disabled:opacity-50"
+                    >
+                      {resettingProgress ? 'Resetting…' : 'Confirm'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={resettingProgress}
+                      onClick={() => setConfirmResetProgress(false)}
+                      className="h-6 rounded-[6px] border border-[#3B3C55] px-2 font-semibold text-[#A9ABC2] hover:text-white cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmResetProgress(true)}
+                    className="inline-flex h-8 items-center gap-1.5 rounded-[9px] border border-rose-400/50 bg-rose-500/15 px-3 font-semibold text-rose-200 hover:bg-rose-500/25 cursor-pointer"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" />
+                    Reset Progress ({matchesWithProgressCount})
+                  </button>
+                ))}
               <button
                 type="button"
                 onClick={() => setShowLinksModal(true)}
@@ -631,6 +707,18 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ slug, in
             </button>
           )}
         </div>
+        {resetError && (
+          <div className="mt-2 rounded-[12px] border border-red-200 bg-red-50 px-3.5 py-2 text-xs font-medium text-red-700 flex items-center justify-between">
+            <span>{resetError}</span>
+            <button
+              type="button"
+              onClick={() => setResetError(null)}
+              className="underline font-semibold cursor-pointer"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
       </div>
 
       {/* Live Operational KPI Bento Row */}
