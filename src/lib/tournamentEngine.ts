@@ -64,7 +64,8 @@ export function resolveDefaultPoolRrLegs(poolSizes: number[]): Array<1 | 2> {
  * Automatically chooses pool splits & playoff format based on entry count:
  * - 2 entries: 1 pool, Best-of-5 Championship Final
  * - 3 entries: 1 pool, Single RR + Top 2 Gold Final
- * - 4-5 entries: 1 pool, Single RR + Top 4 Semifinals (1v4, 2v3) + Gold & Bronze
+ * - 4 entries: 1 pool, Single RR + Top 4 Semifinals (1v4, 2v3) + Gold & Bronze
+ * - 5 entries: 1 pool, Single RR + Top 4 Direct Finals (#1 vs #2 Gold, #3 vs #4 Bronze)
  * - 6 entries: 1 pool, Single RR + Top 2 Gold Final + 3rd vs 4th Bronze
  * - 7 entries: 2 pools (4 Single RR & 3 Double RR) + Top 2 per pool Crossover Semifinals
  * - 8-14 entries (incl. 9 -> 5 & 4): 2 pools (both Single RR) + Top 2 per pool Crossover Semifinals
@@ -88,11 +89,18 @@ export function computeAutoPoolPlan(entryCount: number): AutoPoolPlanSummary {
       description: '1 pool of 3 · Single RR · Top 2 to Gold Final',
     };
   }
-  if (entryCount <= 5) {
+  if (entryCount === 4) {
     return {
       poolCount: 1,
       qualifiersPerPool: 4,
-      description: `1 pool of ${entryCount} · Single RR · Top 4 Semifinals (1v4, 2v3) + Gold & Bronze`,
+      description: '1 pool of 4 · Single RR · Top 4 Semifinals (1v4, 2v3) + Gold & Bronze',
+    };
+  }
+  if (entryCount === 5) {
+    return {
+      poolCount: 1,
+      qualifiersPerPool: 4,
+      description: '1 pool of 5 · Single RR · Top 4 Direct Finals (#1 vs #2 Gold · #3 vs #4 Bronze)',
     };
   }
   if (entryCount === 6) {
@@ -267,8 +275,8 @@ export function buildDrawMatches(
       : pools.length * Math.max(1, qualifiersPerPool || 2);
   const totalQualifiers = Math.min(totalEntriesAcrossPools, rawQualifiers);
 
-  if (pools.length === 1 && totalEntriesAcrossPools >= 6) {
-    // 6+ entries in a single pool: Top 2 -> Gold Final, 3rd vs 4th -> Bronze Medal Match
+  if (pools.length === 1 && totalEntriesAcrossPools >= 5) {
+    // 5+ entries in a single pool: Top 4 direct to Finals (#1 vs #2 Gold Final, #3 vs #4 Bronze Medal Match)
     if (hasBronzeMatch) {
       specs.push({
         tempId: 'bronze-1',
@@ -290,7 +298,7 @@ export function buildDrawMatches(
       sideB: { sourceType: 'Pool Rank', sourcePoolIndex: 0, sourceRank: 2 },
     });
   } else if (pools.length === 1 && totalQualifiers >= 4) {
-    // 4-5 entries in a single pool: 1v4 and 2v3 Semifinals -> Gold (W vs W) & Bronze (L vs L)
+    // 4 entries in a single pool: 1v4 and 2v3 Semifinals -> Gold (W vs W) & Bronze (L vs L)
     const sf1Id = `sf-1`;
     const sf2Id = `sf-2`;
     specs.push({
