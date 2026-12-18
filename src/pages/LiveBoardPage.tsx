@@ -169,8 +169,8 @@ export const LiveBoardPage: React.FC<LiveBoardPageProps> = ({ slug }) => {
         return {
           court,
           courtNumberLabel: formatCourtNumber(court.name, idx),
-          liveMatch: queue.spotlightMatch,
-          nextMatch: queue.nextQueuedMatch,
+          liveMatch: queue.activeMatch,
+          nextMatch: queue.queuedMatches[0] ?? null,
         };
       });
   }, [courts, matches]);
@@ -337,9 +337,11 @@ export const LiveBoardPage: React.FC<LiveBoardPageProps> = ({ slug }) => {
                 ? 'LIVE'
                 : isCourtCalled
                   ? 'CALLED'
-                  : liveMatch
-                    ? 'NEXT'
-                    : 'OPEN';
+                  : liveMatch?.status === 'Disputed'
+                    ? 'DISPUTED'
+                    : liveMatch
+                      ? 'SIGNING'
+                      : 'OPEN';
 
               const nextSideA = nextMatch
                 ? resolveMatchSide(nextMatch.participantA, poolMap, matchMap)
