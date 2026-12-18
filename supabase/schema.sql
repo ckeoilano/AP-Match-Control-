@@ -158,6 +158,7 @@ END $$;
 -- 7. Enable Supabase Realtime publication & full replica identity for live operational tables
 ALTER TABLE public.matches REPLICA IDENTITY FULL;
 ALTER TABLE public.match_games REPLICA IDENTITY FULL;
+ALTER TABLE public.umpires REPLICA IDENTITY FULL;
 
 DO $$
 DECLARE

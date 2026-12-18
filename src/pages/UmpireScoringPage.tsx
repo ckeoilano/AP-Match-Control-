@@ -69,6 +69,7 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
     loadTournamentBySlug,
     refreshActiveTournament,
     publishLiveScorePatch,
+    publishUmpirePatch,
     publishCallAlert,
     enqueueOrSendScoreEvent,
     flushOfflineQueue,
@@ -381,9 +382,23 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
 
   const handleUmpireStatusChange = async (newStatus: UmpireStatus) => {
     if (!activeUmpire) return;
-    const { error } = await supabase.from('umpires').update({ status: newStatus }).eq('id', activeUmpire.id);
+    publishUmpirePatch({ umpireId: activeUmpire.id, status: newStatus });
+    const { data, error } = await supabase
+      .from('umpires')
+      .update({ status: newStatus })
+      .eq('id', activeUmpire.id)
+      .select('id, status')
+      .maybeSingle();
     if (error) {
       setStatusFeedback(`Sync error updating status: ${error.message}`);
+      await refreshActiveTournament();
+      return;
+    }
+    if (!data) {
+      setStatusFeedback(
+        'Database permission prevented updating status. Re-run the latest Supabase schema SQL.'
+      );
+      await refreshActiveTournament();
       return;
     }
     await refreshActiveTournament();
@@ -396,16 +411,25 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
     if (!trimmed) return;
     setSavingOwnName(true);
     try {
-      const { error } = await supabase
+      const { data, error } = await supabase
         .from('umpires')
         .update({ display_name: trimmed })
-        .eq('id', activeUmpire.id);
+        .eq('id', activeUmpire.id)
+        .select('id, display_name')
+        .maybeSingle();
       if (error) {
         setStatusFeedback(`Unable to update umpire name: ${error.message}`);
         return;
       }
+      if (!data) {
+        setStatusFeedback(
+          'Could not save name change due to database permissions. Re-run schema.sql in Supabase to enable public umpire profile updates.'
+        );
+        return;
+      }
+      publishUmpirePatch({ umpireId: activeUmpire.id, displayName: data.display_name || trimmed });
       setEditingOwnName(false);
-      setStatusFeedback(`Name updated to "${trimmed}".`);
+      setStatusFeedback(`Name updated to "${data.display_name || trimmed}".`);
       await refreshActiveTournament();
     } finally {
       setSavingOwnName(false);
@@ -466,6 +490,7 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
         }
       }
 
+      publishUmpirePatch({ umpireId: activeUmpire.id, status: 'Assigned' });
       await supabase.from('umpires').update({ status: 'Assigned' }).eq('id', activeUmpire.id);
 
       manualCourtBrowseRef.current = false;
@@ -542,6 +567,7 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
     setStatusFeedback(null);
 
     if (activeUmpire) {
+      publishUmpirePatch({ umpireId: activeUmpire.id, status: 'Assigned' });
       await supabase.from('umpires').update({ status: 'Assigned' }).eq('id', activeUmpire.id);
     }
 
@@ -1141,6 +1167,7 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
         .update({ released_at: nowIso })
         .eq('match_id', activeMatch.id)
         .eq('umpire_id', activeUmpire.id);
+      publishUmpirePatch({ umpireId: activeUmpire.id, status: 'Available' });
       await supabase.from('umpires').update({ status: 'Available' }).eq('id', activeUmpire.id);
     }
 
