@@ -10,29 +10,39 @@ import {
   AlertTriangle,
   Award,
   CalendarPlus,
+  Check,
   CheckCircle2,
   ChevronDown,
   Clock,
+  Copy,
   Download,
   Edit3,
   GripHorizontal,
+  History,
   ListOrdered,
   Lock,
   Printer,
   RotateCcw,
+  Save,
+  ShieldCheck,
   SlidersHorizontal,
   Sparkles,
   Trash2,
+  Undo2,
+  Unlock,
   X,
 } from 'lucide-react';
 import { useAuth } from '../../contexts/AuthContext';
 import { useTournament } from '../../contexts/TournamentContext';
 import {
+  DEFAULT_MAX_WAIT_MINUTES,
+  detectScheduleFlagDetails,
   detectScheduleFlags,
   evaluateBestOf5SeriesMatches,
   generateAutomatedSchedule,
   getConsecutiveBreakMs,
   getEventSurfaceColors,
+  isValidatedFlagOverride,
   parseTimeOnDate,
   readAwardingTimeConfig,
   readPrescheduleConfig,
@@ -40,12 +50,28 @@ import {
   saveAwardingTimeConfig,
   savePrescheduleConfig,
   saveScheduleConstraintConfig,
+  SCHEDULE_RULE_HIERARCHY,
   scheduleBlocksToAwardingSlots,
+  VALIDATED_OVERRIDE_REASON,
   type PrescheduleConfig,
 } from '../../lib/tournamentEngine';
+import { hasMatchProgress, resetTournamentMatchProgress } from '../../lib/resetMatchProgress';
 import { supabase } from '../../lib/supabase';
-import type { HydratedMatch, ScheduleBlock, ScheduleItem, TournamentSettings } from '../../types/database';
+import type {
+  HydratedMatch,
+  ScheduleBlock,
+  ScheduleItem,
+  ScheduleVersion,
+  TournamentSettings,
+} from '../../types/database';
 import { EntryPlayers, resolveMatchSide } from '../MatchupDisplay';
+import {
+  PlayoffScheduleBanner,
+  getPlayoffMilestoneLines,
+  getPlayoffStageMeta,
+  summarizeDayPlayoffs,
+} from '../PlayoffScheduleBanner';
+import { FlagValidationModal } from './FlagValidationModal';
 import { PrescheduleModal } from './PrescheduleModal';
 
 const PX_PER_MIN = 3.1;
@@ -143,6 +169,68 @@ interface DragPreviewState {
   flags: string[];
 }
 
+interface CardContextMenuState {
+  x: number;
+  y: number;
+  item: ScheduleItem;
+  matchNumber: number;
+  courtName: string;
+  flags: string[];
+}
+
+function getScheduleDraftName(sv: ScheduleVersion | null | undefined): string {
+  const raw = sv?.generation_settings?.draft_name;
+  return typeof raw === 'string' ? raw.trim() : '';
+}
+
+function formatScheduleVersionShort(sv: ScheduleVersion): string {
+  const name = getScheduleDraftName(sv);
+  return name ? `v${sv.version_number} · ${name}` : `v${sv.version_number}`;
+}
+
+function buildScheduleSettingsFingerprint(
+  settings: TournamentSettings,
+  preschedule: PrescheduleConfig
+): string {
+  return JSON.stringify({
+    minRest: settings.min_rest_minutes ?? 10,
+    transfer: settings.court_transfer_minutes ?? 5,
+    maxWait: settings.max_wait_minutes ?? DEFAULT_MAX_WAIT_MINUTES,
+    sim: settings.prevent_simultaneous_matches ?? true,
+    consec: settings.prevent_three_consecutive_games ?? true,
+    start: settings.day_start_time || '08:00',
+    end: settings.day_end_time || '20:00',
+    evOrder: preschedule.eventOrder,
+    enforceOrder: preschedule.enforceEventOrder,
+    mOrder: preschedule.matchOrder,
+    pins: preschedule.pinnedMatches.map(
+      (p) => `${p.matchId}@${p.courtId}@${p.date}@${p.startTime}@${p.durationMin ?? ''}`
+    ),
+  });
+}
+
+function computeItemsOutputSignature(
+  items: Array<Pick<ScheduleItem, 'match_id' | 'court_id' | 'planned_start_at' | 'planned_end_at'>>
+): string {
+  const normTs = (s: string) => {
+    const ms = Date.parse(s);
+    return Number.isFinite(ms) ? String(ms) : s;
+  };
+  const raw = items
+    .map(
+      (it) =>
+        `${it.match_id}@${it.court_id}@${normTs(it.planned_start_at)}@${normTs(it.planned_end_at)}`
+    )
+    .sort()
+    .join('|');
+  let hash = 2166136261;
+  for (let i = 0; i < raw.length; i++) {
+    hash ^= raw.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return `${items.length}-${(hash >>> 0).toString(36)}`;
+}
+
 export const CourtScheduleTab: React.FC = () => {
   const { profile } = useAuth();
   const {
@@ -160,6 +248,8 @@ export const CourtScheduleTab: React.FC = () => {
     scheduleItems,
     scheduleBlocks,
     refreshActiveTournament,
+    selectScheduleVersion,
+    notifyTournamentReset,
     logActivity,
   } = useTournament();
 
@@ -169,6 +259,11 @@ export const CourtScheduleTab: React.FC = () => {
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [confirmResetOpen, setConfirmResetOpen] = useState(false);
+  const [confirmResetMatchId, setConfirmResetMatchId] = useState<string | null>(null);
+  const [pendingAutoSchedule, setPendingAutoSchedule] = useState<{
+    overrideSettings?: TournamentSettings;
+    overridePreschedule?: PrescheduleConfig;
+  } | null>(null);
   const [optimisticItems, setOptimisticItems] = useState<Record<string, ScheduleItem>>({});
   const [dragPreview, setDragPreview] = useState<DragPreviewState | null>(null);
   const [measuredCardHeights, setMeasuredCardHeights] = useState<Record<string, number>>({});
@@ -183,12 +278,23 @@ export const CourtScheduleTab: React.FC = () => {
 
   const [constraintsOpen, setConstraintsOpen] = useState(false);
   const [prescheduleOpen, setPrescheduleOpen] = useState(false);
+  const [flagAuditOpen, setFlagAuditOpen] = useState(false);
+  const [cardContextMenu, setCardContextMenu] = useState<CardContextMenuState | null>(null);
+  const [versionsMenuOpen, setVersionsMenuOpen] = useState(false);
+  const [saveDraftModalOpen, setSaveDraftModalOpen] = useState(false);
+  const [draftNameInput, setDraftNameInput] = useState('');
+  const [draftDuplicateCopy, setDraftDuplicateCopy] = useState(false);
+  const [renamingVersionId, setRenamingVersionId] = useState<string | null>(null);
+  const [renameVersionInput, setRenameVersionInput] = useState('');
+  const [confirmDeleteVersionId, setConfirmDeleteVersionId] = useState<string | null>(null);
+  const versionsMenuRef = useRef<HTMLDivElement | null>(null);
+  const cardContextMenuRef = useRef<HTMLDivElement | null>(null);
   const [prescheduleNonce, setPrescheduleNonce] = useState(0);
   const [draftPreventSimultaneous, setDraftPreventSimultaneous] = useState(true);
   const [draftPreventThreeConsecutive, setDraftPreventThreeConsecutive] = useState(true);
   const [draftMinRest, setDraftMinRest] = useState(10);
   const [draftTransferMin, setDraftTransferMin] = useState(5);
-  const [draftMaxWait, setDraftMaxWait] = useState(20);
+  const [draftMaxWait, setDraftMaxWait] = useState(DEFAULT_MAX_WAIT_MINUTES);
   const [printModalOpen, setPrintModalOpen] = useState(false);
   const [printBlockedNotice, setPrintBlockedNotice] = useState(false);
   const [printScope, setPrintScope] = useState<'day' | 'all'>('day');
@@ -209,6 +315,30 @@ export const CourtScheduleTab: React.FC = () => {
   const activeDragRef = useRef<ActivePointerDrag | null>(null);
   const dragPreviewRef = useRef<DragPreviewState | null>(null);
   const lastPointerTypeRef = useRef<string>('mouse');
+  const [highlightedItemId, setHighlightedItemId] = useState<string | null>(null);
+  const highlightTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (highlightTimerRef.current !== null) {
+        window.clearTimeout(highlightTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleJumpToPlayoffItem = useCallback((itemId: string) => {
+    const el = cardContentRefs.current[itemId];
+    if (el) {
+      el.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' });
+    }
+    setHighlightedItemId(itemId);
+    if (highlightTimerRef.current !== null) {
+      window.clearTimeout(highlightTimerRef.current);
+    }
+    highlightTimerRef.current = window.setTimeout(() => {
+      setHighlightedItemId((prev) => (prev === itemId ? null : prev));
+    }, 1800);
+  }, []);
 
   // Merge optimistic updates seamlessly over fetched scheduleItems
   const effectiveScheduleItems = useMemo(() => {
@@ -225,6 +355,15 @@ export const CourtScheduleTab: React.FC = () => {
     () => new Map<string, HydratedMatch>(matches.map((m) => [m.id, m])),
     [matches]
   );
+
+  const matchesWithProgressCount = useMemo(
+    () => matches.reduce((acc, m) => acc + (hasMatchProgress(m) ? 1 : 0), 0),
+    [matches]
+  );
+
+  useEffect(() => {
+    setConfirmResetMatchId(null);
+  }, [editingItem?.id]);
 
   const poolMap = useMemo(() => new Map(pools.map((p) => [p.id, p])), [pools]);
 
@@ -304,6 +443,41 @@ export const CourtScheduleTab: React.FC = () => {
     });
   }, [scheduleBlocks, scheduleDates.length, activeDate]);
 
+  const dayPlayoffSummaries = useMemo(() => {
+    const list: Array<{ id: string; startMs: number; endMs: number; match: HydratedMatch }> = [];
+    for (const it of dayScheduleItems) {
+      const m = matchMap.get(it.match_id);
+      if (!m || m.stage === 'Round Robin') continue;
+      list.push({
+        id: it.id,
+        startMs: new Date(it.planned_start_at).getTime(),
+        endMs: new Date(it.planned_end_at).getTime(),
+        match: m,
+      });
+    }
+    return summarizeDayPlayoffs(list);
+  }, [dayScheduleItems, matchMap]);
+
+  const playoffMilestoneLines = useMemo(
+    () => getPlayoffMilestoneLines(dayPlayoffSummaries),
+    [dayPlayoffSummaries]
+  );
+
+  const datePlayoffFlags = useMemo(() => {
+    const map = new Map<string, { hasSf: boolean; hasFinal: boolean }>();
+    for (const it of filteredScheduleItems) {
+      const m = matchMap.get(it.match_id);
+      if (!m || m.stage === 'Round Robin') continue;
+      const key = toLocalDateKey(it.planned_start_at);
+      if (!key) continue;
+      const prev = map.get(key) ?? { hasSf: false, hasFinal: false };
+      if (m.stage === 'Semifinal') prev.hasSf = true;
+      if (m.stage === 'Bronze' || m.stage === 'Gold') prev.hasFinal = true;
+      map.set(key, prev);
+    }
+    return map;
+  }, [filteredScheduleItems, matchMap]);
+
   // Continuous time bounds for the active date (auto-expands if any match extends outside)
   const { gridStartMs, gridEndMs, timeTicks } = useMemo(() => {
     const startParts = (settings?.day_start_time ?? '08:00').split(':').map((n) => parseInt(n, 10));
@@ -370,7 +544,8 @@ export const CourtScheduleTab: React.FC = () => {
         const hasFlags = (liveFlagsById.get(it.id) ?? []).length > 0;
         const linesA = Math.max(1, Math.ceil(sA.names.join(' & ').length / 20));
         const linesB = Math.max(1, Math.ceil(sB.names.join(' & ').length / 20));
-        requiredPx = 46 + (linesA + linesB) * 14 + (hasFlags ? 22 : 0);
+        const isPlayoff = m.stage !== 'Round Robin';
+        requiredPx = 46 + (linesA + linesB) * 14 + (hasFlags ? 22 : 0) + (isPlayoff ? 18 : 0);
       }
 
       const startIdx = Math.max(0, Math.floor((startMs - gridStartMs) / stepMs));
@@ -806,6 +981,44 @@ export const CourtScheduleTab: React.FC = () => {
     openScheduleEdit,
   ]);
 
+  useEffect(() => {
+    if (!cardContextMenu && !versionsMenuOpen) return;
+    const handlePointerDown = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (cardContextMenu && cardContextMenuRef.current && target && !cardContextMenuRef.current.contains(target)) {
+        setCardContextMenu(null);
+      }
+      if (versionsMenuOpen && versionsMenuRef.current && target && !versionsMenuRef.current.contains(target)) {
+        setVersionsMenuOpen(false);
+        setRenamingVersionId(null);
+        setConfirmDeleteVersionId(null);
+      }
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setCardContextMenu(null);
+        setVersionsMenuOpen(false);
+        setRenamingVersionId(null);
+        setConfirmDeleteVersionId(null);
+      }
+    };
+    const handleDismissContext = () => {
+      if (cardContextMenu) setCardContextMenu(null);
+    };
+    window.addEventListener('pointerdown', handlePointerDown);
+    window.addEventListener('keydown', handleKeyDown);
+    window.addEventListener('scroll', handleDismissContext, true);
+    window.addEventListener('resize', handleDismissContext);
+    window.addEventListener('blur', handleDismissContext);
+    return () => {
+      window.removeEventListener('pointerdown', handlePointerDown);
+      window.removeEventListener('keydown', handleKeyDown);
+      window.removeEventListener('scroll', handleDismissContext, true);
+      window.removeEventListener('resize', handleDismissContext);
+      window.removeEventListener('blur', handleDismissContext);
+    };
+  }, [cardContextMenu, versionsMenuOpen]);
+
   if (!activeTournament) return null;
 
   const startPointerMove = (e: React.PointerEvent<HTMLDivElement>, item: ScheduleItem) => {
@@ -871,6 +1084,14 @@ export const CourtScheduleTab: React.FC = () => {
     );
     let candidateVer = Math.max(localMax, latestSv?.version_number ?? 0) + 1;
 
+    const existingHandlerTokenHash = scheduleVersions
+      .map((sv) => sv.generation_settings?.handler_token_hash)
+      .find((h): h is string => typeof h === 'string' && h.length > 0);
+    const mergedGenerationSettings: Record<string, unknown> =
+      existingHandlerTokenHash && !generationSettings.handler_token_hash
+        ? { handler_token_hash: existingHandlerTokenHash, ...generationSettings }
+        : generationSettings;
+
     for (let attempt = 0; attempt < 5; attempt++) {
       const { data: svRow, error: svErr } = await supabase
         .from('schedule_versions')
@@ -878,7 +1099,7 @@ export const CourtScheduleTab: React.FC = () => {
           tournament_id: activeTournament.id,
           version_number: candidateVer,
           status: 'Draft',
-          generation_settings: generationSettings,
+          generation_settings: mergedGenerationSettings,
         })
         .select('id, version_number')
         .single();
@@ -905,7 +1126,7 @@ export const CourtScheduleTab: React.FC = () => {
     setDraftPreventThreeConsecutive(settings?.prevent_three_consecutive_games ?? true);
     setDraftMinRest(settings?.min_rest_minutes ?? 10);
     setDraftTransferMin(settings?.court_transfer_minutes ?? 5);
-    setDraftMaxWait(settings?.max_wait_minutes ?? 20);
+    setDraftMaxWait(settings?.max_wait_minutes ?? DEFAULT_MAX_WAIT_MINUTES);
     setConstraintsOpen(true);
   };
 
@@ -917,7 +1138,10 @@ export const CourtScheduleTab: React.FC = () => {
       0,
       Math.round(Number.isFinite(draftTransferMin) ? draftTransferMin : 5)
     );
-    const safeMaxWait = Math.max(0, Math.round(Number.isFinite(draftMaxWait) ? draftMaxWait : 20));
+    const safeMaxWait = Math.max(
+      0,
+      Math.round(Number.isFinite(draftMaxWait) ? draftMaxWait : DEFAULT_MAX_WAIT_MINUTES)
+    );
 
     await supabase.from('tournament_settings').upsert(
       {
@@ -1006,7 +1230,7 @@ export const CourtScheduleTab: React.FC = () => {
     await refreshActiveTournament();
     setBusy(false);
     setNotice(
-      `Saved constraints: ${draftPreventSimultaneous ? 'No simultaneous matches' : 'Simultaneous matches allowed'} · ${draftPreventThreeConsecutive ? 'No 3 consecutive games' : '3+ consecutive games allowed'} · Rest ${safeMinRest}m · Transfer +${safeTransfer}m · Max wait ${safeMaxWait}m.`
+      `Saved constraints: ${draftPreventSimultaneous ? 'No simultaneous matches' : 'Simultaneous matches allowed'} · ${draftPreventThreeConsecutive ? 'No 3 consecutive games per pair' : '3+ consecutive games per pair allowed'} · Rest ${safeMinRest}m · Transfer +${safeTransfer}m · Max wait ${safeMaxWait}m.`
     );
   };
 
@@ -1061,7 +1285,13 @@ export const CourtScheduleTab: React.FC = () => {
 
   const handleAutoSchedule = async (
     overrideSettings?: TournamentSettings,
-    overridePreschedule?: PrescheduleConfig
+    overridePreschedule?: PrescheduleConfig,
+    options?: {
+      generateAlternative?: boolean;
+      savedDraftLabel?: string;
+      extraAvoidSignatures?: string[];
+      progressMode?: 'keep' | 'reset';
+    }
   ) => {
     const activeSettings = overrideSettings ?? settings;
     if (!activeSettings) {
@@ -1074,7 +1304,16 @@ export const CourtScheduleTab: React.FC = () => {
       setBusy(false);
       return;
     }
+    if (!options?.generateAlternative && !options?.progressMode && matchesWithProgressCount > 0) {
+      setCardContextMenu(null);
+      setVersionsMenuOpen(false);
+      setPendingAutoSchedule({ overrideSettings, overridePreschedule });
+      setBusy(false);
+      return;
+    }
     setBusy(true);
+    setCardContextMenu(null);
+    setVersionsMenuOpen(false);
 
     const awardCfg = readAwardingTimeConfig(
       activeTournament.id,
@@ -1087,8 +1326,28 @@ export const CourtScheduleTab: React.FC = () => {
       readPrescheduleConfig(activeTournament.id, activeScheduleVersion?.generation_settings);
     const preventSim = activeSettings.prevent_simultaneous_matches ?? true;
     const preventThreeConsecutive = activeSettings.prevent_three_consecutive_games ?? true;
+    const settingsFingerprint = buildScheduleSettingsFingerprint(activeSettings, prescheduleCfg);
 
-    const { row: svRow, error: svErrMsg } = await createDraftScheduleVersion({
+    const avoidStrategyNames: string[] = [];
+    const avoidOutputSignatures: string[] = [...(options?.extraAvoidSignatures ?? [])];
+    if (options?.generateAlternative) {
+      for (const sv of scheduleVersions) {
+        const gs = sv.generation_settings ?? {};
+        const fp = typeof gs.settings_fingerprint === 'string' ? gs.settings_fingerprint : null;
+        if (fp && fp !== settingsFingerprint) continue;
+        if (typeof gs.strategy_name === 'string' && gs.strategy_name) {
+          avoidStrategyNames.push(gs.strategy_name);
+        }
+        if (typeof gs.output_signature === 'string' && gs.output_signature) {
+          avoidOutputSignatures.push(gs.output_signature);
+        }
+      }
+      if (effectiveScheduleItems.length > 0) {
+        avoidOutputSignatures.push(computeItemsOutputSignature(effectiveScheduleItems));
+      }
+    }
+
+    const baseGenerationSettings: Record<string, unknown> = {
       prevent_simultaneous_matches: preventSim,
       prevent_three_consecutive_games: preventThreeConsecutive,
       max_wait_minutes: activeSettings.max_wait_minutes,
@@ -1102,7 +1361,10 @@ export const CourtScheduleTab: React.FC = () => {
       preschedule_enforce_event_order: prescheduleCfg.enforceEventOrder,
       preschedule_match_order: prescheduleCfg.matchOrder,
       preschedule_pins: prescheduleCfg.pinnedMatches,
-    });
+      settings_fingerprint: settingsFingerprint,
+    };
+
+    const { row: svRow, error: svErrMsg } = await createDraftScheduleVersion(baseGenerationSettings);
 
     if (svErrMsg || !svRow) {
       setNotice(`Unable to create schedule version: ${svErrMsg ?? 'Unknown error'}`);
@@ -1110,14 +1372,64 @@ export const CourtScheduleTab: React.FC = () => {
       return;
     }
     const nextVerNum = svRow.version_number;
+    const hasPublishedVersion = scheduleVersions.some((sv) => sv.status === 'Published');
 
-    const { items, blocks, flaggedCount, generationsEvaluated } = generateAutomatedSchedule({
+    let matchesForGen = matches;
+    let didResetProgress = false;
+    if (options?.progressMode === 'reset') {
+      const resetRes = await resetTournamentMatchProgress({
+        tournamentId: activeTournament.id,
+        clearCourtAssignment: !hasPublishedVersion,
+        resetEventsStatus: true,
+      });
+      if (resetRes.error) {
+        await supabase.from('schedule_versions').delete().eq('id', svRow.id);
+        setNotice(`Could not reset existing match progress: ${resetRes.error}`);
+        setBusy(false);
+        return;
+      }
+      notifyTournamentReset();
+      didResetProgress = true;
+      matchesForGen = matches.map((m) => ({
+        ...m,
+        status: 'Upcoming' as const,
+        actual_start_at: null,
+        actual_end_at: null,
+        court_released_at: null,
+        winner_entry_id: null,
+        court_id: hasPublishedVersion ? m.court_id : null,
+        court: hasPublishedVersion ? m.court : undefined,
+        games: [],
+        active_umpire: undefined,
+        active_call: undefined,
+        verifications: [],
+        challenges: [],
+        participantA:
+          m.participantA && m.participantA.source_type !== 'Direct Entry'
+            ? { ...m.participantA, entry_id: null, entry: undefined }
+            : m.participantA,
+        participantB:
+          m.participantB && m.participantB.source_type !== 'Direct Entry'
+            ? { ...m.participantB, entry_id: null, entry: undefined }
+            : m.participantB,
+      }));
+    }
+
+    const {
+      items,
+      blocks,
+      flaggedCount,
+      generationsEvaluated,
+      strategyName,
+      outputSignature,
+      isAlternative,
+    } = generateAutomatedSchedule({
       tournament: activeTournament,
       settings: activeSettings,
       courts: activeCourts,
       events,
       entries,
-      matches,
+      matches: matchesForGen,
       scheduleVersionId: svRow.id,
       preventSimultaneousMatches: preventSim,
       preventThreeConsecutiveGames: preventThreeConsecutive,
@@ -1128,6 +1440,8 @@ export const CourtScheduleTab: React.FC = () => {
       enforceCustomEventOrder: prescheduleCfg.enforceEventOrder,
       customMatchOrder: prescheduleCfg.matchOrder,
       pinnedMatches: prescheduleCfg.pinnedMatches,
+      avoidStrategyNames: options?.generateAlternative ? avoidStrategyNames : undefined,
+      avoidOutputSignatures: options?.generateAlternative ? avoidOutputSignatures : undefined,
     });
 
     if (items.length > 0) {
@@ -1163,8 +1477,11 @@ export const CourtScheduleTab: React.FC = () => {
         setBusy(false);
         return;
       }
-      for (const it of items) {
-        await supabase.from('matches').update({ court_id: it.court_id }).eq('id', it.match_id);
+
+      if (!hasPublishedVersion) {
+        for (const it of items) {
+          await supabase.from('matches').update({ court_id: it.court_id }).eq('id', it.match_id);
+        }
       }
     }
     if (blocks.length > 0) {
@@ -1184,59 +1501,355 @@ export const CourtScheduleTab: React.FC = () => {
       }
     }
 
+    const existingHandlerTokenHash = scheduleVersions
+      .map((sv) => sv.generation_settings?.handler_token_hash)
+      .find((h): h is string => typeof h === 'string' && h.length > 0);
+    await supabase
+      .from('schedule_versions')
+      .update({
+        generation_settings: {
+          ...(existingHandlerTokenHash ? { handler_token_hash: existingHandlerTokenHash } : {}),
+          ...baseGenerationSettings,
+          strategy_name: strategyName ?? null,
+          output_signature: outputSignature ?? computeItemsOutputSignature(items),
+          flagged_count: flaggedCount,
+          match_count: items.length,
+        },
+      })
+      .eq('id', svRow.id);
+
     await logActivity({
       tournamentId: activeTournament.id,
       actorUserId: profile?.id,
       action: 'AUTO_SCHEDULE_GENERATED',
       entityType: 'schedule_versions',
       entityId: svRow.id,
-      newData: { version: nextVerNum, items: items.length, flagged: flaggedCount },
+      newData: {
+        version: nextVerNum,
+        items: items.length,
+        flagged: flaggedCount,
+        strategy: strategyName ?? null,
+        isAlternative: Boolean(isAlternative),
+      },
     });
 
-    setNotice(
-      `Generated Schedule v${nextVerNum} (${items.length} matches${generationsEvaluated && generationsEvaluated > 1 ? `, best of ${generationsEvaluated} generations` : ''}). ${flaggedCount} match(es) flagged for wait/hour review.`
-    );
+    if (options?.generateAlternative) {
+      const savedPrefix = options.savedDraftLabel ? `Saved ${options.savedDraftLabel} and ` : '';
+      if (isAlternative) {
+        setNotice(
+          `${savedPrefix}generated alternative draft v${nextVerNum} (${items.length} matches, ${flaggedCount} flagged). Switch between drafts anytime from the version dropdown.`
+        );
+      } else {
+        setNotice(
+          `${savedPrefix}created draft v${nextVerNum} (${items.length} matches, ${flaggedCount} flagged). All distinct layouts for the current settings have already been tried — adjust Constraints or Preschedule & Order for a different schedule.`
+        );
+      }
+    } else {
+      setNotice(
+        `Generated Schedule v${nextVerNum} (${items.length} matches${generationsEvaluated && generationsEvaluated > 1 ? `, best of ${generationsEvaluated} generations` : ''})${didResetProgress ? ' and reset all previous game progress to Upcoming' : ''}. ${flaggedCount} match(es) flagged for wait/hour review.`
+      );
+    }
+    setOptimisticItems({});
     setBusy(false);
-    await refreshActiveTournament();
+    await selectScheduleVersion(svRow.id);
   };
 
   const handlePublishSchedule = async () => {
     if (!activeScheduleVersion) return;
-    await supabase
-      .from('schedule_versions')
-      .update({ status: 'Superseded' })
-      .eq('tournament_id', activeTournament.id)
-      .eq('status', 'Published');
+    setBusy(true);
+    try {
+      await supabase
+        .from('schedule_versions')
+        .update({ status: 'Superseded' })
+        .eq('tournament_id', activeTournament.id)
+        .eq('status', 'Published');
 
-    await supabase
-      .from('schedule_versions')
-      .update({
-        status: 'Published',
-        verified_by: profile?.id ?? null,
-        verified_at: new Date().toISOString(),
-        published_at: new Date().toISOString(),
-      })
-      .eq('id', activeScheduleVersion.id);
+      await supabase
+        .from('schedule_versions')
+        .update({
+          status: 'Published',
+          verified_by: profile?.id ?? null,
+          verified_at: new Date().toISOString(),
+          published_at: new Date().toISOString(),
+        })
+        .eq('id', activeScheduleVersion.id);
 
-    setNotice(`Schedule v${activeScheduleVersion.version_number} verified and published!`);
+      for (const it of effectiveScheduleItems) {
+        await supabase.from('matches').update({ court_id: it.court_id }).eq('id', it.match_id);
+      }
+
+      setNotice(
+        `Schedule ${formatScheduleVersionShort(activeScheduleVersion)} verified and published!`
+      );
+      await selectScheduleVersion(activeScheduleVersion.id);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const openSaveDraftModal = (forceDuplicate = false) => {
+    setVersionsMenuOpen(false);
+    setCardContextMenu(null);
+    const currentName = getScheduleDraftName(activeScheduleVersion);
+    const isPublished = activeScheduleVersion?.status === 'Published';
+    setDraftDuplicateCopy(forceDuplicate || isPublished);
+    setDraftNameInput(
+      forceDuplicate || isPublished
+        ? currentName
+          ? `${currentName} (Copy)`
+          : ''
+        : currentName
+    );
+    setSaveDraftModalOpen(true);
+  };
+
+  const handleSaveDraft = async (andGenerateAnother: boolean) => {
+    if (!activeTournament) return;
+    setBusy(true);
+    try {
+      const trimmedName = draftNameInput.trim();
+      const currentIsPublished = activeScheduleVersion?.status === 'Published';
+      const shouldClone =
+        draftDuplicateCopy || currentIsPublished || !activeScheduleVersion;
+      const currentSig = computeItemsOutputSignature(effectiveScheduleItems);
+      const currentFingerprint = settings
+        ? buildScheduleSettingsFingerprint(settings, activePrescheduleConfig)
+        : undefined;
+      const nowIso = new Date().toISOString();
+
+      let savedVersionId = activeScheduleVersion?.id ?? null;
+      let savedLabel = activeScheduleVersion
+        ? formatScheduleVersionShort(activeScheduleVersion)
+        : 'draft';
+
+      if (shouldClone) {
+        const clonedSettings: Record<string, unknown> = {
+          ...(activeScheduleVersion?.generation_settings ?? {}),
+          ...(trimmedName ? { draft_name: trimmedName } : {}),
+          ...(currentFingerprint ? { settings_fingerprint: currentFingerprint } : {}),
+          output_signature: currentSig,
+          flagged_count: totalConflictCount,
+          match_count: effectiveScheduleItems.length,
+          saved_at: nowIso,
+          cloned_from_version: activeScheduleVersion?.version_number ?? null,
+        };
+        if (!trimmedName) {
+          delete clonedSettings.draft_name;
+        }
+
+        const { row: newSv, error: svErr } = await createDraftScheduleVersion(clonedSettings);
+        if (svErr || !newSv) {
+          setNotice(`Could not save draft copy: ${svErr ?? 'Unknown error'}`);
+          return;
+        }
+
+        if (effectiveScheduleItems.length > 0) {
+          const cloneRows = effectiveScheduleItems.map((it) => ({
+            schedule_version_id: newSv.id,
+            tournament_id: activeTournament.id,
+            match_id: it.match_id,
+            court_id: it.court_id,
+            planned_start_at: it.planned_start_at,
+            planned_end_at: it.planned_end_at,
+            estimated_start_at: it.estimated_start_at,
+            estimated_end_at: it.estimated_end_at,
+            is_locked: it.is_locked,
+            rule_flags: liveFlagsById.get(it.id) ?? it.rule_flags ?? [],
+            override_reason: it.override_reason ?? null,
+            overridden_by: it.override_reason ? (it.overridden_by ?? profile?.id ?? null) : null,
+          }));
+
+          let { error: siErr } = await supabase.from('schedule_items').insert(cloneRows);
+          if (siErr?.message?.includes('schedule_items_check2')) {
+            const noOverride = cloneRows.map((r) => ({
+              ...r,
+              override_reason: null,
+              overridden_by: null,
+            }));
+            ({ error: siErr } = await supabase.from('schedule_items').insert(noOverride));
+          }
+          if (siErr) {
+            await supabase.from('schedule_versions').delete().eq('id', newSv.id);
+            setNotice(`Could not copy schedule items: ${siErr.message}`);
+            return;
+          }
+        }
+
+        if (scheduleBlocks.length > 0) {
+          const blockRows = scheduleBlocks.map((b) => ({
+            schedule_version_id: newSv.id,
+            block_type: b.block_type,
+            court_id: b.court_id ?? null,
+            event_id: b.event_id ?? null,
+            starts_at: b.starts_at,
+            ends_at: b.ends_at,
+          }));
+          let { error: sbErr } = await supabase
+            .from('schedule_blocks')
+            .insert(blockRows.map((b) => ({ ...b, tournament_id: activeTournament.id })));
+          if (sbErr?.message?.includes('tournament_id')) {
+            ({ error: sbErr } = await supabase.from('schedule_blocks').insert(blockRows));
+          }
+          if (sbErr) {
+            await supabase.from('schedule_items').delete().eq('schedule_version_id', newSv.id);
+            await supabase.from('schedule_versions').delete().eq('id', newSv.id);
+            setNotice(`Could not copy schedule blocks: ${sbErr.message}`);
+            return;
+          }
+        }
+
+        savedVersionId = newSv.id;
+        savedLabel = trimmedName
+          ? `v${newSv.version_number} (${trimmedName})`
+          : `v${newSv.version_number}`;
+      } else if (activeScheduleVersion) {
+        const nextGenSettings: Record<string, unknown> = {
+          ...(activeScheduleVersion.generation_settings ?? {}),
+          ...(currentFingerprint ? { settings_fingerprint: currentFingerprint } : {}),
+          output_signature: currentSig,
+          flagged_count: totalConflictCount,
+          match_count: effectiveScheduleItems.length,
+          saved_at: nowIso,
+        };
+        if (trimmedName) {
+          nextGenSettings.draft_name = trimmedName;
+        } else {
+          delete nextGenSettings.draft_name;
+        }
+        const { error } = await supabase
+          .from('schedule_versions')
+          .update({ generation_settings: nextGenSettings })
+          .eq('id', activeScheduleVersion.id);
+        if (error) {
+          setNotice(`Could not save draft metadata: ${error.message}`);
+          return;
+        }
+        savedLabel = trimmedName
+          ? `v${activeScheduleVersion.version_number} (${trimmedName})`
+          : `v${activeScheduleVersion.version_number}`;
+      }
+
+      setSaveDraftModalOpen(false);
+
+      if (andGenerateAnother) {
+        await handleAutoSchedule(undefined, undefined, {
+          generateAlternative: true,
+          savedDraftLabel: savedLabel,
+          extraAvoidSignatures: [currentSig],
+        });
+        return;
+      }
+
+      setNotice(`Saved draft ${savedLabel}. You can switch between drafts anytime from the version dropdown.`);
+      if (savedVersionId) {
+        await selectScheduleVersion(savedVersionId);
+      } else {
+        await refreshActiveTournament();
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRenameVersion = async (sv: ScheduleVersion, nextName: string) => {
+    const trimmed = nextName.trim();
+    const nextGenSettings: Record<string, unknown> = {
+      ...(sv.generation_settings ?? {}),
+    };
+    if (trimmed) {
+      nextGenSettings.draft_name = trimmed;
+    } else {
+      delete nextGenSettings.draft_name;
+    }
+    const { error } = await supabase
+      .from('schedule_versions')
+      .update({ generation_settings: nextGenSettings })
+      .eq('id', sv.id);
+    if (error) {
+      setNotice(`Could not rename draft: ${error.message}`);
+      return;
+    }
+    setRenamingVersionId(null);
+    setRenameVersionInput('');
     await refreshActiveTournament();
+  };
+
+  const handleSwitchVersion = async (sv: ScheduleVersion) => {
+    setVersionsMenuOpen(false);
+    setRenamingVersionId(null);
+    setConfirmDeleteVersionId(null);
+    setCardContextMenu(null);
+    if (sv.id === activeScheduleVersion?.id) return;
+    setOptimisticItems({});
+    await selectScheduleVersion(sv.id);
+    setNotice(`Switched to ${formatScheduleVersionShort(sv)} (${sv.status}).`);
+  };
+
+  const handleDeleteVersion = async (sv: ScheduleVersion) => {
+    if (sv.status === 'Published' || scheduleVersions.length <= 1) return;
+    setBusy(true);
+    try {
+      await supabase.from('schedule_items').delete().eq('schedule_version_id', sv.id);
+      await supabase.from('schedule_blocks').delete().eq('schedule_version_id', sv.id);
+      const { error } = await supabase.from('schedule_versions').delete().eq('id', sv.id);
+      if (error) {
+        setNotice(`Could not delete draft: ${error.message}`);
+        return;
+      }
+      const deletedLabel = formatScheduleVersionShort(sv);
+      setConfirmDeleteVersionId(null);
+      setOptimisticItems({});
+      const remaining = scheduleVersions.filter((v) => v.id !== sv.id);
+      const nextId =
+        activeScheduleVersion?.id === sv.id ? (remaining[0]?.id ?? null) : (activeScheduleVersion?.id ?? null);
+      await selectScheduleVersion(nextId);
+      setNotice(`Deleted draft ${deletedLabel}.`);
+    } finally {
+      setBusy(false);
+    }
   };
 
   const handleResetSchedule = async () => {
     setBusy(true);
     setConfirmResetOpen(false);
+    setCardContextMenu(null);
+    setVersionsMenuOpen(false);
+    setEditingItem(null);
+    setConfirmResetMatchId(null);
     try {
-      const versionIds = scheduleVersions.map((sv) => sv.id);
-      if (versionIds.length > 0) {
-        await supabase.from('schedule_items').delete().in('schedule_version_id', versionIds);
-        await supabase.from('schedule_blocks').delete().in('schedule_version_id', versionIds);
+      const [{ data: dbVersions }, { data: dbMatches }] = await Promise.all([
+        supabase.from('schedule_versions').select('id').eq('tournament_id', activeTournament.id),
+        supabase.from('matches').select('id').eq('tournament_id', activeTournament.id),
+      ]);
+      const versionIds = Array.from(
+        new Set([
+          ...scheduleVersions.map((sv) => sv.id),
+          ...((dbVersions as Array<{ id: string }>) ?? []).map((sv) => sv.id),
+        ])
+      );
+      const allMatchIds = Array.from(
+        new Set([
+          ...matches.map((m) => m.id),
+          ...((dbMatches as Array<{ id: string }>) ?? []).map((m) => m.id),
+        ])
+      );
+      for (let i = 0; i < versionIds.length; i += 80) {
+        const slice = versionIds.slice(i, i + 80);
+        await supabase.from('schedule_items').delete().in('schedule_version_id', slice);
+        await supabase.from('schedule_blocks').delete().in('schedule_version_id', slice);
+      }
+      for (let i = 0; i < allMatchIds.length; i += 80) {
+        const slice = allMatchIds.slice(i, i + 80);
+        await supabase.from('schedule_items').delete().in('match_id', slice);
       }
       await supabase.from('schedule_versions').delete().eq('tournament_id', activeTournament.id);
-      await supabase
-        .from('matches')
-        .update({ court_id: null })
-        .eq('tournament_id', activeTournament.id)
-        .eq('status', 'Upcoming');
+
+      const resetRes = await resetTournamentMatchProgress({
+        tournamentId: activeTournament.id,
+        clearCourtAssignment: true,
+        resetEventsStatus: true,
+      });
+      notifyTournamentReset();
 
       await logActivity({
         tournamentId: activeTournament.id,
@@ -1244,12 +1857,55 @@ export const CourtScheduleTab: React.FC = () => {
         action: 'SCHEDULE_RESET',
         entityType: 'schedule_versions',
         entityId: activeScheduleVersion?.id ?? null,
-        newData: { clearedVersions: versionIds.length },
+        newData: {
+          clearedVersions: versionIds.length,
+          resetMatches: resetRes.resetMatchCount,
+        },
       });
 
       setOptimisticItems({});
-      setNotice('Schedule cleared. Click Auto-Schedule to generate a fresh timetable.');
+      if (resetRes.error) {
+        setNotice(
+          `Schedule cleared, but some match progress could not be reset: ${resetRes.error}`
+        );
+      } else {
+        setNotice(
+          `Schedule and game progress cleared (${resetRes.resetMatchCount} match${resetRes.resetMatchCount === 1 ? '' : 'es'} reset to Upcoming). Click Auto-Schedule to generate a fresh timetable.`
+        );
+      }
+      await selectScheduleVersion(null);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleResetSingleMatch = async (match: HydratedMatch) => {
+    setBusy(true);
+    setConfirmResetMatchId(null);
+    setCardContextMenu(null);
+    try {
+      const resetRes = await resetTournamentMatchProgress({
+        tournamentId: activeTournament.id,
+        matchIds: [match.id],
+        clearCourtAssignment: false,
+      });
+      notifyTournamentReset();
+      await logActivity({
+        tournamentId: activeTournament.id,
+        actorUserId: profile?.id,
+        action: 'MATCH_PROGRESS_RESET',
+        entityType: 'matches',
+        entityId: match.id,
+        newData: { matchNumber: match.match_number, previousStatus: match.status },
+      });
       await refreshActiveTournament();
+      if (resetRes.error) {
+        setNotice(`Match #${match.match_number} reset partially: ${resetRes.error}`);
+      } else {
+        setNotice(
+          `Match #${match.match_number} progress reset to Upcoming (scores, winner, umpire assignment, calls, and downstream bracket slot cleared).`
+        );
+      }
     } finally {
       setBusy(false);
     }
@@ -1283,6 +1939,127 @@ export const CourtScheduleTab: React.FC = () => {
     setEditEndTime(formatTimeHHMM(endD.getTime()));
   };
 
+  const handleSyncAllFlags = useCallback(async () => {
+    if (!activeTournament || !settings || effectiveScheduleItems.length === 0) return;
+    setBusy(true);
+    try {
+      const recalculated = recalculateAllScheduleFlags(
+        effectiveScheduleItems,
+        matches,
+        activeTournament,
+        settings
+      );
+      const changed = recalculated.filter((entry) => entry.changed);
+      if (changed.length > 0) {
+        const results = await Promise.all(
+          changed.map((entry) =>
+            supabase
+              .from('schedule_items')
+              .update({ rule_flags: entry.nextFlags })
+              .eq('id', entry.item.id)
+          )
+        );
+        const failed = results.find((r) => r.error);
+        if (failed?.error) {
+          setNotice(`Could not sync flags: ${failed.error.message}`);
+          return;
+        }
+        await refreshActiveTournament();
+      }
+      const flagged = recalculated.filter((entry) => entry.nextFlags.length > 0).length;
+      setNotice(
+        flagged === 0
+          ? `Validated ${recalculated.length} match(es): 0 flags found${changed.length > 0 ? ` (${changed.length} updated)` : ''}.`
+          : `Validated ${recalculated.length} match(es): ${flagged} flagged${changed.length > 0 ? ` (${changed.length} saved flag${changed.length === 1 ? '' : 's'} synced)` : ' (all up to date)'}.`
+      );
+    } finally {
+      setBusy(false);
+    }
+  }, [activeTournament, settings, effectiveScheduleItems, matches, refreshActiveTournament]);
+
+  const handleToggleAcceptFlag = useCallback(
+    async (item: ScheduleItem, accept: boolean) => {
+      const nextReason = accept ? VALIDATED_OVERRIDE_REASON : null;
+      const nextBy = accept ? profile?.id ?? null : null;
+      setOptimisticItems((prev) => ({
+        ...prev,
+        [item.id]: {
+          ...item,
+          override_reason: nextReason,
+          overridden_by: nextBy,
+        },
+      }));
+      const { error } = await supabase
+        .from('schedule_items')
+        .update({
+          override_reason: nextReason,
+          overridden_by: nextBy,
+        })
+        .eq('id', item.id);
+      if (error) {
+        setOptimisticItems((prev) => {
+          const next = { ...prev };
+          delete next[item.id];
+          return next;
+        });
+        setNotice(`Could not update flag status: ${error.message}`);
+        return;
+      }
+      await refreshActiveTournament();
+      setOptimisticItems((prev) => {
+        const next = { ...prev };
+        delete next[item.id];
+        return next;
+      });
+    },
+    [profile?.id, refreshActiveTournament]
+  );
+
+  const openCardContextMenu = (
+    e: React.MouseEvent<HTMLDivElement>,
+    item: ScheduleItem,
+    match: HydratedMatch,
+    flags: string[]
+  ) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const menuWidth = 236;
+    const hasProgress = hasMatchProgress(match);
+    const menuHeight = (flags.length > 0 ? 228 : 168) + (hasProgress ? 46 : 0);
+    const x = Math.max(8, Math.min(e.clientX, window.innerWidth - menuWidth - 8));
+    const y = Math.max(8, Math.min(e.clientY, window.innerHeight - menuHeight - 8));
+    const courtName = courts.find((c) => c.id === item.court_id)?.name ?? 'Court';
+    setConfirmResetMatchId(null);
+    setVersionsMenuOpen(false);
+    setCardContextMenu({
+      x,
+      y,
+      item,
+      matchNumber: match.match_number,
+      courtName,
+      flags,
+    });
+  };
+
+  const handleEditFlaggedItem = useCallback(
+    (item: ScheduleItem) => {
+      const d = new Date(item.planned_start_at);
+      if (!Number.isNaN(d.getTime())) {
+        const dateKey = [
+          d.getFullYear(),
+          String(d.getMonth() + 1).padStart(2, '0'),
+          String(d.getDate()).padStart(2, '0'),
+        ].join('-');
+        if (scheduleDates.includes(dateKey) && dateKey !== activeDate) {
+          setSelectedDate(dateKey);
+        }
+      }
+      setFlagAuditOpen(false);
+      openScheduleEdit(item);
+    },
+    [scheduleDates, activeDate, openScheduleEdit]
+  );
+
   const modalRulePreview = useMemo(() => {
     if (!editingItem || !settings || !activeTournament) return [];
     const startD = parseTimeOnDate(activeDate, editStartTime);
@@ -1296,12 +2073,13 @@ export const CourtScheduleTab: React.FC = () => {
       planned_start_at: startD.toISOString(),
       planned_end_at: endD.toISOString(),
     };
-    return detectScheduleFlags(
+    return detectScheduleFlagDetails(
       candidate,
       effectiveScheduleItems,
       matches,
       activeTournament,
-      settings
+      settings,
+      { courts }
     );
   }, [
     editingItem,
@@ -1314,6 +2092,7 @@ export const CourtScheduleTab: React.FC = () => {
     editCourtId,
     effectiveScheduleItems,
     matches,
+    courts,
   ]);
 
   const saveScheduleEdit = async () => {
@@ -1523,6 +2302,14 @@ export const CourtScheduleTab: React.FC = () => {
     return count;
   }, [dayScheduleItems, liveFlagsById]);
 
+  const totalConflictCount = useMemo(() => {
+    let count = 0;
+    for (const it of effectiveScheduleItems) {
+      if ((liveFlagsById.get(it.id) ?? []).length > 0) count++;
+    }
+    return count;
+  }, [effectiveScheduleItems, liveFlagsById]);
+
   const printableDates = useMemo(() => {
     if (printScope === 'all' && scheduleDates.length > 0) return scheduleDates;
     return [activeDate];
@@ -1654,8 +2441,9 @@ export const CourtScheduleTab: React.FC = () => {
                           if (!m) return '';
                           const sMs = new Date(it.planned_start_at).getTime();
                           const eMs = new Date(it.planned_end_at).getTime();
+                          const isDone = m.status === 'Completed' || m.status === 'Forfeited';
                           const eventColor = m.event?.calendar_color || '#0EA5E9';
-                          const cardColors = getEventSurfaceColors(eventColor, false);
+                          const cardColors = getEventSurfaceColors(eventColor, false, isDone);
                           const catDiv =
                             [m.event?.category?.name, m.event?.division?.name]
                               .filter(Boolean)
@@ -1669,18 +2457,32 @@ export const CourtScheduleTab: React.FC = () => {
                             : m.stage === 'Round Robin'
                               ? 'RR'
                               : m.stage;
+                          const playoffMeta = getPlayoffStageMeta(m.stage, {
+                            isSeriesGame,
+                            roundNumber: m.round_number,
+                          });
                           const subLabel = [
                             `#${m.match_number}`,
                             m.pool?.name,
-                            stageLabel,
+                            playoffMeta ? (isSeriesGame && m.round_number >= 4 ? 'If Needed' : null) : stageLabel,
                           ]
                             .filter(Boolean)
                             .join(' · ');
                           const sA = resolveMatchSide(m.participantA, poolMap, matchMap, true);
                           const sB = resolveMatchSide(m.participantB, poolMap, matchMap, true);
-                          return `<div class="match-card" style="background:${escapeHtml(cardColors.backgroundColor)};border-color:${escapeHtml(cardColors.borderColor)};border-left:4px solid ${escapeHtml(cardColors.bandColor)};">
+                          const stageBannerHtml = playoffMeta
+                            ? `<div class="stage-label" style="color:${escapeHtml(cardColors.accentTextColor)};border-bottom-color:${escapeHtml(cardColors.borderColor)};"><span class="stage-emoji">${playoffMeta.emoji}</span>${escapeHtml(playoffMeta.label)}</div>`
+                            : '';
+                          const doneBadgeHtml = isDone
+                            ? `<span class="match-done-badge">✓ ${m.status === 'Forfeited' ? 'Forfeited' : 'Final'}</span>`
+                            : '';
+                          return `<div class="match-card${isDone ? ' is-done' : ''}" style="background:${escapeHtml(cardColors.backgroundColor)};border-color:${escapeHtml(cardColors.borderColor)};border-left:4px solid ${escapeHtml(cardColors.bandColor)};">
+                            ${stageBannerHtml}
                             <div class="match-top">
-                              <div class="match-time" style="color:${escapeHtml(cardColors.accentTextColor)}">${escapeHtml(formatDisplayTime(sMs))}–${escapeHtml(formatDisplayTime(eMs))}</div>
+                              <div class="match-time-row">
+                                <div class="match-time" style="color:${escapeHtml(cardColors.accentTextColor)}">${escapeHtml(formatDisplayTime(sMs))}–${escapeHtml(formatDisplayTime(eMs))}</div>
+                                ${doneBadgeHtml}
+                              </div>
                               <div class="match-ev">${escapeHtml(catDiv)}</div>
                             </div>
                             <div class="match-meta">${escapeHtml(subLabel)}</div>
@@ -1744,9 +2546,14 @@ export const CourtScheduleTab: React.FC = () => {
     td.time-col { font-weight: 700; background: #F8FDF9; font-variant-numeric: tabular-nums; white-space: nowrap; }
     td.cell-empty { color: #A9ABC2; text-align: center; }
     .empty-cell { text-align: center; color: #565A70; padding: 16px; }
-    .match-card { border: 1px solid #CBE9D3; padding: 5px 6px; margin-bottom: 4px; break-inside: avoid; }
+    .match-card { border: 1px solid #CBE9D3; padding: 5px 6px; margin-bottom: 4px; break-inside: avoid; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
     .match-card:last-child { margin-bottom: 0; }
+    .match-card.is-done .match-ev { color: #3F4557; }
+    .stage-label { font-size: 8.5px; font-weight: 800; letter-spacing: 0.06em; text-transform: uppercase; padding-bottom: 2px; margin-bottom: 3px; border-bottom: 1px solid #CBE9D3; display: flex; align-items: center; gap: 3px; }
+    .stage-emoji { font-size: 10px; line-height: 1; }
     .match-top { display: flex; flex-direction: column; gap: 1px; }
+    .match-time-row { display: flex; align-items: center; justify-content: space-between; gap: 4px; }
+    .match-done-badge { font-size: 8.5px; font-weight: 700; color: #373D4F; white-space: nowrap; }
     .match-ev { font-weight: 700; font-size: 10.5px; line-height: 1.2; }
     .match-time { font-weight: 700; font-size: 9.5px; white-space: nowrap; font-variant-numeric: tabular-nums; line-height: 1.2; }
     .match-meta { font-size: 9.5px; color: #565A70; margin: 1px 0 3px; }
@@ -1816,25 +2623,258 @@ export const CourtScheduleTab: React.FC = () => {
             <h2 className="font-display text-xl sm:text-2xl font-semibold tracking-[-0.03em] text-[#272838]">
               Court Schedule
             </h2>
-            <span className="text-xs text-[#565A70] tabular-nums">
-              {activeScheduleVersion
-                ? `v${activeScheduleVersion.version_number} · ${activeScheduleVersion.status}`
-                : 'No schedule version yet'}
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-[#565A70] tabular-nums">
+              {activeScheduleVersion ? (
+                <div ref={versionsMenuRef} className="relative">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCardContextMenu(null);
+                      setVersionsMenuOpen((prev) => !prev);
+                      setRenamingVersionId(null);
+                      setConfirmDeleteVersionId(null);
+                    }}
+                    className={`inline-flex items-center gap-1.5 rounded-[8px] border px-2 py-0.5 text-[11px] font-semibold transition-colors cursor-pointer ${
+                      activeScheduleVersion.status === 'Published'
+                        ? 'border-[#127475]/40 bg-[#E4FFE6] text-[#127475] hover:border-[#127475]'
+                        : 'border-[#CBE9D3] bg-[#F8FDF9] text-[#272838] hover:border-[#127475]'
+                    }`}
+                  >
+                    <History className="h-3 w-3 shrink-0" />
+                    <span className="max-w-[200px] truncate">
+                      {formatScheduleVersionShort(activeScheduleVersion)}
+                    </span>
+                    <span className="text-[10px] opacity-75">· {activeScheduleVersion.status}</span>
+                    {scheduleVersions.length > 1 && (
+                      <span className="rounded-[5px] bg-white/90 border border-[#CBE9D3] px-1 text-[9.5px] font-mono-num text-[#565A70]">
+                        {scheduleVersions.length}
+                      </span>
+                    )}
+                    <ChevronDown className="h-3 w-3 shrink-0 opacity-70" />
+                  </button>
+
+                  {versionsMenuOpen && (
+                    <div className="absolute left-0 top-full mt-1.5 z-40 w-80 max-w-[calc(100vw-2rem)] rounded-[14px] border border-[#CBE9D3] bg-white shadow-2xl overflow-hidden text-left">
+                      <div className="px-3 py-2 border-b border-[#E4FFE6] bg-[#F8FDF9] flex items-center justify-between">
+                        <span className="text-[10.5px] font-semibold uppercase tracking-[0.06em] text-[#127475]">
+                          Saved Schedule Versions ({scheduleVersions.length})
+                        </span>
+                      </div>
+                      <div className="max-h-64 overflow-y-auto divide-y divide-[#E4FFE6]/70">
+                        {scheduleVersions.map((sv) => {
+                          const isActive = sv.id === activeScheduleVersion.id;
+                          const draftName = getScheduleDraftName(sv);
+                          const savedFlags =
+                            isActive
+                              ? totalConflictCount
+                              : typeof sv.generation_settings?.flagged_count === 'number'
+                                ? sv.generation_settings.flagged_count
+                                : null;
+                          const savedMatches =
+                            isActive
+                              ? effectiveScheduleItems.length
+                              : typeof sv.generation_settings?.match_count === 'number'
+                                ? sv.generation_settings.match_count
+                                : null;
+                          const canDelete = sv.status !== 'Published' && scheduleVersions.length > 1;
+                          const isRenaming = renamingVersionId === sv.id;
+                          const isConfirmingDelete = confirmDeleteVersionId === sv.id;
+
+                          return (
+                            <div
+                              key={sv.id}
+                              className={`px-3 py-2 transition-colors ${
+                                isActive ? 'bg-[#E4FFE6]/65' : 'hover:bg-[#F8FDF9]'
+                              }`}
+                            >
+                              {isRenaming ? (
+                                <form
+                                  onSubmit={(e) => {
+                                    e.preventDefault();
+                                    void handleRenameVersion(sv, renameVersionInput);
+                                  }}
+                                  className="flex items-center gap-1.5"
+                                >
+                                  <input
+                                    type="text"
+                                    autoFocus
+                                    value={renameVersionInput}
+                                    onChange={(e) => setRenameVersionInput(e.target.value)}
+                                    placeholder={`v${sv.version_number} name`}
+                                    className="h-7 flex-1 min-w-0 rounded-[7px] border border-[#127475] bg-white px-2 text-xs text-[#272838]"
+                                  />
+                                  <button
+                                    type="submit"
+                                    className="h-7 px-2 rounded-[7px] bg-[#272838] text-[#E4FF1A] text-[10.5px] font-semibold cursor-pointer"
+                                  >
+                                    Save
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setRenamingVersionId(null)}
+                                    className="h-7 px-1.5 rounded-[7px] border border-[#CBE9D3] text-[10.5px] text-[#565A70] cursor-pointer"
+                                  >
+                                    Cancel
+                                  </button>
+                                </form>
+                              ) : (
+                                <div className="flex items-start justify-between gap-2">
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleSwitchVersion(sv)}
+                                    className="flex-1 min-w-0 text-left space-y-0.5 cursor-pointer"
+                                  >
+                                    <div className="flex items-center gap-1.5 text-xs">
+                                      <span className="font-mono-num font-bold text-[#272838]">
+                                        v{sv.version_number}
+                                      </span>
+                                      {draftName && (
+                                        <span className="font-semibold text-[#272838] truncate">
+                                          {draftName}
+                                        </span>
+                                      )}
+                                      <span
+                                        className={`rounded-[5px] px-1.5 py-0.2 text-[9.5px] font-semibold shrink-0 ${
+                                          sv.status === 'Published'
+                                            ? 'bg-[#127475] text-white'
+                                            : sv.status === 'Draft'
+                                              ? 'bg-[#272838]/10 text-[#272838]'
+                                              : 'bg-slate-100 text-slate-500'
+                                        }`}
+                                      >
+                                        {sv.status}
+                                      </span>
+                                      {isActive && (
+                                        <Check className="h-3 w-3 text-[#127475] shrink-0" />
+                                      )}
+                                    </div>
+                                    <div className="text-[10.5px] text-[#565A70] font-mono-num">
+                                      {new Date(sv.created_at).toLocaleString([], {
+                                        month: 'short',
+                                        day: 'numeric',
+                                        hour: 'numeric',
+                                        minute: '2-digit',
+                                      })}
+                                      {savedMatches !== null ? ` · ${savedMatches}m` : ''}
+                                      {savedFlags !== null ? ` · ${savedFlags} flagged` : ''}
+                                    </div>
+                                  </button>
+
+                                  <div className="flex items-center gap-1 shrink-0 pt-0.5">
+                                    {isConfirmingDelete ? (
+                                      <>
+                                        <button
+                                          type="button"
+                                          disabled={busy}
+                                          onClick={() => void handleDeleteVersion(sv)}
+                                          className="h-6 px-1.5 rounded-[6px] bg-red-600 text-white text-[10px] font-semibold cursor-pointer disabled:opacity-50"
+                                        >
+                                          Delete
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => setConfirmDeleteVersionId(null)}
+                                          className="h-6 px-1.5 rounded-[6px] border border-[#CBE9D3] bg-white text-[10px] text-[#565A70] cursor-pointer"
+                                        >
+                                          No
+                                        </button>
+                                      </>
+                                    ) : (
+                                      <>
+                                        <button
+                                          type="button"
+                                          title="Rename version"
+                                          onClick={() => {
+                                            setRenamingVersionId(sv.id);
+                                            setRenameVersionInput(draftName);
+                                            setConfirmDeleteVersionId(null);
+                                          }}
+                                          className="h-6 w-6 inline-flex items-center justify-center rounded-[6px] text-[#565A70] hover:bg-white hover:text-[#272838] cursor-pointer"
+                                        >
+                                          <Edit3 className="h-3 w-3" />
+                                        </button>
+                                        {canDelete && (
+                                          <button
+                                            type="button"
+                                            title="Delete draft"
+                                            onClick={() => setConfirmDeleteVersionId(sv.id)}
+                                            className="h-6 w-6 inline-flex items-center justify-center rounded-[6px] text-[#565A70] hover:bg-red-50 hover:text-red-600 cursor-pointer"
+                                          >
+                                            <Trash2 className="h-3 w-3" />
+                                          </button>
+                                        )}
+                                      </>
+                                    )}
+                                  </div>
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                      <div className="p-2 border-t border-[#CBE9D3] bg-[#F8FDF9] flex flex-col gap-1.5">
+                        <button
+                          type="button"
+                          disabled={busy || effectiveScheduleItems.length === 0}
+                          onClick={() => openSaveDraftModal(true)}
+                          className="w-full h-8 inline-flex items-center justify-center gap-1.5 rounded-[8px] border border-[#CBE9D3] bg-white px-2.5 text-[11px] font-semibold text-[#272838] hover:border-[#127475] cursor-pointer disabled:opacity-50"
+                        >
+                          <Copy className="h-3 w-3 text-[#127475]" />
+                          Duplicate Current as New Draft
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busy || effectiveScheduleItems.length === 0}
+                          onClick={() => openSaveDraftModal(false)}
+                          className="w-full h-8 inline-flex items-center justify-center gap-1.5 rounded-[8px] bg-[#272838] px-2.5 text-[11px] font-semibold text-[#E4FF1A] cursor-pointer disabled:opacity-50"
+                        >
+                          <Sparkles className="h-3 w-3" />
+                          Save Draft &amp; Generate Another…
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <span>No schedule version yet</span>
+              )}
               {effectiveScheduleItems.length > 0 && (
-                <>
-                  {' '}
+                <span>
                   ·{' '}
                   {hasFilters
                     ? `${filteredScheduleItems.length} of ${effectiveScheduleItems.length} matches`
                     : `${effectiveScheduleItems.length} matches`}
-                </>
-              )}
-              {activeConflictCount > 0 && (
-                <span className="ml-2 inline-flex items-center gap-1 font-semibold text-amber-700">
-                  · <AlertTriangle className="h-3 w-3" /> {activeConflictCount} flagged
                 </span>
               )}
-            </span>
+              {effectiveScheduleItems.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCardContextMenu(null);
+                    setVersionsMenuOpen(false);
+                    setFlagAuditOpen(true);
+                  }}
+                  className={`inline-flex items-center gap-1 rounded-[8px] border px-2 py-0.5 text-[11px] font-semibold transition-colors cursor-pointer ${
+                    totalConflictCount > 0
+                      ? 'border-amber-300 bg-amber-50 text-amber-800 hover:bg-amber-100'
+                      : 'border-[#CBE9D3] bg-[#E4FFE6]/80 text-[#127475] hover:bg-[#E4FFE6]'
+                  }`}
+                >
+                  {totalConflictCount > 0 ? (
+                    <>
+                      <AlertTriangle className="h-3 w-3 text-amber-600" />
+                      {activeConflictCount} flagged
+                      {totalConflictCount > activeConflictCount ? ` (${totalConflictCount} total)` : ''} · Validate
+                    </>
+                  ) : (
+                    <>
+                      <ShieldCheck className="h-3 w-3 text-[#127475]" />
+                      0 flags · Validate
+                    </>
+                  )}
+                </button>
+              )}
+            </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
@@ -1847,6 +2887,17 @@ export const CourtScheduleTab: React.FC = () => {
               <Sparkles className="h-3.5 w-3.5" />
               Auto-Schedule
             </button>
+            {effectiveScheduleItems.length > 0 && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => openSaveDraftModal(false)}
+                className="inline-flex h-9 items-center gap-1.5 rounded-[10px] border border-[#CBE9D3] bg-white px-3 text-xs font-semibold text-[#272838] hover:border-[#127475] whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+              >
+                <Save className="h-3.5 w-3.5 text-[#127475]" />
+                Save Draft
+              </button>
+            )}
             <button
               type="button"
               disabled={busy}
@@ -1902,7 +2953,8 @@ export const CourtScheduleTab: React.FC = () => {
             </button>
             {(scheduleVersions.length > 0 ||
               effectiveScheduleItems.length > 0 ||
-              scheduleBlocks.length > 0) && (
+              scheduleBlocks.length > 0 ||
+              matchesWithProgressCount > 0) && (
               <button
                 type="button"
                 disabled={busy}
@@ -1969,23 +3021,40 @@ export const CourtScheduleTab: React.FC = () => {
 
             {scheduleDates.length > 1 && (
               <div className="inline-flex items-center gap-1 rounded-[9px] bg-[#E4FFE6] p-0.5 border border-[#CBE9D3]">
-                {scheduleDates.map((d) => (
-                  <button
-                    key={d}
-                    type="button"
-                    onClick={() => setSelectedDate(d)}
-                    className={`h-7 rounded-[7px] px-2.5 text-[11px] font-semibold font-mono-num whitespace-nowrap cursor-pointer transition-colors ${
-                      activeDate === d
-                        ? 'bg-[#272838] text-[#E4FF1A]'
-                        : 'text-[#272838] hover:bg-white/80'
-                    }`}
-                  >
-                    {new Date(`${d}T00:00:00`).toLocaleDateString([], {
-                      month: 'short',
-                      day: 'numeric',
-                    })}
-                  </button>
-                ))}
+                {scheduleDates.map((d) => {
+                  const pf = datePlayoffFlags.get(d);
+                  const pfTag = pf?.hasFinal ? (pf.hasSf ? 'SF/F' : 'FINALS') : pf?.hasSf ? 'SF' : null;
+                  return (
+                    <button
+                      key={d}
+                      type="button"
+                      onClick={() => setSelectedDate(d)}
+                      className={`inline-flex items-center gap-1.5 h-7 rounded-[7px] px-2.5 text-[11px] font-semibold font-mono-num whitespace-nowrap cursor-pointer transition-colors ${
+                        activeDate === d
+                          ? 'bg-[#272838] text-[#E4FF1A]'
+                          : 'text-[#272838] hover:bg-white/80'
+                      }`}
+                    >
+                      <span>
+                        {new Date(`${d}T00:00:00`).toLocaleDateString([], {
+                          month: 'short',
+                          day: 'numeric',
+                        })}
+                      </span>
+                      {pfTag && (
+                        <span
+                          className={`rounded-[4px] px-1 py-[1px] text-[8.5px] font-bold uppercase tracking-wider leading-none ${
+                            activeDate === d
+                              ? 'bg-white/15 text-[#E4FF1A]'
+                              : 'bg-white/90 text-[#127475] border border-[#CBE9D3]'
+                          }`}
+                        >
+                          {pfTag}
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
               </div>
             )}
           </div>
@@ -2011,7 +3080,7 @@ export const CourtScheduleTab: React.FC = () => {
                 </span>
               ))}
             <span className="hidden xl:inline text-[10.5px] text-[#565A70]">
-              Drag card to move · Drag bottom edge to extend time · Click to edit
+              Drag to move · Drag bottom edge to resize · Click to edit · Right-click card for actions
             </span>
           </div>
         </div>
@@ -2074,6 +3143,13 @@ export const CourtScheduleTab: React.FC = () => {
             </button>
           </div>
         ) : (
+          <>
+          <PlayoffScheduleBanner
+            key={activeDate}
+            summaries={dayPlayoffSummaries}
+            formatTime={formatDisplayTime}
+            onJumpToItem={handleJumpToPlayoffItem}
+          />
           <div className="no-print overflow-x-auto border border-[#CBE9D3] rounded-[14px] bg-white select-none">
             <div className="min-w-[760px]">
               {/* Sticky Header Row */}
@@ -2175,6 +3251,17 @@ export const CourtScheduleTab: React.FC = () => {
                         );
                       })}
 
+                      {/* Subtle horizontal milestone markers where Semifinals / Finals begin */}
+                      {playoffMilestoneLines.map((line) => (
+                        <div
+                          key={`${line.label}-${line.startMs}`}
+                          style={{
+                            top: `${timeToY(line.startMs)}px`,
+                          }}
+                          className="absolute left-0 right-0 z-[5] border-t-2 border-dashed border-[#272838]/25 pointer-events-none"
+                        />
+                      ))}
+
                       {/* Ghost Drop Preview when moving across courts/times */}
                       {dragPreview?.mode === 'move' && dragPreview.courtId === court.id && (
                         <div
@@ -2264,8 +3351,9 @@ export const CourtScheduleTab: React.FC = () => {
                           : (liveFlagsById.get(it.id) ?? []);
                         const hasFlags = flags.length > 0;
 
+                        const isDone = m.status === 'Completed' || m.status === 'Forfeited';
                         const eventColor = m.event?.calendar_color || '#0EA5E9';
-                        const cardColors = getEventSurfaceColors(eventColor, false);
+                        const cardColors = getEventSurfaceColors(eventColor, false, isDone);
 
                         const catName = m.event?.category?.name;
                         const divName = m.event?.division?.name;
@@ -2280,9 +3368,22 @@ export const CourtScheduleTab: React.FC = () => {
                         const seriesGameLabel = isSeriesGame
                           ? `Game ${m.round_number}/5${m.round_number >= 4 ? ' (If Needed)' : ''}`
                           : null;
+                        const playoffMeta = getPlayoffStageMeta(m.stage, {
+                          isSeriesGame,
+                          roundNumber: m.round_number,
+                        });
+                        const isHighlighted = highlightedItemId === it.id;
                         const stagePool = [
                           m.pool?.name,
-                          isSeriesGame ? seriesGameLabel : m.stage === 'Round Robin' ? 'RR' : m.stage,
+                          playoffMeta
+                            ? isSeriesGame && m.round_number >= 4
+                              ? 'If Needed'
+                              : null
+                            : isSeriesGame
+                              ? seriesGameLabel
+                              : m.stage === 'Round Robin'
+                                ? 'RR'
+                                : m.stage,
                           !isSeriesGame && bestOf > 1 ? `Best of ${bestOf}` : null,
                         ]
                           .filter(Boolean)
@@ -2290,11 +3391,14 @@ export const CourtScheduleTab: React.FC = () => {
 
                         const sA = resolveMatchSide(m.participantA, poolMap, matchMap, true);
                         const sB = resolveMatchSide(m.participantB, poolMap, matchMap, true);
+                        const wonA = Boolean(m.winner_entry_id && m.winner_entry_id === sA.entryId);
+                        const wonB = Boolean(m.winner_entry_id && m.winner_entry_id === sB.entryId);
 
                         return (
                           <div
                             key={it.id}
                             onPointerDown={(e) => startPointerMove(e, it)}
+                            onContextMenu={(e) => openCardContextMenu(e, it, m, flags)}
                             onClick={(e) => {
                               if (e.detail === 0 || lastPointerTypeRef.current === 'touch') {
                                 openScheduleEdit(it);
@@ -2308,16 +3412,18 @@ export const CourtScheduleTab: React.FC = () => {
                               backgroundColor: cardColors.backgroundColor,
                               borderColor: cardColors.borderColor,
                             }}
-                            title={`${catDivLabel} · Match #${m.match_number}${bestOf > 1 ? ` (Best of ${bestOf}, up to ${bestOf} games to ${targetScore})` : ''} · ${sA.names.join(' / ')} vs ${sB.names.join(' / ')} (${formatDisplayTime(startMs)} – ${formatDisplayTime(endMs)}, ${durationMin}m)`}
+                            title={`${playoffMeta ? `${playoffMeta.emoji} ${playoffMeta.label} · ` : ''}${catDivLabel} · Match #${m.match_number}${bestOf > 1 ? ` (Best of ${bestOf}, up to ${bestOf} games to ${targetScore})` : ''} · ${sA.names.join(' / ')} vs ${sB.names.join(' / ')} (${formatDisplayTime(startMs)} – ${formatDisplayTime(endMs)}, ${durationMin}m)`}
                             className={`group absolute rounded-none border pl-2.5 pr-2 py-1 cursor-grab active:cursor-grabbing transition-[box-shadow,border-color] overflow-hidden print-break-inside-avoid ${
                               isActivePreview
                                 ? 'z-30 shadow-lg ring-1 ring-[#272838]/30'
-                                : 'z-10 hover:z-20 hover:shadow-sm'
+                                : isHighlighted
+                                  ? 'z-20 shadow-md ring-2 ring-offset-1 ring-[#272838]'
+                                  : 'z-10 hover:z-20 hover:shadow-sm'
                             }`}
                           >
                             {/* iOS Calendar-Style Solid Vertical Color Band */}
                             <div
-                              className="absolute left-0 top-0 bottom-0 w-[4px]"
+                              className="absolute left-0 top-0 bottom-0 w-[4px] z-[1]"
                               style={{ backgroundColor: cardColors.bandColor }}
                             />
 
@@ -2328,6 +3434,20 @@ export const CourtScheduleTab: React.FC = () => {
                               }}
                               className="flex flex-col gap-0.5 pb-2.5"
                             >
+                              {playoffMeta && (
+                                <div
+                                  style={{
+                                    borderBottomColor: cardColors.borderColor,
+                                    color: cardColors.accentTextColor,
+                                  }}
+                                  className="mb-0.5 border-b pb-[2px] flex items-center gap-1 text-[9px] font-extrabold uppercase tracking-[0.06em] leading-tight"
+                                >
+                                  <span className="text-[11px] leading-none shrink-0" aria-hidden="true">
+                                    {playoffMeta.emoji}
+                                  </span>
+                                  <span className="truncate">{playoffMeta.label}</span>
+                                </div>
+                              )}
                               {/* Top Stack: Time on top, Category & Division underneath */}
                               <div className="flex flex-col gap-0.5">
                                 <div
@@ -2339,21 +3459,26 @@ export const CourtScheduleTab: React.FC = () => {
                                     {formatDisplayTime(startMs)}–{formatDisplayTime(endMs)}
                                   </span>
                                 </div>
-                                <span className="text-[10.5px] font-bold text-[#272838] break-words leading-tight">
+                                <span
+                                  className={`text-[10.5px] font-bold break-words leading-tight ${
+                                    isDone ? 'text-[#3F4557]' : 'text-[#272838]'
+                                  }`}
+                                >
                                   {catDivLabel}
                                 </span>
                               </div>
 
                               {/* Sub-line: Match #, Pool/Stage, Best-of-N, Status & Duration */}
-                              <div className="flex items-start justify-between gap-1 text-[9.5px] text-[#565A70] font-mono-num leading-tight">
+                              <div className="flex items-start justify-between gap-1 text-[9.5px] text-[#464C5E] font-mono-num leading-tight">
                                 <span className="break-words min-w-0">
                                   #{m.match_number}
                                   {stagePool ? ` · ${stagePool}` : ''}
                                 </span>
                                 <span
-                                  className="shrink-0 font-semibold whitespace-nowrap"
+                                  className="inline-flex items-center gap-0.5 shrink-0 font-semibold whitespace-nowrap"
                                   style={{ color: cardColors.accentTextColor }}
                                 >
+                                  {isDone && <Check className="h-2.5 w-2.5 shrink-0" />}
                                   {m.status !== 'Upcoming' ? `${m.status} · ` : ''}
                                   {durationMin}m
                                 </span>
@@ -2381,7 +3506,16 @@ export const CourtScheduleTab: React.FC = () => {
 
                               {/* Full Matchup Details (Side A & Side B — Full Names) */}
                               <div className="pt-0.5 flex flex-col text-[10.5px] leading-[1.2] space-y-0.5">
-                                <div className="break-words font-semibold text-[#272838]">
+                                <div
+                                  className={`flex items-center gap-1 break-words ${
+                                    wonA
+                                      ? 'font-bold text-[#0B4F50]'
+                                      : isDone
+                                        ? 'font-medium text-[#464C5E]'
+                                        : 'font-semibold text-[#272838]'
+                                  }`}
+                                >
+                                  {wonA && <Check className="h-2.5 w-2.5 shrink-0 text-[#0B4F50]" />}
                                   <EntryPlayers
                                     names={sA.names}
                                     isPlaceholder={sA.isPlaceholder}
@@ -2389,7 +3523,16 @@ export const CourtScheduleTab: React.FC = () => {
                                     tone="light"
                                   />
                                 </div>
-                                <div className="break-words font-medium text-[#565A70]">
+                                <div
+                                  className={`flex items-center gap-1 break-words ${
+                                    wonB
+                                      ? 'font-bold text-[#0B4F50]'
+                                      : isDone
+                                        ? 'font-medium text-[#464C5E]'
+                                        : 'font-medium text-[#565A70]'
+                                  }`}
+                                >
+                                  {wonB && <Check className="h-2.5 w-2.5 shrink-0 text-[#0B4F50]" />}
                                   <EntryPlayers
                                     names={sB.names}
                                     isPlaceholder={sB.isPlaceholder}
@@ -2400,12 +3543,33 @@ export const CourtScheduleTab: React.FC = () => {
                               </div>
 
                               {/* Conflict Flag Indicator (auto-clears when resolved) */}
-                              {hasFlags && (
-                                <div className="flex items-start gap-1 text-[9.5px] font-bold text-amber-900 bg-amber-200/90 px-1.5 py-0.5 rounded-none">
-                                  <AlertTriangle className="h-2.5 w-2.5 mt-0.5 shrink-0 text-amber-700" />
-                                  <span className="break-words min-w-0">{flags.join(', ')}</span>
-                                </div>
-                              )}
+                              {hasFlags && (() => {
+                                const isAccepted = isValidatedFlagOverride(it.override_reason);
+                                return (
+                                  <div
+                                    title={
+                                      isAccepted
+                                        ? `${flags.join(', ')} (accepted — right-click card to undo)`
+                                        : `${flags.join(', ')} — right-click card to accept, or click to inspect`
+                                    }
+                                    className={`flex items-start gap-1 text-[9.5px] font-bold px-1.5 py-0.5 rounded-none ${
+                                      isAccepted
+                                        ? 'text-[#127475] bg-[#E4FFE6] border border-[#127475]/25'
+                                        : 'text-amber-900 bg-amber-200/90'
+                                    }`}
+                                  >
+                                    {isAccepted ? (
+                                      <CheckCircle2 className="h-2.5 w-2.5 mt-0.5 shrink-0 text-[#127475]" />
+                                    ) : (
+                                      <AlertTriangle className="h-2.5 w-2.5 mt-0.5 shrink-0 text-amber-700" />
+                                    )}
+                                    <span className="break-words min-w-0">
+                                      {flags.join(', ')}
+                                      {isAccepted ? ' · OK' : ''}
+                                    </span>
+                                  </div>
+                                );
+                              })()}
                             </div>
 
                             {/* Bottom Resize Handle to Extend/Shorten Time */}
@@ -2428,13 +3592,14 @@ export const CourtScheduleTab: React.FC = () => {
               </div>
             </div>
           </div>
+          </>
         )}
       </section>
 
       {/* Edit Schedule Item Modal */}
       {editingItem && (
         <div className="no-print fixed inset-0 z-50 flex items-center justify-center bg-[#1B1C28]/75 p-4 backdrop-blur-sm">
-          <div className="w-full max-w-md rounded-[20px] bg-white p-5 space-y-4 border border-[#CBE9D3]">
+          <div className="w-full max-w-md max-h-[90vh] overflow-y-auto rounded-[20px] bg-white p-5 space-y-4 border border-[#CBE9D3]">
             {(() => {
               const editMatch = matchMap.get(editingItem.match_id);
               const editBestOf =
@@ -2541,22 +3706,41 @@ export const CourtScheduleTab: React.FC = () => {
 
               {/* Live Rule-Check Preview */}
               <div
-                className={`rounded-[10px] px-3 py-2 text-xs font-semibold flex items-center gap-2 border ${
+                className={`rounded-[10px] px-3 py-2 text-xs border space-y-1.5 ${
                   modalRulePreview.length > 0
-                    ? 'bg-amber-50 border-amber-300 text-amber-800'
+                    ? modalRulePreview.some((d) => d.severity === 'error')
+                      ? 'bg-red-50 border-red-200 text-red-900'
+                      : 'bg-amber-50 border-amber-300 text-amber-900'
                     : 'bg-[#E4FFE6]/75 border-[#CBE9D3] text-[#127475]'
                 }`}
               >
                 {modalRulePreview.length > 0 ? (
                   <>
-                    <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600" />
-                    <span>Rule warning: {modalRulePreview.join(', ')}</span>
+                    <div className="font-semibold flex items-center gap-2">
+                      <AlertTriangle
+                        className={`h-4 w-4 shrink-0 ${
+                          modalRulePreview.some((d) => d.severity === 'error')
+                            ? 'text-red-600'
+                            : 'text-amber-600'
+                        }`}
+                      />
+                      <span>
+                        Rule warning: {modalRulePreview.map((d) => d.label).join(', ')}
+                      </span>
+                    </div>
+                    <ul className="pl-6 list-disc space-y-0.5 text-[11px] font-normal leading-snug">
+                      {modalRulePreview.flatMap((d) =>
+                        d.reasons.map((reason) => (
+                          <li key={`${d.kind}-${reason}`}>{reason}</li>
+                        ))
+                      )}
+                    </ul>
                   </>
                 ) : (
-                  <>
+                  <div className="font-semibold flex items-center gap-2">
                     <CheckCircle2 className="h-4 w-4 shrink-0 text-[#127475]" />
                     <span>Conflict-free slot</span>
-                  </>
+                  </div>
                 )}
               </div>
 
@@ -2584,22 +3768,67 @@ export const CourtScheduleTab: React.FC = () => {
               </label>
             </div>
 
-            <div className="flex justify-end gap-2 pt-2">
-              <button
-                type="button"
-                onClick={() => setEditingItem(null)}
-                className="h-9 rounded-[10px] border border-[#CBE9D3] px-4 text-xs font-semibold cursor-pointer"
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                onClick={saveScheduleEdit}
-                className="h-9 rounded-[10px] bg-[#E4FF1A] px-4 text-xs font-semibold text-[#272838] cursor-pointer"
-              >
-                Save Slot
-              </button>
-            </div>
+            {(() => {
+              const editMatch = matchMap.get(editingItem.match_id);
+              const canResetMatch = Boolean(editMatch && hasMatchProgress(editMatch));
+              return (
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
+                  {canResetMatch && editMatch ? (
+                    confirmResetMatchId === editMatch.id ? (
+                      <div className="inline-flex items-center gap-1.5">
+                        <span className="text-[11px] font-semibold text-[#B91C1C]">Reset?</span>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => void handleResetSingleMatch(editMatch)}
+                          className="h-8 rounded-[8px] bg-[#B91C1C] px-2.5 text-[11px] font-semibold text-white hover:bg-[#991B1B] cursor-pointer disabled:opacity-50"
+                        >
+                          Yes
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmResetMatchId(null)}
+                          className="h-8 rounded-[8px] border border-[#CBE9D3] px-2.5 text-[11px] font-semibold text-[#272838] cursor-pointer"
+                        >
+                          No
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => setConfirmResetMatchId(editMatch.id)}
+                        className="inline-flex h-9 items-center gap-1.5 rounded-[10px] border border-[#FCA5A5] px-3 text-xs font-semibold text-[#B91C1C] hover:bg-[#FEF2F2] cursor-pointer disabled:opacity-50"
+                      >
+                        <RotateCcw className="h-3.5 w-3.5" />
+                        Reset game progress
+                      </button>
+                    )
+                  ) : (
+                    <span />
+                  )}
+                  <div className="flex justify-end gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setConfirmResetMatchId(null);
+                        setEditingItem(null);
+                      }}
+                      className="h-9 rounded-[10px] border border-[#CBE9D3] px-4 text-xs font-semibold cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      onClick={saveScheduleEdit}
+                      className="h-9 rounded-[10px] bg-[#E4FF1A] px-4 text-xs font-semibold text-[#272838] cursor-pointer"
+                    >
+                      Save Slot
+                    </button>
+                  </div>
+                </div>
+              );
+            })()}
           </div>
         </div>
       )}
@@ -2733,8 +3962,10 @@ export const CourtScheduleTab: React.FC = () => {
                 Reset schedule?
               </h3>
               <p className="text-xs text-[#565A70] leading-relaxed">
-                This clears all scheduled match slots, awarding blocks, and schedule versions for
-                this tournament. Your draws, pools, and matches will remain intact.
+                This clears all scheduled match slots, awarding blocks, and schedule versions, and
+                resets all game progress (scores, statuses, winners, umpire assignments, player
+                calls, signatures, challenges, resolved playoff slots, standings, and awards) back
+                to Upcoming. Your draws, pools, and player entries will remain intact.
               </p>
             </div>
             <div className="flex justify-end gap-2 pt-1">
@@ -2752,6 +3983,68 @@ export const CourtScheduleTab: React.FC = () => {
                 className="h-9 rounded-[10px] bg-[#B91C1C] px-4 text-xs font-semibold text-white hover:bg-[#991B1B] cursor-pointer disabled:opacity-50"
               >
                 Reset Schedule
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Auto-Schedule With Existing Match Progress Modal */}
+      {pendingAutoSchedule && (
+        <div className="no-print fixed inset-0 z-50 flex items-center justify-center bg-[#1B1C28]/75 p-4 backdrop-blur-sm">
+          <div className="w-full max-w-md rounded-[20px] bg-white p-5 space-y-4 border border-[#CBE9D3] shadow-2xl">
+            <div className="space-y-1.5">
+              <h3 className="font-display text-xl font-semibold tracking-[-0.02em] text-[#272838]">
+                Matches already in progress
+              </h3>
+              <p className="text-xs text-[#565A70] leading-relaxed">
+                {matchesWithProgressCount} match
+                {matchesWithProgressCount === 1 ? ' has' : 'es have'} recorded progress (scores,
+                statuses, winners, umpire assignments, or calls). Do you want to reset all game
+                progress back to Upcoming when generating the new schedule, or keep existing
+                results in a new draft?
+              </p>
+            </div>
+            <div className="flex flex-col gap-2 pt-1">
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => {
+                  const pending = pendingAutoSchedule;
+                  setPendingAutoSchedule(null);
+                  void handleAutoSchedule(pending.overrideSettings, pending.overridePreschedule, {
+                    progressMode: 'reset',
+                  });
+                }}
+                className="inline-flex h-10 w-full items-center justify-center gap-1.5 rounded-[10px] bg-[#B91C1C] px-4 text-xs font-semibold text-white hover:bg-[#991B1B] cursor-pointer disabled:opacity-50"
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+                Reset Progress &amp; Re-Schedule
+              </button>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => {
+                  const pending = pendingAutoSchedule;
+                  setPendingAutoSchedule(null);
+                  void handleAutoSchedule(pending.overrideSettings, pending.overridePreschedule, {
+                    progressMode: 'keep',
+                  });
+                }}
+                className="inline-flex h-10 w-full items-center justify-center gap-1.5 rounded-[10px] bg-[#E4FF1A] px-4 text-xs font-semibold text-[#272838] hover:brightness-95 cursor-pointer disabled:opacity-50"
+              >
+                <Sparkles className="h-3.5 w-3.5" />
+                Keep Progress &amp; New Draft
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setPendingAutoSchedule(null);
+                  void refreshActiveTournament();
+                }}
+                className="h-9 w-full rounded-[10px] border border-[#CBE9D3] px-4 text-xs font-semibold text-[#272838] hover:bg-[#F8FDF9] cursor-pointer"
+              >
+                Cancel
               </button>
             </div>
           </div>
@@ -2796,9 +4089,9 @@ export const CourtScheduleTab: React.FC = () => {
                   className="mt-0.5 h-4 w-4 accent-[#127475]"
                 />
                 <span>
-                  <strong className="block text-[#272838]">No 3 consecutive games</strong>
+                  <strong className="block text-[#272838]">No 3 consecutive games per pair</strong>
                   <span className="text-[11px] text-[#565A70]">
-                    Ensure players get a full rest break after 2 consecutive matches instead of playing 3 or more in a row.
+                    Ensure each pair (or singles player) gets a full rest break after 2 consecutive matches instead of playing 3 or more in a row.
                   </span>
                 </span>
               </label>
@@ -2848,11 +4141,12 @@ export const CourtScheduleTab: React.FC = () => {
                 <strong className="font-mono-num">
                   {Math.max(0, draftMinRest) + Math.max(0, draftTransferMin)}m
                 </strong>{' '}
-                · Long wait flag: <strong className="font-mono-num">&gt;{Math.max(0, draftMaxWait)}m</strong>
+                · Max wait (incl. other matches &amp; transfer/gap):{' '}
+                <strong className="font-mono-num">{Math.max(0, draftMaxWait)}m</strong>
                 {draftPreventThreeConsecutive && (
                   <>
                     {' '}
-                    · Break after 2 consecutive:{' '}
+                    · Break after 2 consecutive (per pair):{' '}
                     <strong className="font-mono-num">
                       {Math.round(
                         getConsecutiveBreakMs(
@@ -2864,6 +4158,19 @@ export const CourtScheduleTab: React.FC = () => {
                     </strong>
                   </>
                 )}
+              </div>
+
+              <div className="rounded-[10px] bg-[#F8FDF9] border border-[#CBE9D3] px-3 py-2.5 space-y-1">
+                <div className="text-[10px] font-semibold uppercase tracking-[0.08em] text-[#127475]">
+                  Auto-Schedule Rule Priority (Highest → Lowest)
+                </div>
+                <ol className="list-decimal list-inside space-y-0.5 text-[11px] text-[#565A70]">
+                  {SCHEDULE_RULE_HIERARCHY.map((rule) => (
+                    <li key={rule} className="leading-snug">
+                      {rule}
+                    </li>
+                  ))}
+                </ol>
               </div>
             </div>
 
@@ -2993,8 +4300,14 @@ export const CourtScheduleTab: React.FC = () => {
                                   if (!m) return null;
                                   const sMs = new Date(it.planned_start_at).getTime();
                                   const eMs = new Date(it.planned_end_at).getTime();
+                                  const isDone =
+                                    m.status === 'Completed' || m.status === 'Forfeited';
                                   const eventColor = m.event?.calendar_color || '#0EA5E9';
-                                  const cardColors = getEventSurfaceColors(eventColor, false);
+                                  const cardColors = getEventSurfaceColors(
+                                    eventColor,
+                                    false,
+                                    isDone
+                                  );
                                   const catDiv =
                                     [m.event?.category?.name, m.event?.division?.name]
                                       .filter(Boolean)
@@ -3020,10 +4333,14 @@ export const CourtScheduleTab: React.FC = () => {
                                     matchMap,
                                     true
                                   );
+                                  const playoffMeta = getPlayoffStageMeta(m.stage, {
+                                    isSeriesGame,
+                                    roundNumber: m.round_number,
+                                  });
                                   return (
                                     <div
                                       key={it.id}
-                                      className="border px-1.5 py-1 print-break-inside-avoid"
+                                      className="border px-1.5 py-1 print-break-inside-avoid overflow-hidden"
                                       style={{
                                         backgroundColor: cardColors.backgroundColor,
                                         borderColor: cardColors.borderColor,
@@ -3031,14 +4348,40 @@ export const CourtScheduleTab: React.FC = () => {
                                         borderLeftColor: cardColors.bandColor,
                                       }}
                                     >
-                                      <div className="flex flex-col gap-0.5">
-                                        <span
-                                          className="font-mono-num text-[9px] font-semibold leading-tight"
-                                          style={{ color: cardColors.accentTextColor }}
+                                      {playoffMeta && (
+                                        <div
+                                          style={{
+                                            borderBottomColor: cardColors.borderColor,
+                                            color: cardColors.accentTextColor,
+                                          }}
+                                          className="mb-0.5 border-b pb-[1.5px] flex items-center gap-1 text-[8px] font-extrabold uppercase tracking-[0.06em] leading-tight"
                                         >
-                                          {formatDisplayTime(sMs)}–{formatDisplayTime(eMs)}
-                                        </span>
-                                        <span className="font-bold text-[10px] leading-tight">
+                                          <span className="text-[9.5px] leading-none shrink-0" aria-hidden="true">
+                                            {playoffMeta.emoji}
+                                          </span>
+                                          <span className="truncate">{playoffMeta.label}</span>
+                                        </div>
+                                      )}
+                                      <div className="flex flex-col gap-0.5">
+                                        <div className="flex items-center justify-between gap-1">
+                                          <span
+                                            className="font-mono-num text-[9px] font-semibold leading-tight"
+                                            style={{ color: cardColors.accentTextColor }}
+                                          >
+                                            {formatDisplayTime(sMs)}–{formatDisplayTime(eMs)}
+                                          </span>
+                                          {isDone && (
+                                            <span className="inline-flex items-center gap-0.5 text-[8px] font-bold text-[#373D4F] shrink-0">
+                                              <Check className="h-2.5 w-2.5 shrink-0" />
+                                              {m.status === 'Forfeited' ? 'Forfeited' : 'Final'}
+                                            </span>
+                                          )}
+                                        </div>
+                                        <span
+                                          className={`font-bold text-[10px] leading-tight ${
+                                            isDone ? 'text-[#3F4557]' : 'text-[#272838]'
+                                          }`}
+                                        >
                                           {catDiv}
                                         </span>
                                       </div>
@@ -3210,10 +4553,13 @@ export const CourtScheduleTab: React.FC = () => {
                                           if (!m) return null;
                                           const sMs = new Date(it.planned_start_at).getTime();
                                           const eMs = new Date(it.planned_end_at).getTime();
+                                          const isDone =
+                                            m.status === 'Completed' || m.status === 'Forfeited';
                                           const eventColor = m.event?.calendar_color || '#0EA5E9';
                                           const cardColors = getEventSurfaceColors(
                                             eventColor,
-                                            false
+                                            false,
+                                            isDone
                                           );
                                           const catDiv =
                                             [m.event?.category?.name, m.event?.division?.name]
@@ -3240,10 +4586,14 @@ export const CourtScheduleTab: React.FC = () => {
                                             matchMap,
                                             true
                                           );
+                                          const playoffMeta = getPlayoffStageMeta(m.stage, {
+                                            isSeriesGame,
+                                            roundNumber: m.round_number,
+                                          });
                                           return (
                                             <div
                                               key={it.id}
-                                              className="border px-2 py-1"
+                                              className="border px-2 py-1 overflow-hidden"
                                               style={{
                                                 backgroundColor: cardColors.backgroundColor,
                                                 borderColor: cardColors.borderColor,
@@ -3251,15 +4601,43 @@ export const CourtScheduleTab: React.FC = () => {
                                                 borderLeftColor: cardColors.bandColor,
                                               }}
                                             >
-                                              <div className="flex flex-col gap-0.5">
-                                                <span
-                                                  className="font-mono-num text-[9.5px] font-semibold leading-tight"
-                                                  style={{ color: cardColors.accentTextColor }}
+                                              {playoffMeta && (
+                                                <div
+                                                  style={{
+                                                    borderBottomColor: cardColors.borderColor,
+                                                    color: cardColors.accentTextColor,
+                                                  }}
+                                                  className="mb-0.5 border-b pb-[2px] flex items-center gap-1 text-[8.5px] font-extrabold uppercase tracking-[0.06em] leading-tight"
                                                 >
-                                                  {formatDisplayTime(sMs)}–
-                                                  {formatDisplayTime(eMs)}
-                                                </span>
-                                                <span className="font-bold text-[11px] leading-tight">
+                                                  <span className="text-[10px] leading-none shrink-0" aria-hidden="true">
+                                                    {playoffMeta.emoji}
+                                                  </span>
+                                                  <span className="truncate">{playoffMeta.label}</span>
+                                                </div>
+                                              )}
+                                              <div className="flex flex-col gap-0.5">
+                                                <div className="flex items-center justify-between gap-1">
+                                                  <span
+                                                    className="font-mono-num text-[9.5px] font-semibold leading-tight"
+                                                    style={{ color: cardColors.accentTextColor }}
+                                                  >
+                                                    {formatDisplayTime(sMs)}–
+                                                    {formatDisplayTime(eMs)}
+                                                  </span>
+                                                  {isDone && (
+                                                    <span className="inline-flex items-center gap-0.5 text-[8.5px] font-bold text-[#373D4F] shrink-0">
+                                                      <Check className="h-2.5 w-2.5 shrink-0" />
+                                                      {m.status === 'Forfeited'
+                                                        ? 'Forfeited'
+                                                        : 'Final'}
+                                                    </span>
+                                                  )}
+                                                </div>
+                                                <span
+                                                  className={`font-bold text-[11px] leading-tight ${
+                                                    isDone ? 'text-[#3F4557]' : 'text-[#272838]'
+                                                  }`}
+                                                >
                                                   {catDiv}
                                                 </span>
                                               </div>
@@ -3313,6 +4691,266 @@ export const CourtScheduleTab: React.FC = () => {
         busy={busy}
         onSaveConfig={handleSavePreschedule}
       />
+
+      {cardContextMenu && (() => {
+        const liveItem =
+          effectiveScheduleItems.find((it) => it.id === cardContextMenu.item.id) ??
+          cardContextMenu.item;
+        const liveMatch = matchMap.get(liveItem.match_id);
+        const canResetMatch = Boolean(liveMatch && hasMatchProgress(liveMatch));
+        const liveFlags = liveFlagsById.get(liveItem.id) ?? cardContextMenu.flags;
+        const isAccepted = isValidatedFlagOverride(liveItem.override_reason);
+        const startMs = new Date(liveItem.planned_start_at).getTime();
+        const endMs = new Date(liveItem.planned_end_at).getTime();
+        return (
+          <div
+            ref={cardContextMenuRef}
+            role="menu"
+            style={{ left: `${cardContextMenu.x}px`, top: `${cardContextMenu.y}px` }}
+            onContextMenu={(e) => e.preventDefault()}
+            className="no-print fixed z-50 w-[236px] rounded-[14px] border border-[#CBE9D3] bg-white shadow-2xl overflow-hidden text-xs text-[#272838]"
+          >
+            <div className="px-3 py-2 border-b border-[#E4FFE6] bg-[#F8FDF9] space-y-0.5">
+              <div className="font-mono-num font-bold text-[11px] text-[#272838]">
+                Match #{cardContextMenu.matchNumber} · {cardContextMenu.courtName}
+              </div>
+              <div className="font-mono-num text-[10px] text-[#565A70]">
+                {formatDisplayTime(startMs)}–{formatDisplayTime(endMs)}
+              </div>
+              {liveFlags.length > 0 && (
+                <div
+                  className={`text-[10px] font-semibold truncate pt-0.5 ${
+                    isAccepted ? 'text-[#127475]' : 'text-amber-700'
+                  }`}
+                >
+                  {liveFlags.join(', ')}
+                  {isAccepted ? ' · Accepted' : ''}
+                </div>
+              )}
+            </div>
+            <div className="p-1.5 space-y-0.5">
+              {liveFlags.length > 0 && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setCardContextMenu(null);
+                    void handleToggleAcceptFlag(liveItem, !isAccepted);
+                  }}
+                  className={`w-full flex items-center gap-2 rounded-[9px] px-2.5 py-2 text-left text-xs font-semibold cursor-pointer transition-colors ${
+                    isAccepted
+                      ? 'text-amber-800 hover:bg-amber-50'
+                      : 'text-[#127475] hover:bg-[#E4FFE6]'
+                  }`}
+                >
+                  {isAccepted ? (
+                    <>
+                      <Undo2 className="h-3.5 w-3.5 shrink-0" />
+                      <span>Undo accepted flag{liveFlags.length > 1 ? 's' : ''}</span>
+                    </>
+                  ) : (
+                    <>
+                      <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                      <span>Accept flag{liveFlags.length > 1 ? 's' : ''}</span>
+                    </>
+                  )}
+                </button>
+              )}
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setCardContextMenu(null);
+                  openScheduleEdit(liveItem);
+                }}
+                className="w-full flex items-center gap-2 rounded-[9px] px-2.5 py-2 text-left text-xs font-medium text-[#272838] hover:bg-[#F8FDF9] cursor-pointer transition-colors"
+              >
+                <Edit3 className="h-3.5 w-3.5 text-[#127475] shrink-0" />
+                <span>{liveFlags.length > 0 ? 'Inspect & Edit slot' : 'Edit slot'}</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setCardContextMenu(null);
+                  void commitScheduleItemChange(liveItem.id, { is_locked: !liveItem.is_locked });
+                }}
+                className="w-full flex items-center gap-2 rounded-[9px] px-2.5 py-2 text-left text-xs font-medium text-[#272838] hover:bg-[#F8FDF9] cursor-pointer transition-colors"
+              >
+                {liveItem.is_locked ? (
+                  <>
+                    <Unlock className="h-3.5 w-3.5 text-[#565A70] shrink-0" />
+                    <span>Unlock slot</span>
+                  </>
+                ) : (
+                  <>
+                    <Lock className="h-3.5 w-3.5 text-[#565A70] shrink-0" />
+                    <span>Lock slot</span>
+                  </>
+                )}
+              </button>
+              {canResetMatch && liveMatch && (
+                <div className="mt-1 border-t border-[#E4FFE6] pt-1">
+                  {confirmResetMatchId === liveMatch.id ? (
+                    <div className="flex items-center justify-between gap-1.5 rounded-[9px] bg-[#FEF2F2] px-2.5 py-1.5">
+                      <span className="text-[11px] font-semibold text-[#B91C1C]">
+                        Reset progress?
+                      </span>
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => void handleResetSingleMatch(liveMatch)}
+                          className="rounded-[6px] bg-[#B91C1C] px-2 py-1 text-[10.5px] font-semibold text-white hover:bg-[#991B1B] cursor-pointer disabled:opacity-50"
+                        >
+                          Yes
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmResetMatchId(null)}
+                          className="rounded-[6px] border border-[#FCA5A5] bg-white px-2 py-1 text-[10.5px] font-semibold text-[#272838] cursor-pointer"
+                        >
+                          No
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      disabled={busy}
+                      onClick={() => setConfirmResetMatchId(liveMatch.id)}
+                      className="w-full flex items-center gap-2 rounded-[9px] px-2.5 py-2 text-left text-xs font-semibold text-[#B91C1C] hover:bg-[#FEF2F2] cursor-pointer transition-colors disabled:opacity-50"
+                    >
+                      <RotateCcw className="h-3.5 w-3.5 shrink-0" />
+                      <span>Reset game progress</span>
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+        );
+      })()}
+
+      {saveDraftModalOpen && (
+        <div className="no-print fixed inset-0 z-50 flex items-center justify-center bg-[#1B1C28]/75 p-4 backdrop-blur-sm">
+          <div className="w-full max-w-md rounded-[20px] bg-white p-5 space-y-4 border border-[#CBE9D3] shadow-2xl">
+            <div className="flex items-start justify-between gap-2">
+              <div className="space-y-0.5">
+                <h3 className="font-display text-xl font-semibold tracking-[-0.02em] text-[#272838]">
+                  Save Draft Schedule
+                </h3>
+                <p className="text-[11.5px] text-[#565A70]">
+                  Keep your current timetable (including edits, locks, and accepted flags) so you
+                  can switch back or compare later.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSaveDraftModalOpen(false)}
+                aria-label="Close save draft modal"
+                className="h-8 w-8 inline-flex items-center justify-center rounded-[10px] border border-[#CBE9D3] text-[#565A70] hover:text-[#272838] cursor-pointer shrink-0"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="space-y-3 text-xs">
+              <div>
+                <label className="block font-semibold text-[#565A70] mb-1">
+                  Draft Name (optional)
+                </label>
+                <input
+                  type="text"
+                  autoFocus
+                  value={draftNameInput}
+                  onChange={(e) => setDraftNameInput(e.target.value)}
+                  placeholder="e.g. Option A — Morning 4-Wave"
+                  className="h-9 w-full rounded-[10px] border border-[#CBE9D3] px-3 text-xs text-[#272838]"
+                />
+              </div>
+
+              <label className="flex items-start gap-2 rounded-[10px] border border-[#CBE9D3] bg-[#F8FDF9] px-3 py-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={draftDuplicateCopy || activeScheduleVersion?.status === 'Published'}
+                  disabled={activeScheduleVersion?.status === 'Published'}
+                  onChange={(e) => setDraftDuplicateCopy(e.target.checked)}
+                  className="mt-0.5 h-4 w-4 accent-[#127475]"
+                />
+                <span className="text-[11px] text-[#272838] leading-snug">
+                  <strong>Save as a separate duplicate copy</strong>
+                  <span className="block text-[#565A70]">
+                    {activeScheduleVersion?.status === 'Published'
+                      ? 'Required because the current version is Published.'
+                      : 'Creates a brand-new draft version while keeping the current version untouched.'}
+                  </span>
+                </span>
+              </label>
+
+              <div className="rounded-[10px] bg-[#E4FFE6]/70 border border-[#CBE9D3] px-3 py-2 text-[11px] text-[#272838] font-mono-num">
+                Current:{' '}
+                <strong>
+                  {activeScheduleVersion
+                    ? formatScheduleVersionShort(activeScheduleVersion)
+                    : 'Unsaved'}
+                </strong>{' '}
+                · {effectiveScheduleItems.length} matches · {totalConflictCount} flagged
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => setSaveDraftModalOpen(false)}
+                className="h-9 rounded-[10px] border border-[#CBE9D3] px-3.5 text-xs font-semibold text-[#565A70] cursor-pointer disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void handleSaveDraft(false)}
+                className="inline-flex h-9 items-center gap-1.5 rounded-[10px] border border-[#127475] bg-white px-3.5 text-xs font-semibold text-[#127475] hover:bg-[#E4FFE6]/60 cursor-pointer disabled:opacity-50"
+              >
+                <Save className="h-3.5 w-3.5" />
+                Save Draft
+              </button>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void handleSaveDraft(true)}
+                className="inline-flex h-9 items-center gap-1.5 rounded-[10px] bg-[#E4FF1A] px-3.5 text-xs font-semibold text-[#272838] cursor-pointer disabled:opacity-50"
+              >
+                <Sparkles className="h-3.5 w-3.5" />
+                Save &amp; Generate Another
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {activeTournament && settings && (
+        <FlagValidationModal
+          open={flagAuditOpen}
+          onClose={() => setFlagAuditOpen(false)}
+          items={effectiveScheduleItems}
+          dayItems={dayScheduleItems}
+          scheduleDates={scheduleDates}
+          activeDate={activeDate}
+          matches={matches}
+          courts={courts}
+          pools={pools}
+          tournament={activeTournament}
+          settings={settings}
+          busy={busy}
+          onEditItem={handleEditFlaggedItem}
+          onToggleAccept={handleToggleAcceptFlag}
+          onSyncFlags={handleSyncAllFlags}
+        />
+      )}
     </div>
   );
 };

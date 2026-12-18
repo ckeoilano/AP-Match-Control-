@@ -605,8 +605,16 @@ export const TournamentPublicPage: React.FC<TournamentPublicPageProps> = ({
                             : '—';
                         const sideA = resolveMatchSide(m.participantA, poolLookup, matchLookup);
                         const sideB = resolveMatchSide(m.participantB, poolLookup, matchLookup);
+                        const isDone = m.status === 'Completed' || m.status === 'Forfeited';
                         return (
-                          <tr key={m.id} className="hover:bg-[#E4FFE6]/35">
+                          <tr
+                            key={m.id}
+                            className={
+                              isDone
+                                ? 'bg-[#E9EDF2]/85 text-[#464C5E] hover:bg-[#E2E7EE]'
+                                : 'hover:bg-[#E4FFE6]/35'
+                            }
+                          >
                             <td className="px-3.5 py-2.5 font-mono-num font-bold">#{m.match_number}</td>
                             <td className="px-3 py-2.5 font-mono-num">
                               {formatTime(
@@ -638,20 +646,24 @@ export const TournamentPublicPage: React.FC<TournamentPublicPageProps> = ({
                                   names={sideA.names}
                                   isPlaceholder={sideA.isPlaceholder}
                                   layout="inline"
-                                  className="font-semibold text-[#272838]"
+                                  className={`font-semibold ${isDone ? 'text-[#3F4557]' : 'text-[#272838]'}`}
                                 />
                                 <div className="border-t border-[#CBE9D3]/70 pt-1">
                                   <EntryPlayers
                                     names={sideB.names}
                                     isPlaceholder={sideB.isPlaceholder}
                                     layout="inline"
-                                    className="font-semibold text-[#272838]"
+                                    className={`font-semibold ${isDone ? 'text-[#3F4557]' : 'text-[#272838]'}`}
                                   />
                                 </div>
                               </div>
                             </td>
                             <td className="px-3 py-2.5 font-mono-num font-bold">{scoreText}</td>
-                            <td className="px-3.5 py-2.5 text-xs font-semibold text-[#127475]">
+                            <td
+                              className={`px-3.5 py-2.5 text-xs font-semibold ${
+                                isDone ? 'text-[#373D4F]' : 'text-[#127475]'
+                              }`}
+                            >
                               {m.status}
                             </td>
                           </tr>

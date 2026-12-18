@@ -1125,8 +1125,51 @@ export function savePrescheduleConfig(tournamentId: string, config: PrescheduleC
   }
 }
 
+export const DEFAULT_MAX_WAIT_MINUTES = 30;
+export const DEFAULT_DIVISION_WAVE_SIZE = 4;
+
+export const SCHEDULE_RULE_HIERARCHY = [
+  'Maximize court usage at all times (keep every active court filled with minimal idle gaps)',
+  'No conflicting schedule for courts or players (no overlaps; respect rest & transfer buffers)',
+  'No 3 consecutive games per pair on the same day',
+  'Next game per player within max wait time (default 30 min, including other matches and transfer/gap time)',
+  'Finish the first 4 divisions before starting other divisions (for divided awarding ceremonies)',
+  'No games scheduled beyond tournament operating hours',
+] as const;
+
 export function getConsecutiveBreakMs(minRestMs: number, transferMs: number): number {
-  return Math.max(10 * 60_000, minRestMs + transferMs);
+  return Math.max(10 * 60_000, minRestMs + transferMs + 5 * 60_000);
+}
+
+function getEntryPairKey(
+  part: (MatchParticipant & { entry?: HydratedEntry }) | undefined,
+  entryMap?: Map<string, HydratedEntry>
+): string | null {
+  if (!part) return null;
+  const hydratedEnt = part.entry ?? (part.entry_id ? entryMap?.get(part.entry_id) : undefined);
+  if (hydratedEnt?.players && hydratedEnt.players.length > 0) {
+    return hydratedEnt.players
+      .map((p) => p.id)
+      .slice()
+      .sort()
+      .join('|');
+  }
+  if (part.entry_id) {
+    return `entry:${part.entry_id}`;
+  }
+  return null;
+}
+
+function getMatchPairKeys(
+  m: HydratedMatch,
+  entryMap?: Map<string, HydratedEntry>
+): string[] {
+  const keys = new Set<string>();
+  const sideA = getEntryPairKey(m.participantA, entryMap);
+  const sideB = getEntryPairKey(m.participantB, entryMap);
+  if (sideA) keys.add(sideA);
+  if (sideB) keys.add(sideB);
+  return Array.from(keys);
 }
 
 interface TimelineSlot {
@@ -1240,6 +1283,8 @@ export interface AutoScheduleResult {
   flaggedCount: number;
   strategyName?: string;
   generationsEvaluated?: number;
+  outputSignature?: string;
+  isAlternative?: boolean;
 }
 
 interface ScheduleStrategyConfig {
@@ -1248,59 +1293,103 @@ interface ScheduleStrategyConfig {
   interleaveEvents: boolean;
   concurrentDivisionWindow: number | null;
   strictWindow: boolean;
+  waveBatching?: boolean;
   finishStartedFirst?: boolean;
   useExactCustomMatchOrder?: boolean;
+  allowConsecutiveToFillCourt?: boolean;
+  maxWaitMode?: 'none' | 'urgent' | 'longest';
   matchSortMode: 'default' | 'most-constrained' | 'longest-first' | 'shortest-first';
   preferEmptyCourtOnMatchTie?: boolean;
 }
 
 interface ScheduleEvaluationScore {
-  hardViolations: number;
-  outsideHoursCount: number;
-  flaggedCount: number;
-  totalFlags: number;
-  priorityStartPenalty: number;
+  // 1. Court usage all the time
   emptyCourts: number;
-  categoryFinishSumMs: number;
+  courtIdleMs: number;
+  // 2. No conflicting schedule of the court and the players
+  conflictViolations: number;
+  // 3. No consecutive games of 3 per pair
+  consecutivePairViolations: number;
+  // 4. Next game of players max 30 mins (includes other matches & transfer/gap time)
+  longWaitViolations: number;
+  longWaitExcessMs: number;
+  // 5. Finish first 4 divisions before doing other divisions
+  waveOverlapMatchCount: number;
+  waveOverlapMs: number;
+  priorityStartPenalty: number;
+  firstWaveEndMs: number;
   divisionFinishSumMs: number;
+  categoryFinishSumMs: number;
+  // 6. No games beyond tournament hours
+  outsideHoursCount: number;
+  outsideHoursExcessMs: number;
+  // Final deterministic tie-breakers
+  flaggedCount: number;
   makespanEndMs: number;
   courtSpread: number;
 }
 
-const HARD_CONSTRAINT_FLAGS = new Set([
+const CONFLICT_CONSTRAINT_FLAGS = new Set([
   'Court conflict',
   'Player overlap',
   'Short rest',
-  '3+ consecutive',
 ]);
 
 function isBetterScheduleScore(
   candidate: ScheduleEvaluationScore,
   best: ScheduleEvaluationScore
 ): boolean {
-  if (candidate.hardViolations !== best.hardViolations) {
-    return candidate.hardViolations < best.hardViolations;
+  // Rule 1: Court usage all the time
+  if (candidate.emptyCourts !== best.emptyCourts) {
+    return candidate.emptyCourts < best.emptyCourts;
   }
-  if (candidate.outsideHoursCount !== best.outsideHoursCount) {
-    return candidate.outsideHoursCount < best.outsideHoursCount;
+  if (candidate.courtIdleMs !== best.courtIdleMs) {
+    return candidate.courtIdleMs < best.courtIdleMs;
   }
-  if (candidate.flaggedCount !== best.flaggedCount) {
-    return candidate.flaggedCount < best.flaggedCount;
+  // Rule 2: No conflicting schedule of the court and the players
+  if (candidate.conflictViolations !== best.conflictViolations) {
+    return candidate.conflictViolations < best.conflictViolations;
   }
-  if (candidate.totalFlags !== best.totalFlags) {
-    return candidate.totalFlags < best.totalFlags;
+  // Rule 3: No consecutive games of 3 per pair
+  if (candidate.consecutivePairViolations !== best.consecutivePairViolations) {
+    return candidate.consecutivePairViolations < best.consecutivePairViolations;
+  }
+  // Rule 4: Next game of players max 30 mins (includes other matches & transfer/gap time)
+  if (candidate.longWaitViolations !== best.longWaitViolations) {
+    return candidate.longWaitViolations < best.longWaitViolations;
+  }
+  if (candidate.longWaitExcessMs !== best.longWaitExcessMs) {
+    return candidate.longWaitExcessMs < best.longWaitExcessMs;
+  }
+  // Rule 5: Finish first 4 divisions before doing other divisions
+  if (candidate.waveOverlapMatchCount !== best.waveOverlapMatchCount) {
+    return candidate.waveOverlapMatchCount < best.waveOverlapMatchCount;
+  }
+  if (candidate.waveOverlapMs !== best.waveOverlapMs) {
+    return candidate.waveOverlapMs < best.waveOverlapMs;
   }
   if (candidate.priorityStartPenalty !== best.priorityStartPenalty) {
     return candidate.priorityStartPenalty < best.priorityStartPenalty;
   }
-  if (candidate.emptyCourts !== best.emptyCourts) {
-    return candidate.emptyCourts < best.emptyCourts;
+  if (candidate.firstWaveEndMs !== best.firstWaveEndMs) {
+    return candidate.firstWaveEndMs < best.firstWaveEndMs;
+  }
+  if (candidate.divisionFinishSumMs !== best.divisionFinishSumMs) {
+    return candidate.divisionFinishSumMs < best.divisionFinishSumMs;
   }
   if (candidate.categoryFinishSumMs !== best.categoryFinishSumMs) {
     return candidate.categoryFinishSumMs < best.categoryFinishSumMs;
   }
-  if (candidate.divisionFinishSumMs !== best.divisionFinishSumMs) {
-    return candidate.divisionFinishSumMs < best.divisionFinishSumMs;
+  // Rule 6: No games beyond tournament hours
+  if (candidate.outsideHoursCount !== best.outsideHoursCount) {
+    return candidate.outsideHoursCount < best.outsideHoursCount;
+  }
+  if (candidate.outsideHoursExcessMs !== best.outsideHoursExcessMs) {
+    return candidate.outsideHoursExcessMs < best.outsideHoursExcessMs;
+  }
+  // Tie-breakers
+  if (candidate.flaggedCount !== best.flaggedCount) {
+    return candidate.flaggedCount < best.flaggedCount;
   }
   if (candidate.makespanEndMs !== best.makespanEndMs) {
     return candidate.makespanEndMs < best.makespanEndMs;
@@ -1310,15 +1399,13 @@ function isBetterScheduleScore(
 
 /**
  * Generates an automated schedule across active courts by evaluating multiple candidate
- * generations (including running up to 5 category/divisions concurrently at the same time)
- * and picking the schedule with the least amount of constraint violations:
- * - Optionally prevents simultaneous matches for any player (even across multiple events/courts)
- * - Optionally prevents 3 or more consecutive matches for any player without a rest break
- * - Respects min_rest_minutes + court_transfer_minutes
- * - Enforces max_wait_minutes (default 20), flagging longer gaps
- * - Maximizes court utilization across all active courts so no court sits empty
- * - Schedules Round Robin before Semifinals, Bronze, and Gold
- * - Reserves Awarding blocks per event, at end of tournament, or at configured specific time(s)
+ * generations and selecting the best schedule according to the strict rule hierarchy:
+ * 1. Maximize court usage at all times (zero empty courts, minimal idle gaps)
+ * 2. No conflicting schedule for courts or players (plus min_rest + court_transfer buffers)
+ * 3. No 3 or more consecutive games per pair on the same day
+ * 4. Keep each player's next game within max_wait_minutes (default 30, including other matches & transfer/gap time)
+ * 5. Finish the first 4 divisions before starting other divisions (for divided awarding ceremonies)
+ * 6. No games beyond tournament operating hours
  */
 export function generateAutomatedSchedule(params: {
   tournament: Tournament;
@@ -1337,6 +1424,8 @@ export function generateAutomatedSchedule(params: {
   enforceCustomEventOrder?: boolean;
   customMatchOrder?: string[] | null;
   pinnedMatches?: PreschedulePin[] | null;
+  avoidStrategyNames?: string[] | null;
+  avoidOutputSignatures?: string[] | null;
 }): AutoScheduleResult {
   const {
     tournament,
@@ -1355,6 +1444,8 @@ export function generateAutomatedSchedule(params: {
     enforceCustomEventOrder = false,
     customMatchOrder,
     pinnedMatches,
+    avoidStrategyNames,
+    avoidOutputSignatures,
   } = params;
   const preventSimultaneous =
     preventSimultaneousParam ?? settings.prevent_simultaneous_matches ?? true;
@@ -1398,7 +1489,7 @@ export function generateAutomatedSchedule(params: {
     }
   }
   const dayStart = new Date(dayWindows[0].startMs);
-  const finalDayEndMs = dayWindows[dayWindows.length - 1].endMs;
+  const dayWindowByDate = new Map(dayWindows.map((w) => [w.date, w]));
 
   const eventMap = new Map(events.map((e) => [e.id, e]));
   const entryMap = new Map((entries ?? []).map((ent) => [ent.id, ent]));
@@ -1532,6 +1623,7 @@ export function generateAutomatedSchedule(params: {
 
   // Precompute match metadata and player/division overlap metrics across all events
   const matchPlayerIdsMap = new Map<string, string[]>();
+  const matchPairKeysMap = new Map<string, string[]>();
   const matchDurationMap = new Map<string, number>();
   const playerTotalMatchCounts = new Map<string, number>();
   const playerEventsMap = new Map<string, Set<string>>();
@@ -1539,6 +1631,7 @@ export function generateAutomatedSchedule(params: {
   for (const m of activeMatches) {
     const pids = getMatchPlayerIds(m);
     matchPlayerIdsMap.set(m.id, pids);
+    matchPairKeysMap.set(m.id, getMatchPairKeys(m, entryMap));
     matchDurationMap.set(m.id, getMatchDurationMs(m));
     pids.forEach((pid) => {
       playerTotalMatchCounts.set(pid, (playerTotalMatchCounts.get(pid) ?? 0) + 1);
@@ -1565,6 +1658,16 @@ export function generateAutomatedSchedule(params: {
   const distinctEventIds = Array.from(new Set(activeMatches.map((m) => m.event_id)));
 
   const getCategoryId = (eventId: string) => eventMap.get(eventId)?.category_id || eventId;
+
+  const eventsDisplayOrder = [...distinctEventIds].sort((a, b) => {
+    const evA = eventMap.get(a);
+    const evB = eventMap.get(b);
+    const catDiff = (evA?.category?.display_order ?? 999) - (evB?.category?.display_order ?? 999);
+    if (catDiff !== 0) return catDiff;
+    const divDiff = (evA?.division?.display_order ?? 999) - (evB?.division?.display_order ?? 999);
+    if (divDiff !== 0) return divDiff;
+    return a.localeCompare(b);
+  });
 
   const eventsSmallestFirst = [...distinctEventIds].sort((a, b) => {
     const catCountA = getCategoryPlayerCount(a);
@@ -1642,6 +1745,8 @@ export function generateAutomatedSchedule(params: {
     }
   }
 
+  const waveSize = DEFAULT_DIVISION_WAVE_SIZE;
+
   const customStrategies: ScheduleStrategyConfig[] = hasCustomEventOrder
     ? [
         ...(customMatchRank.size > 0
@@ -1654,10 +1759,67 @@ export function generateAutomatedSchedule(params: {
                 strictWindow: false,
                 finishStartedFirst: false,
                 useExactCustomMatchOrder: true,
+                maxWaitMode: 'none' as const,
                 matchSortMode: 'default' as const,
               },
             ]
           : []),
+        {
+          name: 'custom-ordered-4-wave-soft-longest',
+          eventOrder: customEventOrderResolved,
+          interleaveEvents: false,
+          concurrentDivisionWindow: waveSize,
+          strictWindow: false,
+          waveBatching: true,
+          finishStartedFirst: true,
+          maxWaitMode: 'longest',
+          matchSortMode: 'default',
+        },
+        {
+          name: 'custom-ordered-4-wave-soft-urgent',
+          eventOrder: customEventOrderResolved,
+          interleaveEvents: false,
+          concurrentDivisionWindow: waveSize,
+          strictWindow: false,
+          waveBatching: true,
+          finishStartedFirst: true,
+          maxWaitMode: 'urgent',
+          matchSortMode: 'default',
+        },
+        {
+          name: 'custom-ordered-4-wave-interleaved',
+          eventOrder: customEventOrderResolved,
+          interleaveEvents: true,
+          concurrentDivisionWindow: waveSize,
+          strictWindow: false,
+          waveBatching: true,
+          finishStartedFirst: false,
+          maxWaitMode: 'longest',
+          matchSortMode: 'default',
+        },
+        {
+          name: 'custom-ordered-4-wave-strict-urgent',
+          eventOrder: customEventOrderResolved,
+          interleaveEvents: true,
+          concurrentDivisionWindow: waveSize,
+          strictWindow: true,
+          waveBatching: true,
+          finishStartedFirst: true,
+          maxWaitMode: 'urgent',
+          matchSortMode: 'default',
+        },
+        {
+          name: 'custom-ordered-4-wave-fill-court',
+          eventOrder: customEventOrderResolved,
+          interleaveEvents: false,
+          concurrentDivisionWindow: waveSize,
+          strictWindow: false,
+          waveBatching: true,
+          finishStartedFirst: true,
+          allowConsecutiveToFillCourt: true,
+          maxWaitMode: 'longest',
+          matchSortMode: 'default',
+        },
         {
           name: 'custom-ordered-sequential',
           eventOrder: customEventOrderResolved,
@@ -1665,6 +1827,7 @@ export function generateAutomatedSchedule(params: {
           concurrentDivisionWindow: null,
           strictWindow: false,
           finishStartedFirst: true,
+          maxWaitMode: 'urgent',
           matchSortMode: 'default',
         },
         {
@@ -1674,6 +1837,7 @@ export function generateAutomatedSchedule(params: {
           concurrentDivisionWindow: 2,
           strictWindow: true,
           finishStartedFirst: true,
+          maxWaitMode: 'urgent',
           matchSortMode: 'default',
         },
         {
@@ -1683,6 +1847,7 @@ export function generateAutomatedSchedule(params: {
           concurrentDivisionWindow: 3,
           strictWindow: true,
           finishStartedFirst: true,
+          maxWaitMode: 'urgent',
           matchSortMode: 'default',
         },
       ]
@@ -1690,12 +1855,13 @@ export function generateAutomatedSchedule(params: {
       ? [
           {
             name: 'custom-match-queue-only',
-            eventOrder: eventsSmallestFirst,
+            eventOrder: eventsDisplayOrder,
             interleaveEvents: false,
             concurrentDivisionWindow: null,
             strictWindow: false,
             finishStartedFirst: false,
             useExactCustomMatchOrder: true,
+            maxWaitMode: 'none',
             matchSortMode: 'default',
           },
         ]
@@ -1704,95 +1870,151 @@ export function generateAutomatedSchedule(params: {
   const allStrategies: ScheduleStrategyConfig[] = [
     ...customStrategies,
     {
-      name: '5-div-finish-first-sequential',
+      name: '4-wave-display-soft-longest',
+      eventOrder: eventsDisplayOrder,
+      interleaveEvents: false,
+      concurrentDivisionWindow: waveSize,
+      strictWindow: false,
+      waveBatching: true,
+      finishStartedFirst: true,
+      maxWaitMode: 'longest',
+      matchSortMode: 'default',
+    },
+    {
+      name: '4-wave-display-soft-urgent',
+      eventOrder: eventsDisplayOrder,
+      interleaveEvents: false,
+      concurrentDivisionWindow: waveSize,
+      strictWindow: false,
+      waveBatching: true,
+      finishStartedFirst: true,
+      maxWaitMode: 'urgent',
+      matchSortMode: 'default',
+    },
+    {
+      name: '4-wave-display-interleaved',
+      eventOrder: eventsDisplayOrder,
+      interleaveEvents: true,
+      concurrentDivisionWindow: waveSize,
+      strictWindow: false,
+      waveBatching: true,
+      finishStartedFirst: false,
+      maxWaitMode: 'longest',
+      matchSortMode: 'default',
+    },
+    {
+      name: '4-wave-display-strict-urgent',
+      eventOrder: eventsDisplayOrder,
+      interleaveEvents: true,
+      concurrentDivisionWindow: waveSize,
+      strictWindow: true,
+      waveBatching: true,
+      finishStartedFirst: true,
+      maxWaitMode: 'urgent',
+      matchSortMode: 'default',
+    },
+    {
+      name: '4-wave-display-fill-court',
+      eventOrder: eventsDisplayOrder,
+      interleaveEvents: false,
+      concurrentDivisionWindow: waveSize,
+      strictWindow: false,
+      waveBatching: true,
+      finishStartedFirst: true,
+      allowConsecutiveToFillCourt: true,
+      maxWaitMode: 'longest',
+      matchSortMode: 'default',
+    },
+    {
+      name: '4-wave-smallest-soft-longest',
       eventOrder: eventsSmallestFirst,
       interleaveEvents: false,
-      concurrentDivisionWindow: 5,
-      strictWindow: true,
-      finishStartedFirst: true,
-      matchSortMode: 'default',
-    },
-    {
-      name: '5-div-finish-first-interleaved',
-      eventOrder: eventsSmallestFirst,
-      interleaveEvents: true,
-      concurrentDivisionWindow: 5,
-      strictWindow: true,
-      finishStartedFirst: true,
-      matchSortMode: 'default',
-    },
-    {
-      name: '5-div-concurrent-smallest-soft',
-      eventOrder: eventsSmallestFirst,
-      interleaveEvents: true,
-      concurrentDivisionWindow: 5,
+      concurrentDivisionWindow: waveSize,
       strictWindow: false,
+      waveBatching: true,
       finishStartedFirst: true,
+      maxWaitMode: 'longest',
       matchSortMode: 'default',
     },
     {
-      name: '5-div-concurrent-largest',
+      name: '4-wave-smallest-strict-urgent',
+      eventOrder: eventsSmallestFirst,
+      interleaveEvents: true,
+      concurrentDivisionWindow: waveSize,
+      strictWindow: true,
+      waveBatching: true,
+      finishStartedFirst: true,
+      maxWaitMode: 'urgent',
+      matchSortMode: 'default',
+    },
+    {
+      name: '4-wave-smallest-fill-court',
+      eventOrder: eventsSmallestFirst,
+      interleaveEvents: false,
+      concurrentDivisionWindow: waveSize,
+      strictWindow: false,
+      waveBatching: true,
+      finishStartedFirst: true,
+      allowConsecutiveToFillCourt: true,
+      maxWaitMode: 'longest',
+      matchSortMode: 'default',
+    },
+    {
+      name: '4-wave-overlap-soft-longest',
+      eventOrder: eventsOverlapFirst,
+      interleaveEvents: false,
+      concurrentDivisionWindow: waveSize,
+      strictWindow: false,
+      waveBatching: true,
+      finishStartedFirst: true,
+      maxWaitMode: 'longest',
+      matchSortMode: 'most-constrained',
+    },
+    {
+      name: '4-wave-overlap-fill-court',
+      eventOrder: eventsOverlapFirst,
+      interleaveEvents: false,
+      concurrentDivisionWindow: waveSize,
+      strictWindow: false,
+      waveBatching: true,
+      finishStartedFirst: true,
+      allowConsecutiveToFillCourt: true,
+      maxWaitMode: 'longest',
+      matchSortMode: 'most-constrained',
+    },
+    {
+      name: '4-sliding-smallest-soft',
+      eventOrder: eventsSmallestFirst,
+      interleaveEvents: true,
+      concurrentDivisionWindow: waveSize,
+      strictWindow: false,
+      waveBatching: false,
+      finishStartedFirst: true,
+      maxWaitMode: 'longest',
+      matchSortMode: 'default',
+    },
+    {
+      name: '4-wave-largest-soft',
       eventOrder: eventsLargestFirst,
       interleaveEvents: false,
-      concurrentDivisionWindow: 5,
-      strictWindow: true,
+      concurrentDivisionWindow: waveSize,
+      strictWindow: false,
+      waveBatching: true,
       finishStartedFirst: true,
+      maxWaitMode: 'longest',
       matchSortMode: 'default',
     },
     {
-      name: '5-div-concurrent-mixed',
+      name: '4-wave-mixed-balanced-courts',
       eventOrder: eventsMixedAlternating,
       interleaveEvents: true,
-      concurrentDivisionWindow: 5,
-      strictWindow: true,
-      finishStartedFirst: true,
-      matchSortMode: 'default',
-    },
-    {
-      name: '5-div-concurrent-overlap',
-      eventOrder: eventsOverlapFirst,
-      interleaveEvents: false,
-      concurrentDivisionWindow: 5,
-      strictWindow: true,
-      finishStartedFirst: true,
-      matchSortMode: 'most-constrained',
-    },
-    {
-      name: '5-div-concurrent-balanced-courts',
-      eventOrder: eventsSmallestFirst,
-      interleaveEvents: true,
-      concurrentDivisionWindow: 5,
+      concurrentDivisionWindow: waveSize,
       strictWindow: false,
+      waveBatching: true,
       finishStartedFirst: true,
+      maxWaitMode: 'urgent',
       matchSortMode: 'most-constrained',
       preferEmptyCourtOnMatchTie: true,
-    },
-    {
-      name: 'smallest-first-finish-divisions',
-      eventOrder: eventsSmallestFirst,
-      interleaveEvents: false,
-      concurrentDivisionWindow: null,
-      strictWindow: false,
-      finishStartedFirst: true,
-      matchSortMode: 'default',
-    },
-    {
-      name: 'most-constrained-first',
-      eventOrder: eventsOverlapFirst,
-      interleaveEvents: false,
-      concurrentDivisionWindow: null,
-      strictWindow: false,
-      finishStartedFirst: true,
-      matchSortMode: 'most-constrained',
-    },
-    {
-      name: 'longest-matches-first',
-      eventOrder: eventsLargestFirst,
-      interleaveEvents: true,
-      concurrentDivisionWindow: 5,
-      strictWindow: false,
-      finishStartedFirst: true,
-      matchSortMode: 'longest-first',
     },
   ];
 
@@ -1800,22 +2022,39 @@ export function generateAutomatedSchedule(params: {
     enforceCustomEventOrder && customStrategies.length > 0
       ? customStrategies
       : activeMatches.length > 160
-        ? allStrategies.slice(0, 6 + customStrategies.length)
+        ? allStrategies.slice(0, 7 + customStrategies.length)
         : allStrategies;
 
   const turnoverMs = 5 * 60_000;
   const minRestMs = (settings.min_rest_minutes ?? 10) * 60_000;
   const transferMs = (settings.court_transfer_minutes ?? 5) * 60_000;
-  const maxWaitMs = (settings.max_wait_minutes ?? 20) * 60_000;
+  const maxWaitMs = (settings.max_wait_minutes ?? DEFAULT_MAX_WAIT_MINUTES) * 60_000;
+  const urgentWaitThresholdMs = Math.max(0, maxWaitMs - 15 * 60_000);
   const consecutiveBreakMs = getConsecutiveBreakMs(minRestMs, transferMs);
 
   const alignToOperatingHours = (startMs: number, durationMs: number): number => {
-    if (dayWindows.length <= 1) return startMs;
     for (const win of dayWindows) {
       if (startMs < win.startMs) return win.startMs;
       if (startMs + durationMs <= win.endMs) return startMs;
     }
     return startMs;
+  };
+
+  const isOutsideOperatingHours = (startMs: number, durationMs: number): boolean => {
+    return !dayWindows.some((win) => startMs >= win.startMs && startMs + durationMs <= win.endMs);
+  };
+
+  const getOutsideHoursExcessMs = (startMs: number, endMs: number): number => {
+    const itemDate = toLocalDateString(startMs, startDate);
+    const matchedWin = dayWindowByDate.get(itemDate);
+    if (matchedWin) {
+      return Math.max(0, matchedWin.startMs - startMs) + Math.max(0, endMs - matchedWin.endMs);
+    }
+    if (startMs < dayWindows[0].startMs) {
+      return Math.max(endMs - startMs, dayWindows[0].startMs - startMs);
+    }
+    const lastWin = dayWindows[dayWindows.length - 1];
+    return Math.max(endMs - startMs, endMs - lastWin.endMs);
   };
 
   const buildOrderedMatchesForStrategy = (strategy: ScheduleStrategyConfig): HydratedMatch[] => {
@@ -1871,7 +2110,7 @@ export function generateAutomatedSchedule(params: {
       });
     }
 
-    // Interleave matches across divisions (by 5-division batches when windowed, or across all divisions)
+    // Interleave matches across divisions (by 4-division waves/batches when windowed, or across all divisions)
     const queues = new Map<string, HydratedMatch[]>();
     for (const evId of strategy.eventOrder) {
       const evList = activeMatches.filter((m) => m.event_id === evId).sort(compareWithinEvent);
@@ -1880,8 +2119,7 @@ export function generateAutomatedSchedule(params: {
 
     const result: HydratedMatch[] = [];
     const batchSize = strategy.concurrentDivisionWindow ?? strategy.eventOrder.length;
-    if (strategy.strictWindow && strategy.concurrentDivisionWindow) {
-      // Interleave consecutive batches of 5 divisions at a time
+    if (strategy.concurrentDivisionWindow && (strategy.strictWindow || strategy.waveBatching)) {
       const remainingEvents = strategy.eventOrder.filter((id) => (queues.get(id)?.length ?? 0) > 0);
       while (remainingEvents.length > 0) {
         const activeBatch = remainingEvents.slice(0, batchSize);
@@ -1896,11 +2134,11 @@ export function generateAutomatedSchedule(params: {
               if (q.length === 0) {
                 const idxInRem = remainingEvents.indexOf(activeBatch[i]);
                 if (idxInRem !== -1) remainingEvents.splice(idxInRem, 1);
-                break;
+                if (!strategy.waveBatching) break;
               }
             }
           }
-          if (activeBatch.some((id) => (queues.get(id)?.length ?? 0) === 0)) {
+          if (!strategy.waveBatching && activeBatch.some((id) => (queues.get(id)?.length ?? 0) === 0)) {
             break;
           }
         }
@@ -1932,6 +2170,10 @@ export function generateAutomatedSchedule(params: {
     });
 
     const playerIntervals = new Map<
+      string,
+      Array<{ start: number; end: number; courtId: string }>
+    >();
+    const pairIntervals = new Map<
       string,
       Array<{ start: number; end: number; courtId: string }>
     >();
@@ -2035,6 +2277,12 @@ export function generateAutomatedSchedule(params: {
         list.push({ start: pinStart, end: pinEnd, courtId: pin.courtId });
         playerIntervals.set(pid, list);
       });
+      const pkeys = matchPairKeysMap.get(m.id) ?? [];
+      pkeys.forEach((pkey) => {
+        const list = pairIntervals.get(pkey) ?? [];
+        list.push({ start: pinStart, end: pinEnd, courtId: pin.courtId });
+        pairIntervals.set(pkey, list);
+      });
 
       items.push({
         schedule_version_id: scheduleVersionId,
@@ -2096,11 +2344,54 @@ export function generateAutomatedSchedule(params: {
       return dependencyMinStart;
     };
 
+    const getEarliestFreeCourtStart = (minDurationMs: number): number => {
+      let earliest = Number.MAX_SAFE_INTEGER;
+      for (const court of activeCourts) {
+        let cursor = alignToOperatingHours(dayStart.getTime(), minDurationMs);
+        const cBookings = courtIntervals.get(court.id) ?? [];
+        for (const cb of cBookings) {
+          cursor = alignToOperatingHours(cursor, minDurationMs);
+          if (cursor + minDurationMs + turnoverMs <= cb.start) {
+            break;
+          }
+          if (cursor < cb.endWithTurnover) {
+            cursor = cb.endWithTurnover;
+          }
+        }
+        cursor = alignToOperatingHours(cursor, minDurationMs);
+        if (cursor < earliest) earliest = cursor;
+      }
+      return earliest;
+    };
+
+    const computeSameDayPlayerWaitMs = (playerIds: string[], candidateStart: number): number => {
+      if (playerIds.length === 0) return -1;
+      const candidateDay = toLocalDateString(candidateStart, startDate);
+      let maxWait = -1;
+      for (const pid of playerIds) {
+        const bookings = playerIntervals.get(pid);
+        if (!bookings || bookings.length === 0) continue;
+        let latestPrevEnd = -1;
+        for (const b of bookings) {
+          if (b.end <= candidateStart && toLocalDateString(b.start, startDate) === candidateDay) {
+            if (b.end > latestPrevEnd) latestPrevEnd = b.end;
+          }
+        }
+        if (latestPrevEnd >= 0) {
+          const wait = candidateStart - latestPrevEnd;
+          if (wait > maxWait) maxWait = wait;
+        }
+      }
+      return maxWait;
+    };
+
     const findEarliestSlotForMatch = (
       durationMs: number,
       playerIds: string[],
+      pairKeys: string[],
       dependencyMinStart: number,
-      preferredCourtId?: string
+      preferredCourtId?: string,
+      enforceConsecutive = preventThreeConsecutive
     ) => {
       const candidateCourts =
         preferredCourtId && activeCourtSet.has(preferredCourtId)
@@ -2149,12 +2440,12 @@ export function generateAutomatedSchedule(params: {
             }
           }
 
-          // 3. Enforce no 3 consecutive games for any player on the same day
-          if (preventThreeConsecutive) {
+          // 3. Enforce no 3 consecutive games per pair on the same day
+          if (enforceConsecutive) {
             const candidateDay = toLocalDateString(candidateStart, startDate);
             const candidateEnd = candidateStart + durationMs;
-            for (const pid of playerIds) {
-              const bookings = playerIntervals.get(pid) ?? [];
+            for (const pkey of pairKeys) {
+              const bookings = pairIntervals.get(pkey) ?? [];
               const bumpTo = getConsecutiveBumpTarget(
                 bookings,
                 candidateStart,
@@ -2189,53 +2480,41 @@ export function generateAutomatedSchedule(params: {
       return { bestCourt, bestStart, bestCourtCount };
     };
 
+    const maxWaitMode = strategy.maxWaitMode ?? 'longest';
     const usesSpecialTieBreakers =
-      Boolean(strategy.concurrentDivisionWindow && !strategy.strictWindow) ||
+      Boolean(strategy.concurrentDivisionWindow) ||
+      Boolean(strategy.waveBatching) ||
       Boolean(strategy.preferEmptyCourtOnMatchTie) ||
-      Boolean(strategy.finishStartedFirst);
+      Boolean(strategy.finishStartedFirst) ||
+      maxWaitMode !== 'none';
 
     const eventRankIndex = new Map(strategy.eventOrder.map((evId, idx) => [evId, idx]));
+    const strategyWaveSize = strategy.concurrentDivisionWindow ?? waveSize;
+    const eventWaveIndex = new Map(
+      strategy.eventOrder.map((evId, idx) => [evId, Math.floor(idx / strategyWaveSize)])
+    );
 
-    while (unscheduledIds.size > 0) {
-      const remaining = orderedMatches.filter((m) => unscheduledIds.has(m.id));
-      const ready = remaining.filter(isMatchReady);
-
-      const activeWindowEventSet = strategy.concurrentDivisionWindow
-        ? new Set(
-            strategy.eventOrder
-              .filter((evId) => (remainingTotalByEvent.get(evId) ?? 0) > 0)
-              .sort((a, b) => {
-                // Keep already-started divisions and categories pinned until finished before opening new ones
-                const startedEvA = startedEventIds.has(a) ? 0 : 1;
-                const startedEvB = startedEventIds.has(b) ? 0 : 1;
-                if (startedEvA !== startedEvB) return startedEvA - startedEvB;
-                const startedCatA = startedCategoryIds.has(getCategoryId(a)) ? 0 : 1;
-                const startedCatB = startedCategoryIds.has(getCategoryId(b)) ? 0 : 1;
-                if (startedCatA !== startedCatB) return startedCatA - startedCatB;
-                return (eventRankIndex.get(a) ?? 9999) - (eventRankIndex.get(b) ?? 9999);
-              })
-              .slice(0, strategy.concurrentDivisionWindow)
-          )
-        : null;
-
-      let pool = ready.length > 0 ? ready : remaining;
-      if (strategy.strictWindow && activeWindowEventSet && ready.length > 0) {
-        const readyInWindow = ready.filter((m) => activeWindowEventSet.has(m.event_id));
-        if (readyInWindow.length > 0) {
-          pool = readyInWindow;
-        }
-      }
-
+    const evaluateCandidatePool = (
+      pool: HydratedMatch[],
+      activeWindowEventSet: Set<string> | null,
+      enforceConsecutive: boolean
+    ) => {
       let chosenMatch = pool[0];
       let chosenDurationMs = matchDurationMap.get(pool[0].id) ?? 25 * 60_000;
       let chosenPlayerIds: string[] = [];
+      let chosenPairKeys: string[] = [];
       let chosenBestCourt = activeCourts[0];
       let chosenBestStart = Number.MAX_SAFE_INTEGER;
       let chosenBestCourtCount = Number.MAX_SAFE_INTEGER;
+      let chosenWaitMs = -1;
+      let chosenOverMaxWait = false;
+      let chosenUrgentWait = false;
+      let chosenWaveIdx = Number.MAX_SAFE_INTEGER;
       let chosenInWindow = false;
       let chosenStartedDiv = false;
       let chosenStartedCat = false;
       let chosenRemainingInDiv = Number.MAX_SAFE_INTEGER;
+      let chosenOutsideHours = true;
       let chosenPriority = Number.MAX_SAFE_INTEGER;
 
       for (const candidate of pool) {
@@ -2251,33 +2530,65 @@ export function generateAutomatedSchedule(params: {
         }
 
         const playerIds = matchPlayerIdsMap.get(candidate.id) ?? [];
+        const pairKeys = matchPairKeysMap.get(candidate.id) ?? [];
         const preferredCourtId = pinByMatchId.get(candidate.id)?.courtId || undefined;
         const { bestCourt, bestStart, bestCourtCount } = findEarliestSlotForMatch(
           durationMs,
           playerIds,
+          pairKeys,
           depStart,
-          preferredCourtId
+          preferredCourtId,
+          enforceConsecutive
         );
+
+        const waitMs =
+          maxWaitMode === 'none' ? -1 : computeSameDayPlayerWaitMs(playerIds, bestStart);
+        const overMaxWait = maxWaitMode !== 'none' && waitMs > maxWaitMs;
+        const urgentWait = maxWaitMode !== 'none' && waitMs >= urgentWaitThresholdMs;
+        const waveIdx = eventWaveIndex.get(candidate.event_id) ?? 9999;
         const inWindow = activeWindowEventSet ? activeWindowEventSet.has(candidate.event_id) : false;
         const startedDiv = startedEventIds.has(candidate.event_id);
         const startedCat = startedCategoryIds.has(getCategoryId(candidate.event_id));
         const remainingInDiv = remainingTotalByEvent.get(candidate.event_id) ?? 9999;
+        const outsideHours = isOutsideOperatingHours(bestStart, durationMs);
 
+        // Rule 1: Earliest start to keep active courts utilized continuously
         let isBetter = bestStart < chosenBestStart;
         if (!isBetter && bestStart === chosenBestStart) {
-          if (strategy.preferEmptyCourtOnMatchTie && bestCourtCount !== chosenBestCourtCount) {
+          // Rule 1 (tie): Occupy a completely empty court first
+          const candEmpty = bestCourtCount === 0;
+          const chosenEmpty = chosenBestCourtCount === 0;
+          if (candEmpty !== chosenEmpty) {
+            isBetter = candEmpty;
+          } else if (strategy.preferEmptyCourtOnMatchTie && bestCourtCount !== chosenBestCourtCount) {
             isBetter = bestCourtCount < chosenBestCourtCount;
+          } else if (overMaxWait !== chosenOverMaxWait) {
+            // Rule 4: Prevent or cap player waits exceeding maxWaitMs (default 30 min)
+            isBetter = overMaxWait;
+          } else if (maxWaitMode === 'urgent' && urgentWait !== chosenUrgentWait) {
+            isBetter = urgentWait;
+          } else if (maxWaitMode === 'longest' && waitMs !== chosenWaitMs) {
+            isBetter = waitMs > chosenWaitMs;
+          } else if (maxWaitMode === 'urgent' && urgentWait && waitMs !== chosenWaitMs) {
+            isBetter = waitMs > chosenWaitMs;
+          } else if (strategy.waveBatching && waveIdx !== chosenWaveIdx) {
+            // Rule 5: Finish first 4 divisions (current wave) before starting later divisions
+            isBetter = waveIdx < chosenWaveIdx;
+          } else if (activeWindowEventSet && !strategy.strictWindow && inWindow !== chosenInWindow) {
+            isBetter = inWindow;
           } else if (strategy.finishStartedFirst && startedDiv !== chosenStartedDiv) {
             isBetter = startedDiv;
-          } else if (strategy.finishStartedFirst && startedCat !== chosenStartedCat) {
-            isBetter = startedCat;
           } else if (
             strategy.finishStartedFirst &&
+            startedDiv &&
             remainingInDiv !== chosenRemainingInDiv
           ) {
             isBetter = remainingInDiv < chosenRemainingInDiv;
-          } else if (activeWindowEventSet && !strategy.strictWindow && inWindow !== chosenInWindow) {
-            isBetter = inWindow;
+          } else if (strategy.finishStartedFirst && startedCat !== chosenStartedCat) {
+            isBetter = startedCat;
+          } else if (outsideHours !== chosenOutsideHours) {
+            // Rule 6: Prefer matches that finish within tournament operating hours
+            isBetter = !outsideHours;
           } else {
             isBetter = priority < chosenPriority;
           }
@@ -2287,16 +2598,108 @@ export function generateAutomatedSchedule(params: {
           chosenMatch = candidate;
           chosenDurationMs = durationMs;
           chosenPlayerIds = playerIds;
+          chosenPairKeys = pairKeys;
           chosenBestCourt = bestCourt;
           chosenBestStart = bestStart;
           chosenBestCourtCount = bestCourtCount;
+          chosenWaitMs = waitMs;
+          chosenOverMaxWait = overMaxWait;
+          chosenUrgentWait = urgentWait;
+          chosenWaveIdx = waveIdx;
           chosenInWindow = inWindow;
           chosenStartedDiv = startedDiv;
           chosenStartedCat = startedCat;
           chosenRemainingInDiv = remainingInDiv;
+          chosenOutsideHours = outsideHours;
           chosenPriority = priority;
         }
       }
+
+      return {
+        chosenMatch,
+        chosenDurationMs,
+        chosenPlayerIds,
+        chosenPairKeys,
+        chosenBestCourt,
+        chosenBestStart,
+      };
+    };
+
+    while (unscheduledIds.size > 0) {
+      const remaining = orderedMatches.filter((m) => unscheduledIds.has(m.id));
+      const ready = remaining.filter(isMatchReady);
+
+      const remainingEvents = strategy.eventOrder.filter(
+        (evId) => (remainingTotalByEvent.get(evId) ?? 0) > 0
+      );
+
+      let activeWindowEventSet: Set<string> | null = null;
+      if (strategy.concurrentDivisionWindow) {
+        if (strategy.waveBatching) {
+          let currentWave = Number.MAX_SAFE_INTEGER;
+          for (const evId of remainingEvents) {
+            const w = eventWaveIndex.get(evId) ?? 9999;
+            if (w < currentWave) currentWave = w;
+          }
+          activeWindowEventSet = new Set(
+            remainingEvents.filter((evId) => (eventWaveIndex.get(evId) ?? 9999) === currentWave)
+          );
+        } else {
+          activeWindowEventSet = new Set(
+            [...remainingEvents]
+              .sort((a, b) => {
+                // Keep already-started divisions and categories pinned until finished before opening new ones
+                const startedEvA = startedEventIds.has(a) ? 0 : 1;
+                const startedEvB = startedEventIds.has(b) ? 0 : 1;
+                if (startedEvA !== startedEvB) return startedEvA - startedEvB;
+                const startedCatA = startedCategoryIds.has(getCategoryId(a)) ? 0 : 1;
+                const startedCatB = startedCategoryIds.has(getCategoryId(b)) ? 0 : 1;
+                if (startedCatA !== startedCatB) return startedCatA - startedCatB;
+                return (eventRankIndex.get(a) ?? 9999) - (eventRankIndex.get(b) ?? 9999);
+              })
+              .slice(0, strategy.concurrentDivisionWindow)
+          );
+        }
+      }
+
+      let pool = ready.length > 0 ? ready : remaining;
+      if (strategy.strictWindow && activeWindowEventSet && ready.length > 0) {
+        const readyInWindow = ready.filter((m) => activeWindowEventSet.has(m.event_id));
+        if (readyInWindow.length > 0) {
+          pool = readyInWindow;
+        }
+      }
+
+      let pick = evaluateCandidatePool(pool, activeWindowEventSet, preventThreeConsecutive);
+
+      // Rule 1 > Rule 3 fallback: if an active court would sit idle waiting on a pair's consecutive
+      // break and no Rule-3-compliant ready match can fill it earlier, allow relaxing Rule 3 ONLY
+      // (still strictly keeping Rule 2: zero court/player conflicts, rest & transfer buffers).
+      if (strategy.allowConsecutiveToFillCourt && preventThreeConsecutive) {
+        let minDur = Number.MAX_SAFE_INTEGER;
+        for (const m of pool) {
+          const d = matchDurationMap.get(m.id) ?? 25 * 60_000;
+          if (d < minDur) minDur = d;
+        }
+        const earliestCourtFreeMs = getEarliestFreeCourtStart(
+          Number.isFinite(minDur) ? minDur : 25 * 60_000
+        );
+        if (pick.chosenBestStart > earliestCourtFreeMs) {
+          const relaxedPick = evaluateCandidatePool(pool, activeWindowEventSet, false);
+          if (relaxedPick.chosenBestStart < pick.chosenBestStart) {
+            pick = relaxedPick;
+          }
+        }
+      }
+
+      const {
+        chosenMatch,
+        chosenDurationMs,
+        chosenPlayerIds,
+        chosenPairKeys,
+        chosenBestCourt,
+        chosenBestStart,
+      } = pick;
 
       unscheduledIds.delete(chosenMatch.id);
       startedEventIds.add(chosenMatch.event_id);
@@ -2344,6 +2747,11 @@ export function generateAutomatedSchedule(params: {
         const list = playerIntervals.get(pid) ?? [];
         list.push({ start: chosenBestStart, end: bestEnd, courtId: chosenBestCourt.id });
         playerIntervals.set(pid, list);
+      });
+      chosenPairKeys.forEach((pkey) => {
+        const list = pairIntervals.get(pkey) ?? [];
+        list.push({ start: chosenBestStart, end: bestEnd, courtId: chosenBestCourt.id });
+        pairIntervals.set(pkey, list);
       });
 
       items.push({
@@ -2465,6 +2873,9 @@ export function generateAutomatedSchedule(params: {
                 }
               }
             }
+            if (shiftedStart !== origStart) {
+              shiftedStart = alignToOperatingHours(shiftedStart, dur);
+            }
             const shiftedEnd = shiftedStart + dur;
             const emptyBookings = courtIntervals.get(emptyCourt.id) ?? [];
             const overlapsEmptyCourt = emptyBookings.some(
@@ -2472,14 +2883,15 @@ export function generateAutomatedSchedule(params: {
             );
             if (overlapsEmptyCourt) continue;
 
+            const pkeys = matchPairKeysMap.get(m.id) ?? [];
             const breaksConsecutive =
               preventThreeConsecutive &&
               shiftedStart !== origStart &&
-              pids.some((pid) => {
+              pkeys.some((pkey) => {
                 const otherBookings = items
                   .filter((other) => {
                     if (other.match_id === candidate.match_id) return false;
-                    return (matchPlayerIdsMap.get(other.match_id) ?? []).includes(pid);
+                    return (matchPairKeysMap.get(other.match_id) ?? []).includes(pkey);
                   })
                   .map((other) => ({
                     start: new Date(other.planned_start_at).getTime(),
@@ -2558,11 +2970,18 @@ export function generateAutomatedSchedule(params: {
       updated_at: '',
     }));
 
-    let hardViolations = 0;
+    let conflictViolations = 0;
+    let consecutivePairViolations = 0;
     let outsideHoursCount = 0;
+    let outsideHoursExcessMs = 0;
     let flaggedCount = 0;
-    let totalFlags = 0;
     let makespanEndMs = dayStart.getTime();
+
+    const dayLastEndByDate = new Map<string, number>();
+    const courtBusyByDayCourt = new Map<string, { durationMs: number; count: number }>();
+    const playerTimelinesByDayPid = new Map<string, Array<{ start: number; end: number }>>();
+    const recomputedEventFirstStart = new Map<string, number>();
+    const recomputedEventLastEnd = new Map<string, number>();
 
     tempItems.forEach((tempIt, idx) => {
       const exactFlags = detectScheduleFlags(tempIt, tempItems, matches, tournament, settings, {
@@ -2570,27 +2989,140 @@ export function generateAutomatedSchedule(params: {
         preventThreeConsecutiveGames: preventThreeConsecutive,
       });
       items[idx].rule_flags = exactFlags;
-      items[idx].override_reason =
-        exactFlags.length > 0 ? 'Auto-scheduler capacity constraint' : null;
+      if (!items[idx].is_locked) {
+        items[idx].override_reason =
+          exactFlags.length > 0 ? 'Auto-scheduler capacity constraint' : null;
+      }
       if (exactFlags.length > 0) flaggedCount++;
-      totalFlags += exactFlags.length;
       exactFlags.forEach((flag) => {
-        if (HARD_CONSTRAINT_FLAGS.has(flag)) hardViolations++;
+        if (CONFLICT_CONSTRAINT_FLAGS.has(flag)) conflictViolations++;
+        if (flag === '3+ consecutive') consecutivePairViolations++;
         if (flag === 'Outside hours') outsideHoursCount++;
       });
-      const endMs = new Date(tempIt.planned_end_at).getTime();
-      if (Number.isFinite(endMs) && endMs > makespanEndMs) makespanEndMs = endMs;
+
+      const sMs = new Date(tempIt.planned_start_at).getTime();
+      const eMs = new Date(tempIt.planned_end_at).getTime();
+      if (!Number.isFinite(sMs) || !Number.isFinite(eMs)) return;
+
+      if (eMs > makespanEndMs) makespanEndMs = eMs;
+      if (exactFlags.includes('Outside hours')) {
+        outsideHoursExcessMs += getOutsideHoursExcessMs(sMs, eMs);
+      }
+
+      const itemDate = toLocalDateString(sMs, startDate);
+      dayLastEndByDate.set(itemDate, Math.max(dayLastEndByDate.get(itemDate) ?? sMs, eMs));
+      const dcKey = `${itemDate}|${tempIt.court_id}`;
+      const dcPrev = courtBusyByDayCourt.get(dcKey) ?? { durationMs: 0, count: 0 };
+      dcPrev.durationMs += Math.max(0, eMs - sMs);
+      dcPrev.count += 1;
+      courtBusyByDayCourt.set(dcKey, dcPrev);
+
+      const m = matchById.get(tempIt.match_id);
+      if (m) {
+        const prevF = recomputedEventFirstStart.get(m.event_id);
+        recomputedEventFirstStart.set(m.event_id, prevF === undefined ? sMs : Math.min(prevF, sMs));
+        recomputedEventLastEnd.set(
+          m.event_id,
+          Math.max(recomputedEventLastEnd.get(m.event_id) ?? 0, eMs)
+        );
+      }
+
+      const pids = matchPlayerIdsMap.get(tempIt.match_id) ?? [];
+      for (const pid of pids) {
+        const dpKey = `${itemDate}|${pid}`;
+        let list = playerTimelinesByDayPid.get(dpKey);
+        if (!list) {
+          list = [];
+          playerTimelinesByDayPid.set(dpKey, list);
+        }
+        list.push({ start: sMs, end: eMs });
+      }
     });
 
+    // Rule 1: Court usage all the time (empty courts + total idle court-ms across active days)
     const counts = activeCourts.map((c) => courtMatchCounts.get(c.id) ?? 0);
     const emptyCourts =
       items.length >= activeCourts.length ? counts.filter((c) => c === 0).length : 0;
     const courtSpread =
       counts.length > 0 ? Math.max(...counts) - Math.min(...counts) : 0;
 
+    const scheduledDates = Array.from(dayLastEndByDate.keys()).sort();
+    const lastScheduledDate = scheduledDates[scheduledDates.length - 1];
+    let courtIdleMs = 0;
+    for (const dStr of scheduledDates) {
+      const win = dayWindowByDate.get(dStr);
+      const refStart = win
+        ? win.startMs
+        : parseTimeOnDate(dStr, startTimeStr).getTime();
+      const dayLastEnd = dayLastEndByDate.get(dStr) ?? refStart;
+      // On earlier days of a multi-day event, idle time counts up to the configured closing time
+      const refEnd =
+        dStr !== lastScheduledDate && win ? Math.max(win.endMs, dayLastEnd) : dayLastEnd;
+      const daySpan = Math.max(0, refEnd - refStart);
+      for (const court of activeCourts) {
+        const dc = courtBusyByDayCourt.get(`${dStr}|${court.id}`);
+        const busyMs = dc ? dc.durationMs + Math.max(0, dc.count - 1) * turnoverMs : 0;
+        courtIdleMs += Math.max(0, daySpan - busyMs);
+      }
+    }
+
+    // Rule 4: Player wait gaps across all same-day matches (including other matches & transfer/gap time)
+    let longWaitViolations = 0;
+    let longWaitExcessMs = 0;
+    for (const timeline of playerTimelinesByDayPid.values()) {
+      if (timeline.length < 2) continue;
+      timeline.sort((a, b) => a.start - b.start || a.end - b.end);
+      for (let i = 1; i < timeline.length; i++) {
+        const gap = timeline[i].start - timeline[i - 1].end;
+        if (gap > maxWaitMs) {
+          longWaitViolations++;
+          longWaitExcessMs += gap - maxWaitMs;
+        }
+      }
+    }
+
+    // Rule 5: Finish first 4 divisions (and each subsequent 4-division wave) before later divisions
+    const referenceOrder = hasCustomEventOrder ? customEventOrderResolved : eventsDisplayOrder;
+    const refWaveByEvent = new Map<string, number>();
+    const waveMaxEnd = new Map<number, number>();
+    let maxWaveNum = 0;
+    referenceOrder.forEach((evId, idx) => {
+      const w = Math.floor(idx / waveSize);
+      refWaveByEvent.set(evId, w);
+      if (w > maxWaveNum) maxWaveNum = w;
+      const endMs = recomputedEventLastEnd.get(evId);
+      if (endMs !== undefined) {
+        waveMaxEnd.set(w, Math.max(waveMaxEnd.get(w) ?? 0, endMs));
+      }
+    });
+
+    let waveOverlapMatchCount = 0;
+    let waveOverlapMs = 0;
+    if (maxWaveNum > 0) {
+      const prefixMaxEnd: number[] = [];
+      let runningMax = 0;
+      for (let w = 0; w <= maxWaveNum; w++) {
+        runningMax = Math.max(runningMax, waveMaxEnd.get(w) ?? 0);
+        prefixMaxEnd[w] = runningMax;
+      }
+      for (const tempIt of tempItems) {
+        const m = matchById.get(tempIt.match_id);
+        if (!m) continue;
+        const w = refWaveByEvent.get(m.event_id);
+        if (w === undefined || w === 0) continue;
+        const prevWaveEnd = prefixMaxEnd[w - 1];
+        const sMs = new Date(tempIt.planned_start_at).getTime();
+        if (prevWaveEnd > 0 && Number.isFinite(sMs) && sMs < prevWaveEnd) {
+          waveOverlapMatchCount++;
+          waveOverlapMs += prevWaveEnd - sMs;
+        }
+      }
+    }
+    const firstWaveEndMs = Math.max(0, (waveMaxEnd.get(0) ?? makespanEndMs) - dayStart.getTime());
+
     const categoryLastMatchEnd = new Map<string, number>();
     let divisionFinishSumMs = 0;
-    eventLastMatchEnd.forEach((endMs, evId) => {
+    recomputedEventLastEnd.forEach((endMs, evId) => {
       divisionFinishSumMs += Math.max(0, endMs - dayStart.getTime());
       const catId = getCategoryId(evId);
       categoryLastMatchEnd.set(catId, Math.max(categoryLastMatchEnd.get(catId) ?? 0, endMs));
@@ -2605,8 +3137,8 @@ export function generateAutomatedSchedule(params: {
       const nEv = customEventOrderResolved.length;
       customEventOrderResolved.forEach((evId, rankIdx) => {
         const weight = nEv - rankIdx;
-        const fStart = eventFirstMatchStart.get(evId);
-        const lEnd = eventLastMatchEnd.get(evId);
+        const fStart = recomputedEventFirstStart.get(evId);
+        const lEnd = recomputedEventLastEnd.get(evId);
         if (fStart !== undefined) {
           priorityStartPenalty += weight * Math.max(0, fStart - dayStart.getTime());
         }
@@ -2620,25 +3152,63 @@ export function generateAutomatedSchedule(params: {
       strategyName: strategy.name,
       items,
       flaggedCount,
-      eventLastMatchEnd,
+      eventLastMatchEnd: recomputedEventLastEnd,
       score: {
-        hardViolations,
-        outsideHoursCount,
-        flaggedCount,
-        totalFlags,
-        priorityStartPenalty,
         emptyCourts,
-        categoryFinishSumMs,
+        courtIdleMs,
+        conflictViolations,
+        consecutivePairViolations,
+        longWaitViolations,
+        longWaitExcessMs,
+        waveOverlapMatchCount,
+        waveOverlapMs,
+        priorityStartPenalty,
+        firstWaveEndMs,
         divisionFinishSumMs,
+        categoryFinishSumMs,
+        outsideHoursCount,
+        outsideHoursExcessMs,
+        flaggedCount,
         makespanEndMs,
         courtSpread,
       },
     };
   };
 
-  // Run all distinct candidate generations and pick the one with the least constraints and earliest division/category completion
+  // Run all distinct candidate generations and pick the best schedule under the 1-6 rule hierarchy.
+  // When avoidStrategyNames / avoidOutputSignatures are passed (e.g. "Save Draft & Generate Another"),
+  // prefer the best-scoring schedule whose layout differs from previously saved drafts.
+  const avoidStrategies = new Set((avoidStrategyNames ?? []).filter(Boolean));
+  const avoidOutputs = new Set((avoidOutputSignatures ?? []).filter(Boolean));
+  const wantsAlternative = avoidStrategies.size > 0 || avoidOutputs.size > 0;
+
+  const computeOutputSignature = (
+    placed: Omit<ScheduleItem, 'id' | 'created_at' | 'updated_at'>[]
+  ): string => {
+    const normTs = (s: string) => {
+      const ms = Date.parse(s);
+      return Number.isFinite(ms) ? String(ms) : s;
+    };
+    const raw = placed
+      .map(
+        (it) =>
+          `${it.match_id}@${it.court_id}@${normTs(it.planned_start_at)}@${normTs(it.planned_end_at)}`
+      )
+      .sort()
+      .join('|');
+    let hash = 2166136261;
+    for (let i = 0; i < raw.length; i++) {
+      hash ^= raw.charCodeAt(i);
+      hash = Math.imul(hash, 16777619);
+    }
+    return `${placed.length}-${(hash >>> 0).toString(36)}`;
+  };
+
   const seenSignatures = new Set<string>();
-  let bestRun: ReturnType<typeof runSingleGeneration> | null = null;
+  let bestRun: (ReturnType<typeof runSingleGeneration> & { outputSignature: string }) | null = null;
+  let bestAlternativeRun:
+    | (ReturnType<typeof runSingleGeneration> & { outputSignature: string })
+    | null = null;
   let generationsEvaluated = 0;
 
   for (const strategy of candidateStrategies) {
@@ -2646,8 +3216,12 @@ export function generateAutomatedSchedule(params: {
     const signature = [
       strategy.concurrentDivisionWindow ?? 'all',
       strategy.strictWindow ? 'strict' : 'soft',
+      strategy.waveBatching ? 'wave' : 'slide',
+      strategy.allowConsecutiveToFillCourt ? 'cfill' : 'cstrict',
+      strategy.maxWaitMode ?? 'longest',
       strategy.finishStartedFirst ? 'fin' : 'ord',
       strategy.preferEmptyCourtOnMatchTie ? 'court' : 'prio',
+      strategy.eventOrder.join('.'),
       ordered.map((m) => m.id).join(','),
     ].join('|');
 
@@ -2655,13 +3229,25 @@ export function generateAutomatedSchedule(params: {
     seenSignatures.add(signature);
 
     const run = runSingleGeneration(strategy, ordered);
+    const outputSignature = computeOutputSignature(run.items);
+    const wrapped = { ...run, outputSignature };
     generationsEvaluated++;
-    if (!bestRun || isBetterScheduleScore(run.score, bestRun.score)) {
-      bestRun = run;
+    if (!bestRun || isBetterScheduleScore(wrapped.score, bestRun.score)) {
+      bestRun = wrapped;
+    }
+    if (
+      wantsAlternative &&
+      !avoidOutputs.has(outputSignature) &&
+      !avoidStrategies.has(strategy.name)
+    ) {
+      if (!bestAlternativeRun || isBetterScheduleScore(wrapped.score, bestAlternativeRun.score)) {
+        bestAlternativeRun = wrapped;
+      }
     }
   }
 
-  const finalRun = bestRun!;
+  const finalRun = bestAlternativeRun ?? bestRun!;
+  const isAlternative = Boolean(bestAlternativeRun);
   const items = finalRun.items;
   const flaggedCount = finalRun.flaggedCount;
   const eventLastMatchEnd = finalRun.eventLastMatchEnd;
@@ -2729,6 +3315,8 @@ export function generateAutomatedSchedule(params: {
     flaggedCount,
     strategyName: finalRun.strategyName,
     generationsEvaluated,
+    outputSignature: finalRun.outputSignature,
+    isAlternative,
   };
 }
 
@@ -2763,11 +3351,21 @@ export function detectScheduleFlags(
   if (!Number.isFinite(tStart) || !Number.isFinite(tEnd)) return flags;
 
   const fallbackDate = tournament.start_date || new Date(tStart).toISOString().slice(0, 10);
+  const firstStartDate = tournament.start_date || fallbackDate;
+  const finalEndDate =
+    tournament.end_date && tournament.end_date >= firstStartDate
+      ? tournament.end_date
+      : firstStartDate;
   const itemLocalDate = toLocalDateString(tStart, fallbackDate);
   const dayStart = parseTimeOnDate(itemLocalDate, settings.day_start_time || '08:00').getTime();
   const dayEnd = parseTimeOnDate(itemLocalDate, settings.day_end_time || '20:00').getTime();
 
-  if (tStart < dayStart || tEnd > dayEnd) {
+  if (
+    itemLocalDate < firstStartDate ||
+    itemLocalDate > finalEndDate ||
+    tStart < dayStart ||
+    tEnd > dayEnd
+  ) {
     flags.push('Outside hours');
   }
 
@@ -2789,9 +3387,10 @@ export function detectScheduleFlags(
   };
 
   const targetPlayers = getPlayers(targetMatch);
+  const targetPairs = new Set(getMatchPairKeys(targetMatch));
   const minRestMs = (settings.min_rest_minutes ?? 10) * 60_000;
   const transferMs = (settings.court_transfer_minutes ?? 5) * 60_000;
-  const maxWaitMs = (settings.max_wait_minutes ?? 20) * 60_000;
+  const maxWaitMs = (settings.max_wait_minutes ?? DEFAULT_MAX_WAIT_MINUTES) * 60_000;
   const consecutiveBreakMs = getConsecutiveBreakMs(minRestMs, transferMs);
 
   const playerMatchesByPid = new Map<
@@ -2802,6 +3401,14 @@ export function detectScheduleFlags(
     playerMatchesByPid.set(pid, [
       { matchId: targetItem.match_id, courtId: targetItem.court_id, start: tStart, end: tEnd },
     ]);
+  });
+
+  const pairMatchesByKey = new Map<
+    string,
+    Array<{ matchId: string; start: number; end: number }>
+  >();
+  targetPairs.forEach((pkey) => {
+    pairMatchesByKey.set(pkey, [{ matchId: targetItem.match_id, start: tStart, end: tEnd }]);
   });
 
   for (const other of allItems) {
@@ -2827,13 +3434,15 @@ export function detectScheduleFlags(
     }
 
     if (!otherMatch) continue;
+    const isSameDay = toLocalDateString(oStart, fallbackDate) === itemLocalDate;
+
     const otherPlayers = getPlayers(otherMatch);
     for (const pid of targetPlayers) {
       if (!otherPlayers.has(pid)) continue;
       if (preventSimultaneous && tStart < oEnd && tEnd > oStart) {
         if (!flags.includes('Player overlap')) flags.push('Player overlap');
       }
-      if (toLocalDateString(oStart, fallbackDate) === itemLocalDate) {
+      if (isSameDay) {
         playerMatchesByPid.get(pid)?.push({
           matchId: other.match_id,
           courtId: other.court_id,
@@ -2842,22 +3451,43 @@ export function detectScheduleFlags(
         });
       }
     }
+
+    if (isSameDay && targetPairs.size > 0) {
+      const otherPairs = new Set(getMatchPairKeys(otherMatch));
+      for (const pkey of targetPairs) {
+        if (!otherPairs.has(pkey)) continue;
+        pairMatchesByKey.get(pkey)?.push({
+          matchId: other.match_id,
+          start: oStart,
+          end: oEnd,
+        });
+      }
+    }
   }
 
-  // Inspect adjacent matches and consecutive streaks for each shared player on the same day
+  // Rule 3: Inspect consecutive streaks per pair on the same day
+  if (preventThreeConsecutive) {
+    for (const timeline of pairMatchesByKey.values()) {
+      if (timeline.length < 3) continue;
+      timeline.sort((a, b) => a.start - b.start || a.end - b.end);
+      if (
+        findConsecutiveRunLengthForMatch(timeline, targetItem.match_id, consecutiveBreakMs) >= 3 &&
+        !flags.includes('3+ consecutive')
+      ) {
+        flags.push('3+ consecutive');
+        break;
+      }
+    }
+  }
+
+  // Rules 2 & 4: Inspect adjacent matches across all same-day events for each shared player
+  // Wait gap measures full elapsed time (next.start - prev.end), including other matches & transfer/gap time.
+  let maxLongWaitMs = 0;
   for (const timeline of playerMatchesByPid.values()) {
     if (timeline.length < 2) continue;
     timeline.sort((a, b) => a.start - b.start || a.end - b.end);
     const idx = timeline.findIndex((entry) => entry.matchId === targetItem.match_id);
     if (idx === -1) continue;
-
-    if (
-      preventThreeConsecutive &&
-      findConsecutiveRunLengthForMatch(timeline, targetItem.match_id, consecutiveBreakMs) >= 3 &&
-      !flags.includes('3+ consecutive')
-    ) {
-      flags.push('3+ consecutive');
-    }
 
     if (idx > 0) {
       const prev = timeline[idx - 1];
@@ -2867,15 +3497,8 @@ export function detectScheduleFlags(
       if (gap >= 0 && gap < neededRest && !flags.includes('Short rest')) {
         flags.push('Short rest');
       }
-      const isBreakAfterTwo =
-        preventThreeConsecutive &&
-        idx >= 2 &&
-        prev.start - timeline[idx - 2].end < consecutiveBreakMs;
-      const effectiveMaxWaitMs = isBreakAfterTwo
-        ? Math.max(maxWaitMs, consecutiveBreakMs)
-        : maxWaitMs;
-      if (gap > effectiveMaxWaitMs && !flags.includes('Long wait')) {
-        flags.push('Long wait');
+      if (gap > maxWaitMs && gap > maxLongWaitMs) {
+        maxLongWaitMs = gap;
       }
     }
     if (idx < timeline.length - 1) {
@@ -2886,20 +3509,550 @@ export function detectScheduleFlags(
       if (gap >= 0 && gap < neededRest && !flags.includes('Short rest')) {
         flags.push('Short rest');
       }
-      const isBreakBeforeTwo =
-        preventThreeConsecutive &&
-        idx + 2 < timeline.length &&
-        timeline[idx + 2].start - next.end < consecutiveBreakMs;
-      const effectiveMaxWaitMs = isBreakBeforeTwo
-        ? Math.max(maxWaitMs, consecutiveBreakMs)
-        : maxWaitMs;
-      if (gap > effectiveMaxWaitMs && !flags.includes('Long wait')) {
-        flags.push('Long wait');
+      if (gap > maxWaitMs && gap > maxLongWaitMs) {
+        maxLongWaitMs = gap;
+      }
+    }
+  }
+  if (maxLongWaitMs > maxWaitMs) {
+    const totalMinutes = Math.max(1, Math.ceil(maxLongWaitMs / 60_000));
+    flags.push(`Long wait (${formatFlagDuration(totalMinutes)})`);
+  }
+
+  return flags;
+}
+
+export type ScheduleFlagKind =
+  | 'Court conflict'
+  | 'Player overlap'
+  | 'Short rest'
+  | '3+ consecutive'
+  | 'Long wait'
+  | 'Outside hours';
+
+export interface ScheduleFlagDetail {
+  kind: ScheduleFlagKind;
+  label: string;
+  severity: 'error' | 'warning';
+  reasons: string[];
+  minutes?: number;
+  relatedMatchIds: string[];
+}
+
+export const VALIDATED_OVERRIDE_REASON = 'Validated by organizer';
+
+export function isValidatedFlagOverride(reason?: string | null): boolean {
+  return Boolean(reason && reason.trim().toLowerCase().startsWith('validated'));
+}
+
+export function formatFlagDuration(totalMinutes: number): string {
+  const mins = Math.max(0, Math.round(totalMinutes));
+  if (mins < 60) return `${mins}m`;
+  const hours = Math.floor(mins / 60);
+  const rem = mins % 60;
+  return rem === 0 ? `${hours}h` : `${hours}h ${rem}m`;
+}
+
+function formatFlagClock(ms: number): string {
+  return new Date(ms).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+}
+
+function getConsecutiveRunForMatch<T extends { matchId: string; start: number; end: number }>(
+  sortedTimeline: T[],
+  targetMatchId: string,
+  consecutiveBreakMs: number
+): T[] {
+  if (sortedTimeline.length === 0) return [];
+  const idx = sortedTimeline.findIndex((t) => t.matchId === targetMatchId);
+  if (idx === -1) return [];
+
+  let runStart = 0;
+  let chainMaxEnd = sortedTimeline[0].end;
+  for (let i = 1; i < sortedTimeline.length; i++) {
+    if (sortedTimeline[i].start - chainMaxEnd < consecutiveBreakMs) {
+      chainMaxEnd = Math.max(chainMaxEnd, sortedTimeline[i].end);
+    } else {
+      if (idx >= runStart && idx <= i - 1) {
+        return sortedTimeline.slice(runStart, i);
+      }
+      runStart = i;
+      chainMaxEnd = sortedTimeline[i].end;
+    }
+  }
+  return sortedTimeline.slice(runStart);
+}
+
+/**
+ * Computes detailed, human-readable verification evidence for every rule flag on a scheduled item.
+ * Mirrors detectScheduleFlags rule-for-rule so labels always stay in sync.
+ */
+export function detectScheduleFlagDetails(
+  targetItem: ScheduleItem,
+  allItems: ScheduleItem[],
+  matches: HydratedMatch[],
+  tournament: Tournament,
+  settings: TournamentSettings,
+  options?: {
+    preventSimultaneousMatches?: boolean;
+    preventThreeConsecutiveGames?: boolean;
+    courts?: Court[];
+  }
+): ScheduleFlagDetail[] {
+  const details: ScheduleFlagDetail[] = [];
+  const matchMap = new Map(matches.map((m) => [m.id, m]));
+  const courtNameById = new Map((options?.courts ?? []).map((c) => [c.id, c.name]));
+  const courtLabel = (courtId: string) => courtNameById.get(courtId) ?? 'court';
+
+  const targetMatch = matchMap.get(targetItem.match_id);
+  if (!targetMatch || targetMatch.status === 'Cancelled') return details;
+
+  const tStart = new Date(targetItem.planned_start_at).getTime();
+  const tEnd = new Date(targetItem.planned_end_at).getTime();
+  if (!Number.isFinite(tStart) || !Number.isFinite(tEnd)) return details;
+
+  const fallbackDate = tournament.start_date || new Date(tStart).toISOString().slice(0, 10);
+  const firstStartDate = tournament.start_date || fallbackDate;
+  const finalEndDate =
+    tournament.end_date && tournament.end_date >= firstStartDate
+      ? tournament.end_date
+      : firstStartDate;
+  const itemLocalDate = toLocalDateString(tStart, fallbackDate);
+  const dayStartStr = settings.day_start_time || '08:00';
+  const dayEndStr = settings.day_end_time || '20:00';
+  const dayStart = parseTimeOnDate(itemLocalDate, dayStartStr).getTime();
+  const dayEnd = parseTimeOnDate(itemLocalDate, dayEndStr).getTime();
+
+  const outsideReasons: string[] = [];
+  let maxOutsideMin = 0;
+  if (itemLocalDate < firstStartDate || itemLocalDate > finalEndDate) {
+    outsideReasons.push(
+      `Scheduled on ${itemLocalDate}, outside tournament dates (${firstStartDate === finalEndDate ? firstStartDate : `${firstStartDate} to ${finalEndDate}`}).`
+    );
+  }
+  if (tStart < dayStart) {
+    const earlyMin = Math.max(1, Math.ceil((dayStart - tStart) / 60_000));
+    maxOutsideMin = Math.max(maxOutsideMin, earlyMin);
+    outsideReasons.push(
+      `Starts at ${formatFlagClock(tStart)}, ${formatFlagDuration(earlyMin)} before opening (${formatFlagClock(dayStart)}).`
+    );
+  }
+  if (tEnd > dayEnd) {
+    const lateMin = Math.max(1, Math.ceil((tEnd - dayEnd) / 60_000));
+    maxOutsideMin = Math.max(maxOutsideMin, lateMin);
+    outsideReasons.push(
+      `Ends at ${formatFlagClock(tEnd)}, ${formatFlagDuration(lateMin)} past closing (${formatFlagClock(dayEnd)}).`
+    );
+  }
+  if (outsideReasons.length > 0) {
+    details.push({
+      kind: 'Outside hours',
+      label: 'Outside hours',
+      severity: 'warning',
+      reasons: outsideReasons,
+      minutes: maxOutsideMin || undefined,
+      relatedMatchIds: [],
+    });
+  }
+
+  const preventSimultaneous =
+    options?.preventSimultaneousMatches ?? settings.prevent_simultaneous_matches ?? true;
+  const preventThreeConsecutive =
+    options?.preventThreeConsecutiveGames ?? settings.prevent_three_consecutive_games ?? true;
+
+  const formatPerson = (p: { first_name?: string; middle_name?: string | null; last_name?: string; display_name?: string }) => {
+    const full = [p.first_name, p.middle_name, p.last_name]
+      .filter((part) => Boolean(part && part.trim()))
+      .join(' ')
+      .trim();
+    return full || p.display_name || 'Player';
+  };
+
+  const getMatchPlayersWithNames = (m: HydratedMatch) => {
+    const map = new Map<string, string>();
+    [m.participantA, m.participantB].forEach((part) => {
+      if (part?.entry?.players && part.entry.players.length > 0) {
+        part.entry.players.forEach((p) => map.set(p.id, formatPerson(p)));
+      } else if (part?.entry_id) {
+        map.set(
+          `entry:${part.entry_id}`,
+          part.entry?.team_name || part.entry?.label || part.entry?.reference_code || 'Entry'
+        );
+      }
+    });
+    return map;
+  };
+
+  const getMatchPairsWithNames = (m: HydratedMatch) => {
+    const map = new Map<string, string>();
+    [m.participantA, m.participantB].forEach((part) => {
+      const key = getEntryPairKey(part);
+      if (!key) return;
+      const label =
+        part?.entry?.players && part.entry.players.length > 0
+          ? part.entry.players.map(formatPerson).join(' / ')
+          : part?.entry?.team_name || part?.entry?.label || part?.entry?.reference_code || 'Pair';
+      map.set(key, label);
+    });
+    return map;
+  };
+
+  const targetPlayers = getMatchPlayersWithNames(targetMatch);
+  const targetPairs = getMatchPairsWithNames(targetMatch);
+  const minRestMs = (settings.min_rest_minutes ?? 10) * 60_000;
+  const transferMs = (settings.court_transfer_minutes ?? 5) * 60_000;
+  const maxWaitMs = (settings.max_wait_minutes ?? DEFAULT_MAX_WAIT_MINUTES) * 60_000;
+  const consecutiveBreakMs = getConsecutiveBreakMs(minRestMs, transferMs);
+
+  const playerMatchesByPid = new Map<
+    string,
+    Array<{ matchId: string; matchNumber: number; courtId: string; start: number; end: number }>
+  >();
+  targetPlayers.forEach((_name, pid) => {
+    playerMatchesByPid.set(pid, [
+      {
+        matchId: targetItem.match_id,
+        matchNumber: targetMatch.match_number,
+        courtId: targetItem.court_id,
+        start: tStart,
+        end: tEnd,
+      },
+    ]);
+  });
+
+  const pairMatchesByKey = new Map<
+    string,
+    Array<{ matchId: string; matchNumber: number; start: number; end: number }>
+  >();
+  targetPairs.forEach((_name, pkey) => {
+    pairMatchesByKey.set(pkey, [
+      {
+        matchId: targetItem.match_id,
+        matchNumber: targetMatch.match_number,
+        start: tStart,
+        end: tEnd,
+      },
+    ]);
+  });
+
+  const courtConflictReasons: string[] = [];
+  const courtConflictIds = new Set<string>();
+  let maxCourtOverlapMin = 0;
+
+  const playerOverlapGroups = new Map<
+    string,
+    { names: Set<string>; matchNumber: number; courtId: string; start: number; end: number; overlapMin: number }
+  >();
+
+  for (const other of allItems) {
+    if (other.match_id === targetItem.match_id) continue;
+    if (
+      targetItem.schedule_version_id &&
+      other.schedule_version_id &&
+      other.schedule_version_id !== targetItem.schedule_version_id
+    ) {
+      continue;
+    }
+
+    const otherMatch = matchMap.get(other.match_id);
+    if (otherMatch?.status === 'Cancelled') continue;
+
+    const oStart = new Date(other.planned_start_at).getTime();
+    const oEnd = new Date(other.planned_end_at).getTime();
+    if (!Number.isFinite(oStart) || !Number.isFinite(oEnd)) continue;
+
+    if (other.court_id === targetItem.court_id && tStart < oEnd && tEnd > oStart) {
+      const overlapMin = Math.max(1, Math.ceil((Math.min(tEnd, oEnd) - Math.max(tStart, oStart)) / 60_000));
+      maxCourtOverlapMin = Math.max(maxCourtOverlapMin, overlapMin);
+      courtConflictIds.add(other.match_id);
+      const otherLabel = otherMatch ? `#${otherMatch.match_number}` : 'another match';
+      courtConflictReasons.push(
+        `${courtLabel(targetItem.court_id)} overlaps with ${otherLabel} (${formatFlagClock(oStart)}–${formatFlagClock(oEnd)}, ${formatFlagDuration(overlapMin)} overlap).`
+      );
+    }
+
+    if (!otherMatch) continue;
+    const isSameDay = toLocalDateString(oStart, fallbackDate) === itemLocalDate;
+
+    const otherPlayers = getMatchPlayersWithNames(otherMatch);
+    for (const [pid, playerName] of targetPlayers.entries()) {
+      if (!otherPlayers.has(pid)) continue;
+      if (preventSimultaneous && tStart < oEnd && tEnd > oStart) {
+        const overlapMin = Math.max(1, Math.ceil((Math.min(tEnd, oEnd) - Math.max(tStart, oStart)) / 60_000));
+        let grp = playerOverlapGroups.get(other.match_id);
+        if (!grp) {
+          grp = {
+            names: new Set<string>(),
+            matchNumber: otherMatch.match_number,
+            courtId: other.court_id,
+            start: oStart,
+            end: oEnd,
+            overlapMin,
+          };
+          playerOverlapGroups.set(other.match_id, grp);
+        }
+        grp.names.add(playerName);
+      }
+      if (isSameDay) {
+        playerMatchesByPid.get(pid)?.push({
+          matchId: other.match_id,
+          matchNumber: otherMatch.match_number,
+          courtId: other.court_id,
+          start: oStart,
+          end: oEnd,
+        });
+      }
+    }
+
+    if (isSameDay && targetPairs.size > 0) {
+      const otherPairs = getMatchPairsWithNames(otherMatch);
+      for (const pkey of targetPairs.keys()) {
+        if (!otherPairs.has(pkey)) continue;
+        pairMatchesByKey.get(pkey)?.push({
+          matchId: other.match_id,
+          matchNumber: otherMatch.match_number,
+          start: oStart,
+          end: oEnd,
+        });
       }
     }
   }
 
-  return flags;
+  if (courtConflictReasons.length > 0) {
+    details.push({
+      kind: 'Court conflict',
+      label: 'Court conflict',
+      severity: 'error',
+      reasons: courtConflictReasons,
+      minutes: maxCourtOverlapMin,
+      relatedMatchIds: Array.from(courtConflictIds),
+    });
+  }
+
+  if (playerOverlapGroups.size > 0) {
+    let maxPlayerOverlapMin = 0;
+    const reasons: string[] = [];
+    for (const grp of playerOverlapGroups.values()) {
+      maxPlayerOverlapMin = Math.max(maxPlayerOverlapMin, grp.overlapMin);
+      reasons.push(
+        `${Array.from(grp.names).join(', ')} also scheduled in #${grp.matchNumber} on ${courtLabel(grp.courtId)} (${formatFlagClock(grp.start)}–${formatFlagClock(grp.end)}, ${formatFlagDuration(grp.overlapMin)} overlap).`
+      );
+    }
+    details.push({
+      kind: 'Player overlap',
+      label: 'Player overlap',
+      severity: 'error',
+      reasons,
+      minutes: maxPlayerOverlapMin,
+      relatedMatchIds: Array.from(playerOverlapGroups.keys()),
+    });
+  }
+
+  // Rule 3: Consecutive streaks per pair
+  if (preventThreeConsecutive) {
+    const streakReasons: string[] = [];
+    const streakMatchIds = new Set<string>();
+    const breakMin = Math.round(consecutiveBreakMs / 60_000);
+    for (const [pkey, timeline] of pairMatchesByKey.entries()) {
+      if (timeline.length < 3) continue;
+      timeline.sort((a, b) => a.start - b.start || a.end - b.end);
+      const run = getConsecutiveRunForMatch(timeline, targetItem.match_id, consecutiveBreakMs);
+      if (run.length >= 3) {
+        const pairName = targetPairs.get(pkey) ?? 'Pair';
+        const chain = run
+          .map((r) => `#${r.matchNumber} (${formatFlagClock(r.start)}–${formatFlagClock(r.end)})`)
+          .join(' → ');
+        streakReasons.push(
+          `${pairName}: ${run.length} consecutive games without a ${formatFlagDuration(breakMin)} break — ${chain}.`
+        );
+        run.forEach((r) => {
+          if (r.matchId !== targetItem.match_id) streakMatchIds.add(r.matchId);
+        });
+      }
+    }
+    if (streakReasons.length > 0) {
+      details.push({
+        kind: '3+ consecutive',
+        label: '3+ consecutive',
+        severity: 'warning',
+        reasons: streakReasons,
+        relatedMatchIds: Array.from(streakMatchIds),
+      });
+    }
+  }
+
+  // Rules 2 & 4: Short rest & Long wait grouped by adjacent match + direction + gap
+  const shortRestGroups = new Map<
+    string,
+    {
+      names: Set<string>;
+      direction: 'after' | 'before';
+      otherMatchId: string;
+      otherMatchNumber: number;
+      otherCourtId: string;
+      otherTimeMs: number;
+      gapMs: number;
+      neededRestMs: number;
+      crossCourt: boolean;
+    }
+  >();
+  const longWaitGroups = new Map<
+    string,
+    {
+      names: Set<string>;
+      direction: 'after' | 'before';
+      otherMatchId: string;
+      otherMatchNumber: number;
+      otherTimeMs: number;
+      targetTimeMs: number;
+      gapMs: number;
+    }
+  >();
+  let maxLongWaitMs = 0;
+
+  for (const [pid, timeline] of playerMatchesByPid.entries()) {
+    if (timeline.length < 2) continue;
+    timeline.sort((a, b) => a.start - b.start || a.end - b.end);
+    const idx = timeline.findIndex((entry) => entry.matchId === targetItem.match_id);
+    if (idx === -1) continue;
+    const playerName = targetPlayers.get(pid) ?? 'Player';
+
+    if (idx > 0) {
+      const prev = timeline[idx - 1];
+      const gap = tStart - prev.end;
+      const crossCourt = prev.courtId !== targetItem.court_id;
+      const neededRest = crossCourt ? minRestMs + transferMs : minRestMs;
+      if (gap >= 0 && gap < neededRest) {
+        const key = `after|${prev.matchId}|${gap}|${neededRest}`;
+        let grp = shortRestGroups.get(key);
+        if (!grp) {
+          grp = {
+            names: new Set(),
+            direction: 'after',
+            otherMatchId: prev.matchId,
+            otherMatchNumber: prev.matchNumber,
+            otherCourtId: prev.courtId,
+            otherTimeMs: prev.end,
+            gapMs: gap,
+            neededRestMs: neededRest,
+            crossCourt,
+          };
+          shortRestGroups.set(key, grp);
+        }
+        grp.names.add(playerName);
+      }
+      if (gap > maxWaitMs) {
+        if (gap > maxLongWaitMs) maxLongWaitMs = gap;
+        const key = `after|${prev.matchId}|${gap}`;
+        let grp = longWaitGroups.get(key);
+        if (!grp) {
+          grp = {
+            names: new Set(),
+            direction: 'after',
+            otherMatchId: prev.matchId,
+            otherMatchNumber: prev.matchNumber,
+            otherTimeMs: prev.end,
+            targetTimeMs: tStart,
+            gapMs: gap,
+          };
+          longWaitGroups.set(key, grp);
+        }
+        grp.names.add(playerName);
+      }
+    }
+
+    if (idx < timeline.length - 1) {
+      const next = timeline[idx + 1];
+      const gap = next.start - tEnd;
+      const crossCourt = next.courtId !== targetItem.court_id;
+      const neededRest = crossCourt ? minRestMs + transferMs : minRestMs;
+      if (gap >= 0 && gap < neededRest) {
+        const key = `before|${next.matchId}|${gap}|${neededRest}`;
+        let grp = shortRestGroups.get(key);
+        if (!grp) {
+          grp = {
+            names: new Set(),
+            direction: 'before',
+            otherMatchId: next.matchId,
+            otherMatchNumber: next.matchNumber,
+            otherCourtId: next.courtId,
+            otherTimeMs: next.start,
+            gapMs: gap,
+            neededRestMs: neededRest,
+            crossCourt,
+          };
+          shortRestGroups.set(key, grp);
+        }
+        grp.names.add(playerName);
+      }
+      if (gap > maxWaitMs) {
+        if (gap > maxLongWaitMs) maxLongWaitMs = gap;
+        const key = `before|${next.matchId}|${gap}`;
+        let grp = longWaitGroups.get(key);
+        if (!grp) {
+          grp = {
+            names: new Set(),
+            direction: 'before',
+            otherMatchId: next.matchId,
+            otherMatchNumber: next.matchNumber,
+            otherTimeMs: next.start,
+            targetTimeMs: tEnd,
+            gapMs: gap,
+          };
+          longWaitGroups.set(key, grp);
+        }
+        grp.names.add(playerName);
+      }
+    }
+  }
+
+  if (shortRestGroups.size > 0) {
+    const sorted = Array.from(shortRestGroups.values()).sort((a, b) => a.gapMs - b.gapMs);
+    const minGapMin = Math.floor(sorted[0].gapMs / 60_000);
+    const related = new Set<string>();
+    const transferMin = Math.round(transferMs / 60_000);
+    const reasons = sorted.map((g) => {
+      related.add(g.otherMatchId);
+      const gapMin = Math.floor(g.gapMs / 60_000);
+      const reqMin = Math.round(g.neededRestMs / 60_000);
+      const transferNote = g.crossCourt && transferMin > 0 ? ` incl. ${transferMin}m transfer` : '';
+      return g.direction === 'after'
+        ? `${Array.from(g.names).join(', ')}: ${formatFlagDuration(gapMin)} rest after #${g.otherMatchNumber} on ${courtLabel(g.otherCourtId)} (ended ${formatFlagClock(g.otherTimeMs)}; needs ${formatFlagDuration(reqMin)}${transferNote}).`
+        : `${Array.from(g.names).join(', ')}: ${formatFlagDuration(gapMin)} rest before #${g.otherMatchNumber} on ${courtLabel(g.otherCourtId)} (starts ${formatFlagClock(g.otherTimeMs)}; needs ${formatFlagDuration(reqMin)}${transferNote}).`;
+    });
+    details.push({
+      kind: 'Short rest',
+      label: 'Short rest',
+      severity: 'error',
+      reasons,
+      minutes: minGapMin,
+      relatedMatchIds: Array.from(related),
+    });
+  }
+
+  if (maxLongWaitMs > maxWaitMs) {
+    const totalMinutes = Math.max(1, Math.ceil(maxLongWaitMs / 60_000));
+    const limitMin = Math.round(maxWaitMs / 60_000);
+    const sorted = Array.from(longWaitGroups.values()).sort((a, b) => b.gapMs - a.gapMs);
+    const related = new Set<string>();
+    const reasons = sorted.map((g) => {
+      related.add(g.otherMatchId);
+      const gapMin = Math.max(1, Math.ceil(g.gapMs / 60_000));
+      const overMin = Math.max(1, gapMin - limitMin);
+      return g.direction === 'after'
+        ? `${Array.from(g.names).join(', ')}: ${formatFlagDuration(gapMin)} wait after #${g.otherMatchNumber} (${formatFlagClock(g.otherTimeMs)} → ${formatFlagClock(g.targetTimeMs)}; +${formatFlagDuration(overMin)} over ${formatFlagDuration(limitMin)} limit).`
+        : `${Array.from(g.names).join(', ')}: ${formatFlagDuration(gapMin)} wait before #${g.otherMatchNumber} (${formatFlagClock(g.targetTimeMs)} → ${formatFlagClock(g.otherTimeMs)}; +${formatFlagDuration(overMin)} over ${formatFlagDuration(limitMin)} limit).`;
+    });
+    details.push({
+      kind: 'Long wait',
+      label: `Long wait (${formatFlagDuration(totalMinutes)})`,
+      severity: 'warning',
+      reasons,
+      minutes: totalMinutes,
+      relatedMatchIds: Array.from(related),
+    });
+  }
+
+  return details;
 }
 
 export function recalculateAllScheduleFlags(
@@ -3037,14 +4190,34 @@ export function resolveEventColorMap<
   return result;
 }
 
-export function getEventSurfaceColors(hexColor: string, hasConflict = false) {
+export function getEventSurfaceColors(hexColor: string, hasConflict = false, isDone = false) {
   const { r, g, b } = hexToRgb(hexColor);
+  const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+
+  if (isDone && !hasConflict) {
+    // Noticeably darker, desaturated cool slate-tinted shade of the division's own color
+    const desatR = Math.round(r * 0.45 + lum * 0.55);
+    const desatG = Math.round(g * 0.45 + lum * 0.55);
+    const desatB = Math.round(b * 0.45 + lum * 0.55);
+    const dBgR = Math.round(220 * 0.86 + desatR * 0.14);
+    const dBgG = Math.round(225 * 0.86 + desatG * 0.14);
+    const dBgB = Math.round(232 * 0.86 + desatB * 0.14);
+    const bandR = Math.round(r * 0.42 + 124 * 0.58);
+    const bandG = Math.round(g * 0.42 + 133 * 0.58);
+    const bandB = Math.round(b * 0.42 + 150 * 0.58);
+    return {
+      backgroundColor: `rgb(${dBgR}, ${dBgG}, ${dBgB})`,
+      bandColor: `rgb(${bandR}, ${bandG}, ${bandB})`,
+      borderColor: `rgba(${bandR}, ${bandG}, ${bandB}, 0.52)`,
+      accentTextColor: '#373D4F',
+    };
+  }
+
   // iOS-style soft opaque tint (11% event color over crisp white) with a solid bright band
   const bgR = Math.round(255 * 0.89 + r * 0.11);
   const bgG = Math.round(255 * 0.89 + g * 0.11);
   const bgB = Math.round(255 * 0.89 + b * 0.11);
 
-  const lum = 0.299 * r + 0.587 * g + 0.114 * b;
   const darkenFactor = lum > 150 ? 0.58 : lum > 125 ? 0.72 : 0.85;
   const textR = Math.round(r * darkenFactor);
   const textG = Math.round(g * darkenFactor);

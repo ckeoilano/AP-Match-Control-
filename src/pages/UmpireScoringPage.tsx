@@ -142,6 +142,33 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
 
   useEffect(() => {
     if (!activeMatch) {
+      if (activeTournament && !loadingTournamentData && activeMatchId) {
+        setActiveMatchId('');
+        setActiveGameNumber(1);
+        seqRef.current = 1;
+        setSeqCounter(1);
+        setNextQueuedPrompt(null);
+      }
+      return;
+    }
+    if (activeMatch.status === 'Upcoming' && activeMatch.games.length === 0) {
+      setActiveGameNumber((prev) => (prev === 1 ? prev : 1));
+      seqRef.current = 1;
+      setSeqCounter((prev) => (prev === 1 ? prev : 1));
+      setNextQueuedPrompt(null);
+      if (
+        activeMatchId &&
+        !activeMatch.court_id &&
+        !activeMatch.schedule_item &&
+        !activeMatch.active_umpire
+      ) {
+        setActiveMatchId('');
+      }
+    }
+  }, [activeMatch, activeMatchId, activeTournament, loadingTournamentData]);
+
+  useEffect(() => {
+    if (!activeMatch) {
       liveGameRef.current = null;
       return;
     }

@@ -16,6 +16,7 @@ import {
   computeAutoPoolPlan,
   resolveDefaultPoolRrLegs,
 } from '../../lib/tournamentEngine';
+import { clearEventProgressArtifacts } from '../../lib/resetMatchProgress';
 import { supabase } from '../../lib/supabase';
 import type { HydratedEntry } from '../../types/database';
 import { EntryPlayers } from '../MatchupDisplay';
@@ -33,6 +34,7 @@ export const DrawsAndScheduleTab: React.FC = () => {
     poolEntries,
     matches,
     refreshActiveTournament,
+    notifyTournamentReset,
     logActivity,
   } = useTournament();
 
@@ -143,10 +145,18 @@ export const DrawsAndScheduleTab: React.FC = () => {
 
   if (!activeTournament) return null;
 
-  const deleteMatchDependents = async (matchIdsToClear: string[]) => {
+  const deleteMatchDependents = async (matchIdsToClear: string[]): Promise<string[]> => {
     const chunkSize = 80;
+    const assignedUmpireIds: string[] = [];
     for (let i = 0; i < matchIdsToClear.length; i += chunkSize) {
       const slice = matchIdsToClear.slice(i, i + chunkSize);
+      const { data: umpireRows } = await supabase
+        .from('match_umpires')
+        .select('umpire_id')
+        .in('match_id', slice);
+      for (const row of (umpireRows as Array<{ umpire_id: string }>) ?? []) {
+        if (row.umpire_id) assignedUmpireIds.push(row.umpire_id);
+      }
       await supabase.from('schedule_items').delete().in('match_id', slice);
       await supabase.from('match_participants').delete().in('match_id', slice);
       await supabase.from('match_participants').delete().in('source_match_id', slice);
@@ -157,6 +167,7 @@ export const DrawsAndScheduleTab: React.FC = () => {
       await supabase.from('score_verifications').delete().in('match_id', slice);
       await supabase.from('match_challenges').delete().in('match_id', slice);
     }
+    return assignedUmpireIds;
   };
 
   const clearDrawsForEventIds = async (
@@ -169,8 +180,9 @@ export const DrawsAndScheduleTab: React.FC = () => {
     const oldMatchIds = ((dbMatches as Array<{ id: string }>) ?? []).map((m) => m.id);
     const oldPoolIds = ((dbPools as Array<{ id: string }>) ?? []).map((p) => p.id);
 
+    let assignedUmpireIds: string[] = [];
     if (oldMatchIds.length > 0) {
-      await deleteMatchDependents(oldMatchIds);
+      assignedUmpireIds = await deleteMatchDependents(oldMatchIds);
     }
 
     const { error: delMatchesErr } = await supabase
@@ -193,6 +205,14 @@ export const DrawsAndScheduleTab: React.FC = () => {
     if (delPoolsErr) {
       return { ok: false, error: `Unable to clear previous pools: ${delPoolsErr.message}` };
     }
+
+    await clearEventProgressArtifacts({
+      tournamentId: activeTournament.id,
+      eventIds: targetIds,
+      matchIds: oldMatchIds,
+      assignedUmpireIds,
+    });
+    notifyTournamentReset();
 
     return { ok: true, clearedPools: oldPoolIds.length, clearedMatches: oldMatchIds.length };
   };
@@ -232,6 +252,12 @@ export const DrawsAndScheduleTab: React.FC = () => {
       return { ok: false, error: `Unable to clear tournament pools: ${delPoolsErr.message}` };
     }
 
+    await clearEventProgressArtifacts({
+      tournamentId: activeTournament.id,
+      matchIds: oldMatchIds,
+    });
+    notifyTournamentReset();
+
     return { ok: true, clearedPools: oldPoolIds.length, clearedMatches: oldMatchIds.length };
   };
 
@@ -244,8 +270,9 @@ export const DrawsAndScheduleTab: React.FC = () => {
       .in('event_id', targetIds);
     const oldMatchIds = ((dbMatches as Array<{ id: string }>) ?? []).map((m) => m.id);
 
+    let assignedUmpireIds: string[] = [];
     if (oldMatchIds.length > 0) {
-      await deleteMatchDependents(oldMatchIds);
+      assignedUmpireIds = await deleteMatchDependents(oldMatchIds);
     }
 
     const { error: delMatchesErr } = await supabase
@@ -255,6 +282,15 @@ export const DrawsAndScheduleTab: React.FC = () => {
     if (delMatchesErr) {
       return { ok: false, error: `Unable to clear previous matches: ${delMatchesErr.message}` };
     }
+
+    await clearEventProgressArtifacts({
+      tournamentId: activeTournament.id,
+      eventIds: targetIds,
+      matchIds: oldMatchIds,
+      assignedUmpireIds,
+    });
+    notifyTournamentReset();
+
     return { ok: true, clearedMatches: oldMatchIds.length };
   };
 

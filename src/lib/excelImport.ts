@@ -1,5 +1,13 @@
 import * as XLSX from 'xlsx';
-import type { AgeBracket, Category, Division, HydratedEvent, Player } from '../types/database';
+import type {
+  AgeBracket,
+  Category,
+  Division,
+  HydratedEntry,
+  HydratedEvent,
+  Player,
+} from '../types/database';
+import { extractEntryPlayerNames } from '../components/MatchupDisplay';
 
 export interface ParsedImportRow {
   rowNumber: number;
@@ -97,6 +105,249 @@ export function downloadPlayerImportTemplate(
 
   const safeSlug = tournamentName.toLowerCase().replace(/[^a-z0-9]+/g, '-') || 'tournament';
   XLSX.writeFile(wb, `${safeSlug}-player-import-template.xlsx`);
+}
+
+export interface PlayerExportSummary {
+  uniquePlayers: number;
+  entryCount: number;
+  fileName: string;
+}
+
+interface ExportPlayerRecord {
+  key: string;
+  fullName: string;
+  firstName: string;
+  middleName: string;
+  lastName: string;
+  displayName: string;
+  status: string;
+  events: Set<string>;
+}
+
+function buildPlayerExportRows(
+  entries: HydratedEntry[],
+  events: HydratedEvent[]
+) {
+  const eventMap = new Map(events.map((ev) => [ev.id, ev]));
+  const sortedEntries = [...entries].sort((a, b) => {
+    const evA = eventMap.get(a.event_id);
+    const evB = eventMap.get(b.event_id);
+    const catDiff = (evA?.category?.display_order ?? 9999) - (evB?.category?.display_order ?? 9999);
+    if (catDiff !== 0) return catDiff;
+    const divDiff = (evA?.division?.display_order ?? 9999) - (evB?.division?.display_order ?? 9999);
+    if (divDiff !== 0) return divDiff;
+    const seedA = a.seed ?? 9999;
+    const seedB = b.seed ?? 9999;
+    if (seedA !== seedB) return seedA - seedB;
+    return (a.reference_code ?? '').localeCompare(b.reference_code ?? '');
+  });
+
+  const playerMap = new Map<string, ExportPlayerRecord>();
+
+  const entryRows = sortedEntries.map((ent) => {
+    const ev = eventMap.get(ent.event_id);
+    const eventLabel = ev?.label || 'Unassigned';
+
+    if (ent.players && ent.players.length > 0) {
+      for (const p of ent.players) {
+        const fullName = [p.first_name, p.middle_name, p.last_name]
+          .filter((part) => Boolean(part && part.trim()))
+          .join(' ')
+          .trim() || p.display_name || 'Unknown Player';
+        const key = `id:${p.id}`;
+        let rec = playerMap.get(key);
+        if (!rec) {
+          rec = {
+            key,
+            fullName,
+            firstName: p.first_name ?? '',
+            middleName: p.middle_name ?? '',
+            lastName: p.last_name ?? '',
+            displayName: p.display_name ?? fullName,
+            status: p.status ?? 'Active',
+            events: new Set<string>(),
+          };
+          playerMap.set(key, rec);
+        }
+        rec.events.add(eventLabel);
+      }
+    } else {
+      const fallbackNames = extractEntryPlayerNames(ent, undefined, true);
+      for (const rawName of fallbackNames) {
+        const trimmed = rawName.trim();
+        if (!trimmed) continue;
+        const key = `name:${trimmed.toLowerCase()}`;
+        let rec = playerMap.get(key);
+        if (!rec) {
+          const parts = trimmed.split(/\s+/);
+          rec = {
+            key,
+            fullName: trimmed,
+            firstName: parts.length > 1 ? parts.slice(0, -1).join(' ') : trimmed,
+            middleName: '',
+            lastName: parts.length > 1 ? parts[parts.length - 1] : '',
+            displayName: trimmed,
+            status: 'Active',
+            events: new Set<string>(),
+          };
+          playerMap.set(key, rec);
+        }
+        rec.events.add(eventLabel);
+      }
+    }
+
+    const pairNames = extractEntryPlayerNames(ent, undefined, true);
+    return {
+      Ref: sanitizeCellString(ent.reference_code),
+      Category: sanitizeCellString(ev?.category?.name ?? ''),
+      Division: sanitizeCellString(ev?.division?.name ?? ''),
+      AgeBracket: sanitizeCellString(ev?.age_bracket?.name ?? ''),
+      TeamOrPair: sanitizeCellString(ent.team_name || ent.label),
+      Player1: sanitizeCellString(pairNames[0] ?? ''),
+      Player2: sanitizeCellString(pairNames[1] ?? ''),
+      Seed: ent.seed ?? '',
+      Status: sanitizeCellString(ent.status),
+    };
+  });
+
+  const sortedPlayers = Array.from(playerMap.values()).sort((a, b) => {
+    const lastCmp = (a.lastName || a.fullName).localeCompare(b.lastName || b.fullName);
+    if (lastCmp !== 0) return lastCmp;
+    return (a.firstName || a.fullName).localeCompare(b.firstName || b.fullName);
+  });
+
+  const playerRows = sortedPlayers.map((rec, idx) => ({
+    No: idx + 1,
+    FullName: sanitizeCellString(rec.fullName),
+    FirstName: sanitizeCellString(rec.firstName),
+    LastName: sanitizeCellString(rec.lastName),
+    DisplayName: sanitizeCellString(rec.displayName),
+    Events: sanitizeCellString(Array.from(rec.events).join('; ')),
+    EventCount: rec.events.size,
+    Status: sanitizeCellString(rec.status),
+  }));
+
+  return { playerRows, entryRows };
+}
+
+function autoFitWorksheetColumns(rows: Array<Record<string, unknown>>): Array<{ wch: number }> {
+  if (rows.length === 0) return [];
+  const keys = Object.keys(rows[0]);
+  return keys.map((key) => {
+    let maxLen = key.length;
+    for (const row of rows) {
+      const len = String(row[key] ?? '').length;
+      if (len > maxLen) maxLen = len;
+    }
+    return { wch: Math.min(48, Math.max(8, maxLen + 3)) };
+  });
+}
+
+function csvEscape(val: unknown): string {
+  const s = sanitizeCellString(val);
+  if (/[",\r\n]/.test(s)) {
+    return `"${s.replace(/"/g, '""')}"`;
+  }
+  return s;
+}
+
+export function exportPlayersList(
+  tournamentName: string,
+  entries: HydratedEntry[],
+  events: HydratedEvent[],
+  format: 'xlsx' | 'csv',
+  isFiltered = false
+): PlayerExportSummary {
+  const { playerRows, entryRows } = buildPlayerExportRows(entries, events);
+  const safeSlug =
+    tournamentName.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'tournament';
+  const suffix = isFiltered ? '-filtered' : '';
+
+  if (format === 'csv') {
+    const fileName = `${safeSlug}-players${suffix}.csv`;
+    const headers = ['No', 'Full Name', 'First Name', 'Last Name', 'Display Name', 'Events', 'Event Count', 'Status'];
+    const lines = [
+      headers.map(csvEscape).join(','),
+      ...playerRows.map((r) =>
+        [r.No, r.FullName, r.FirstName, r.LastName, r.DisplayName, r.Events, r.EventCount, r.Status]
+          .map(csvEscape)
+          .join(',')
+      ),
+    ];
+    const blob = new Blob(['\uFEFF' + lines.join('\r\n')], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = fileName;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    return { uniquePlayers: playerRows.length, entryCount: entryRows.length, fileName };
+  }
+
+  const fileName = `${safeSlug}-players${suffix}.xlsx`;
+  const wb = XLSX.utils.book_new();
+  const wsPlayers = XLSX.utils.json_to_sheet(
+    playerRows.length > 0
+      ? playerRows.map((r) => ({
+          '#': r.No,
+          'Full Name': r.FullName,
+          'First Name': r.FirstName,
+          'Last Name': r.LastName,
+          'Display Name': r.DisplayName,
+          Events: r.Events,
+          'Event Count': r.EventCount,
+          Status: r.Status,
+        }))
+      : [{ '#': '', 'Full Name': '', 'First Name': '', 'Last Name': '', 'Display Name': '', Events: '', 'Event Count': '', Status: '' }]
+  );
+  wsPlayers['!cols'] = autoFitWorksheetColumns(
+    playerRows.map((r) => ({
+      '#': r.No,
+      'Full Name': r.FullName,
+      'First Name': r.FirstName,
+      'Last Name': r.LastName,
+      'Display Name': r.DisplayName,
+      Events: r.Events,
+      'Event Count': r.EventCount,
+      Status: r.Status,
+    }))
+  );
+  XLSX.utils.book_append_sheet(wb, wsPlayers, 'Players');
+
+  const wsEntries = XLSX.utils.json_to_sheet(
+    entryRows.length > 0
+      ? entryRows.map((r) => ({
+          Ref: r.Ref,
+          Category: r.Category,
+          Division: r.Division,
+          'Age Bracket': r.AgeBracket,
+          'Team / Pair': r.TeamOrPair,
+          'Player 1': r.Player1,
+          'Player 2': r.Player2,
+          Seed: r.Seed,
+          Status: r.Status,
+        }))
+      : [{ Ref: '', Category: '', Division: '', 'Age Bracket': '', 'Team / Pair': '', 'Player 1': '', 'Player 2': '', Seed: '', Status: '' }]
+  );
+  wsEntries['!cols'] = autoFitWorksheetColumns(
+    entryRows.map((r) => ({
+      Ref: r.Ref,
+      Category: r.Category,
+      Division: r.Division,
+      'Age Bracket': r.AgeBracket,
+      'Team / Pair': r.TeamOrPair,
+      'Player 1': r.Player1,
+      'Player 2': r.Player2,
+      Seed: r.Seed,
+      Status: r.Status,
+    }))
+  );
+  XLSX.utils.book_append_sheet(wb, wsEntries, 'Entries_By_Division');
+
+  XLSX.writeFile(wb, fileName);
+  return { uniquePlayers: playerRows.length, entryCount: entryRows.length, fileName };
 }
 
 function computeAge(dobStr: string, refDateStr?: string | null): number | null {

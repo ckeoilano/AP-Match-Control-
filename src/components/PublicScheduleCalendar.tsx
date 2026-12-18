@@ -11,6 +11,12 @@ import type {
   TournamentSettings,
 } from '../types/database';
 import { EntryPlayers, resolveMatchSide } from './MatchupDisplay';
+import {
+  PlayoffScheduleBanner,
+  getPlayoffMilestoneLines,
+  getPlayoffStageMeta,
+  summarizeDayPlayoffs,
+} from './PlayoffScheduleBanner';
 
 interface PublicScheduleCalendarProps {
   tournament: Tournament;
@@ -112,6 +118,30 @@ export const PublicScheduleCalendar: React.FC<PublicScheduleCalendarProps> = ({
   } | null>(null);
 
   const cardContentRefs = useRef<Record<string, HTMLDivElement | null>>({});
+  const [highlightedItemId, setHighlightedItemId] = useState<string | null>(null);
+  const highlightTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (highlightTimerRef.current !== null) {
+        window.clearTimeout(highlightTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleJumpToPlayoffItem = useCallback((itemId: string) => {
+    const el = cardContentRefs.current[itemId];
+    if (el) {
+      el.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' });
+    }
+    setHighlightedItemId(itemId);
+    if (highlightTimerRef.current !== null) {
+      window.clearTimeout(highlightTimerRef.current);
+    }
+    highlightTimerRef.current = window.setTimeout(() => {
+      setHighlightedItemId((prev) => (prev === itemId ? null : prev));
+    }, 1800);
+  }, []);
 
   const formatDisplayTime = useCallback(
     (ms: number) =>
@@ -181,6 +211,42 @@ export const PublicScheduleCalendar: React.FC<PublicScheduleCalendarProps> = ({
       return toLocalDateKey(b.starts_at) === activeDate;
     });
   }, [scheduleBlocks, courtFilter, scheduleDates.length, activeDate]);
+
+  const dayPlayoffSummaries = useMemo(() => {
+    const list: Array<{ id: string; startMs: number; endMs: number; match: HydratedMatch }> = [];
+    for (const it of dayScheduleItems) {
+      const m = matchMap.get(it.match_id);
+      if (!m || m.stage === 'Round Robin') continue;
+      const startMs = new Date(it.estimated_start_at || it.planned_start_at).getTime();
+      const rawEnd = new Date(it.estimated_end_at || it.planned_end_at).getTime();
+      const endMs =
+        Number.isFinite(rawEnd) && rawEnd > startMs
+          ? rawEnd
+          : startMs + MIN_DURATION_MINUTES * 60_000;
+      list.push({ id: it.id, startMs, endMs, match: m });
+    }
+    return summarizeDayPlayoffs(list);
+  }, [dayScheduleItems, matchMap]);
+
+  const playoffMilestoneLines = useMemo(
+    () => getPlayoffMilestoneLines(dayPlayoffSummaries),
+    [dayPlayoffSummaries]
+  );
+
+  const datePlayoffFlags = useMemo(() => {
+    const map = new Map<string, { hasSf: boolean; hasFinal: boolean }>();
+    for (const it of filteredScheduleItems) {
+      const m = matchMap.get(it.match_id);
+      if (!m || m.stage === 'Round Robin') continue;
+      const key = toLocalDateKey(it.estimated_start_at || it.planned_start_at);
+      if (!key) continue;
+      const prev = map.get(key) ?? { hasSf: false, hasFinal: false };
+      if (m.stage === 'Semifinal') prev.hasSf = true;
+      if (m.stage === 'Bronze' || m.stage === 'Gold') prev.hasFinal = true;
+      map.set(key, prev);
+    }
+    return map;
+  }, [filteredScheduleItems, matchMap]);
 
   const displayedCourts = useMemo(() => {
     let list = activeCourts;
@@ -273,7 +339,7 @@ export const PublicScheduleCalendar: React.FC<PublicScheduleCalendarProps> = ({
         const sB = resolveMatchSide(m.participantB, poolMap, matchMap, true);
         const linesA = Math.max(1, Math.ceil(sA.names.join(' & ').length / 22));
         const linesB = Math.max(1, Math.ceil(sB.names.join(' & ').length / 22));
-        requiredPx = 42 + (linesA + linesB) * 13;
+        requiredPx = 42 + (linesA + linesB) * 13 + (m.stage !== 'Round Robin' ? 18 : 0);
       }
 
       const startIdx = Math.max(0, Math.floor((startMs - gridStartMs) / stepMs));
@@ -453,24 +519,41 @@ export const PublicScheduleCalendar: React.FC<PublicScheduleCalendarProps> = ({
         <div className="flex flex-wrap items-center justify-between gap-2">
           {scheduleDates.length > 1 ? (
             <div className="inline-flex flex-wrap items-center gap-1 rounded-full bg-[#E4FFE6] p-1 border border-[#CBE9D3]">
-              {scheduleDates.map((d) => (
-                <button
-                  key={d}
-                  type="button"
-                  onClick={() => setSelectedDate(d)}
-                  className={`h-7 rounded-full px-3 text-[11px] font-semibold font-mono-num whitespace-nowrap cursor-pointer transition-colors ${
-                    activeDate === d
-                      ? 'bg-[#272838] text-[#E4FF1A]'
-                      : 'text-[#272838] hover:bg-white/80'
-                  }`}
-                >
-                  {new Date(`${d}T00:00:00`).toLocaleDateString([], {
-                    weekday: 'short',
-                    month: 'short',
-                    day: 'numeric',
-                  })}
-                </button>
-              ))}
+              {scheduleDates.map((d) => {
+                const pf = datePlayoffFlags.get(d);
+                const pfTag = pf?.hasFinal ? (pf.hasSf ? 'SF/F' : 'FINALS') : pf?.hasSf ? 'SF' : null;
+                return (
+                  <button
+                    key={d}
+                    type="button"
+                    onClick={() => setSelectedDate(d)}
+                    className={`inline-flex items-center gap-1.5 h-7 rounded-full px-3 text-[11px] font-semibold font-mono-num whitespace-nowrap cursor-pointer transition-colors ${
+                      activeDate === d
+                        ? 'bg-[#272838] text-[#E4FF1A]'
+                        : 'text-[#272838] hover:bg-white/80'
+                    }`}
+                  >
+                    <span>
+                      {new Date(`${d}T00:00:00`).toLocaleDateString([], {
+                        weekday: 'short',
+                        month: 'short',
+                        day: 'numeric',
+                      })}
+                    </span>
+                    {pfTag && (
+                      <span
+                        className={`rounded-full px-1.5 py-[1px] text-[8.5px] font-bold uppercase tracking-wider leading-none ${
+                          activeDate === d
+                            ? 'bg-white/15 text-[#E4FF1A]'
+                            : 'bg-white/90 text-[#127475] border border-[#CBE9D3]'
+                        }`}
+                      >
+                        {pfTag}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
             </div>
           ) : (
             <div />
@@ -482,6 +565,16 @@ export const PublicScheduleCalendar: React.FC<PublicScheduleCalendarProps> = ({
             </span>
           )}
         </div>
+      )}
+
+      {/* Semifinals & Finals Banner */}
+      {dayScheduleItems.length > 0 && displayedCourts.length > 0 && (
+        <PlayoffScheduleBanner
+          key={activeDate}
+          summaries={dayPlayoffSummaries}
+          formatTime={formatDisplayTime}
+          onJumpToItem={handleJumpToPlayoffItem}
+        />
       )}
 
       {/* Court × Time Calendar Grid */}
@@ -586,6 +679,17 @@ export const PublicScheduleCalendar: React.FC<PublicScheduleCalendarProps> = ({
                       );
                     })}
 
+                    {/* Subtle horizontal milestone markers where Semifinals / Finals begin */}
+                    {playoffMilestoneLines.map((line) => (
+                      <div
+                        key={`${line.label}-${line.startMs}`}
+                        style={{
+                          top: `${timeToY(line.startMs)}px`,
+                        }}
+                        className="absolute left-0 right-0 z-[5] border-t-2 border-dashed border-[#272838]/25 pointer-events-none"
+                      />
+                    ))}
+
                     {/* Awarding / Ceremony Blocks */}
                     {courtBlocks.map((b) => {
                       const bStartMs = new Date(b.starts_at).getTime();
@@ -625,8 +729,10 @@ export const PublicScheduleCalendar: React.FC<PublicScheduleCalendarProps> = ({
                       const widthPct = 100 / laneInfo.laneCount;
                       const leftPct = laneInfo.lane * widthPct;
 
+                      const isLive = m.status === 'In Progress';
+                      const isDone = m.status === 'Completed' || m.status === 'Forfeited';
                       const eventColor = m.event?.calendar_color || '#0EA5E9';
-                      const cardColors = getEventSurfaceColors(eventColor, false);
+                      const cardColors = getEventSurfaceColors(eventColor, false, isDone);
 
                       const catName = m.event?.category?.name;
                       const divName = m.event?.division?.name;
@@ -641,9 +747,22 @@ export const PublicScheduleCalendar: React.FC<PublicScheduleCalendarProps> = ({
                       const seriesGameLabel = isSeriesGame
                         ? `Game ${m.round_number}/5${m.round_number >= 4 ? ' (If Needed)' : ''}`
                         : null;
+                      const playoffMeta = getPlayoffStageMeta(m.stage, {
+                        isSeriesGame,
+                        roundNumber: m.round_number,
+                      });
+                      const isHighlighted = highlightedItemId === it.id;
                       const stagePool = [
                         m.pool?.name,
-                        isSeriesGame ? seriesGameLabel : m.stage === 'Round Robin' ? 'RR' : m.stage,
+                        playoffMeta
+                          ? isSeriesGame && m.round_number >= 4
+                            ? 'If Needed'
+                            : null
+                          : isSeriesGame
+                            ? seriesGameLabel
+                            : m.stage === 'Round Robin'
+                              ? 'RR'
+                              : m.stage,
                         !isSeriesGame && bestOf > 1 ? `Bo${bestOf}` : null,
                       ]
                         .filter(Boolean)
@@ -653,8 +772,6 @@ export const PublicScheduleCalendar: React.FC<PublicScheduleCalendarProps> = ({
                       const sB = resolveMatchSide(m.participantB, poolMap, matchMap, true);
                       const wonA = Boolean(m.winner_entry_id && m.winner_entry_id === sA.entryId);
                       const wonB = Boolean(m.winner_entry_id && m.winner_entry_id === sB.entryId);
-                      const isLive = m.status === 'In Progress';
-                      const isDone = m.status === 'Completed';
 
                       return (
                         <button
@@ -677,11 +794,15 @@ export const PublicScheduleCalendar: React.FC<PublicScheduleCalendarProps> = ({
                             borderColor: isLive ? '#272838' : cardColors.borderColor,
                           }}
                           className={`group absolute text-left border pl-2 pr-1.5 py-1 overflow-hidden transition-shadow hover:z-20 hover:shadow-sm cursor-pointer ${
-                            isLive ? 'ring-1 ring-[#E4FF1A]' : ''
+                            isHighlighted
+                              ? 'z-20 shadow-md ring-2 ring-offset-1 ring-[#272838]'
+                              : isLive
+                                ? 'z-10 ring-1 ring-[#E4FF1A]'
+                                : 'z-10'
                           }`}
                         >
                           <div
-                            className="absolute left-0 top-0 bottom-0 w-[3.5px]"
+                            className="absolute left-0 top-0 bottom-0 w-[3.5px] z-[1]"
                             style={{ backgroundColor: cardColors.bandColor }}
                           />
 
@@ -691,6 +812,20 @@ export const PublicScheduleCalendar: React.FC<PublicScheduleCalendarProps> = ({
                             }}
                             className="flex flex-col gap-0.5"
                           >
+                            {playoffMeta && (
+                              <div
+                                style={{
+                                  borderBottomColor: cardColors.borderColor,
+                                  color: cardColors.accentTextColor,
+                                }}
+                                className="mb-0.5 border-b pb-[2px] flex items-center gap-1 text-[8.5px] font-extrabold uppercase tracking-[0.06em] leading-tight"
+                              >
+                                <span className="text-[10.5px] leading-none shrink-0" aria-hidden="true">
+                                  {playoffMeta.emoji}
+                                </span>
+                                <span className="truncate">{playoffMeta.label}</span>
+                              </div>
+                            )}
                             {/* Time & Status Badge */}
                             <div className="flex items-center justify-between gap-1 leading-tight">
                               <span
@@ -704,15 +839,20 @@ export const PublicScheduleCalendar: React.FC<PublicScheduleCalendarProps> = ({
                                   Live
                                 </span>
                               ) : isDone ? (
-                                <span className="text-[9px] font-semibold text-[#127475] shrink-0">
-                                  Final
+                                <span className="inline-flex items-center gap-0.5 text-[9px] font-semibold text-[#373D4F] shrink-0">
+                                  <Check className="h-2.5 w-2.5 shrink-0" />
+                                  {m.status === 'Forfeited' ? 'Forfeited' : 'Final'}
                                 </span>
                               ) : null}
                             </div>
 
                             {/* Category / Division + Match # */}
                             <div className="flex items-baseline justify-between gap-1 leading-tight">
-                              <span className="text-[10px] font-bold text-[#272838] truncate">
+                              <span
+                                className={`text-[10px] font-bold truncate ${
+                                  isDone ? 'text-[#3F4557]' : 'text-[#272838]'
+                                }`}
+                              >
                                 {catDivLabel}
                               </span>
                               <span className="font-mono-num text-[9px] text-[#565A70] shrink-0">
@@ -725,10 +865,14 @@ export const PublicScheduleCalendar: React.FC<PublicScheduleCalendarProps> = ({
                             <div className="pt-0.5 flex flex-col text-[10px] leading-[1.2] space-y-0.5">
                               <div
                                 className={`flex items-center gap-1 break-words ${
-                                  wonA ? 'font-bold text-[#127475]' : 'font-semibold text-[#272838]'
+                                  wonA
+                                    ? 'font-bold text-[#0B4F50]'
+                                    : isDone
+                                      ? 'font-medium text-[#464C5E]'
+                                      : 'font-semibold text-[#272838]'
                                 }`}
                               >
-                                {wonA && <Check className="h-2.5 w-2.5 shrink-0 text-[#127475]" />}
+                                {wonA && <Check className="h-2.5 w-2.5 shrink-0 text-[#0B4F50]" />}
                                 <EntryPlayers
                                   names={sA.names}
                                   isPlaceholder={sA.isPlaceholder}
@@ -738,10 +882,14 @@ export const PublicScheduleCalendar: React.FC<PublicScheduleCalendarProps> = ({
                               </div>
                               <div
                                 className={`flex items-center gap-1 break-words ${
-                                  wonB ? 'font-bold text-[#127475]' : 'font-medium text-[#565A70]'
+                                  wonB
+                                    ? 'font-bold text-[#0B4F50]'
+                                    : isDone
+                                      ? 'font-medium text-[#464C5E]'
+                                      : 'font-medium text-[#565A70]'
                                 }`}
                               >
-                                {wonB && <Check className="h-2.5 w-2.5 shrink-0 text-[#127475]" />}
+                                {wonB && <Check className="h-2.5 w-2.5 shrink-0 text-[#0B4F50]" />}
                                 <EntryPlayers
                                   names={sB.names}
                                   isPlaceholder={sB.isPlaceholder}
@@ -787,19 +935,33 @@ export const PublicScheduleCalendar: React.FC<PublicScheduleCalendarProps> = ({
             {unscheduledFilteredMatches.map((m) => {
               const sA = resolveMatchSide(m.participantA, poolMap, matchMap);
               const sB = resolveMatchSide(m.participantB, poolMap, matchMap);
+              const isSeries = seriesEventIds.has(m.event_id) && m.stage === 'Gold';
+              const unschedPlayoff = getPlayoffStageMeta(m.stage, {
+                isSeriesGame: isSeries,
+                roundNumber: m.round_number,
+              });
               return (
                 <div
                   key={m.id}
-                  className="rounded-[12px] border border-[#CBE9D3] bg-white px-3 py-2 text-xs space-y-1"
+                  className="rounded-[12px] border border-[#CBE9D3] bg-white px-3 py-2 text-xs space-y-1 overflow-hidden"
                 >
                   <div className="flex items-center justify-between gap-2 text-[10.5px]">
-                    <span className="font-mono-num font-bold text-[#127475]">
+                    <span className="font-mono-num font-bold text-[#127475] truncate">
                       #{m.match_number} · {m.event?.label ?? 'Event'}
                     </span>
-                    <span className="text-[#565A70]">
-                      {m.stage}
-                      {m.pool ? ` · ${m.pool.name}` : ''}
-                    </span>
+                    {unschedPlayoff ? (
+                      <span className="inline-flex items-center gap-1 rounded-[5px] border border-[#CBE9D3] bg-[#F8FDF9] px-1.5 py-[1.5px] text-[9px] font-bold uppercase tracking-wider text-[#272838] shrink-0">
+                        <span className="text-[10px] leading-none" aria-hidden="true">
+                          {unschedPlayoff.emoji}
+                        </span>
+                        {unschedPlayoff.label}
+                      </span>
+                    ) : (
+                      <span className="text-[#565A70] shrink-0">
+                        {m.stage}
+                        {m.pool ? ` · ${m.pool.name}` : ''}
+                      </span>
+                    )}
                   </div>
                   <div className="font-semibold text-[#272838]">
                     <EntryPlayers names={sA.names} isPlaceholder={sA.isPlaceholder} layout="inline" />
@@ -832,12 +994,26 @@ export const PublicScheduleCalendar: React.FC<PublicScheduleCalendarProps> = ({
                 m.match_format?.best_of ?? m.event?.match_format?.best_of ?? 1;
               const targetScore =
                 m.match_format?.target_score ?? m.event?.match_format?.target_score ?? 11;
+              const modalPlayoff = getPlayoffStageMeta(m.stage, {
+                isSeriesGame: seriesEventIds.has(m.event_id) && m.stage === 'Gold',
+                roundNumber: m.round_number,
+              });
               return (
                 <>
                   <div className="flex items-start justify-between gap-3">
                     <div>
-                      <div className="label-caps text-[#127475]">
-                        Match #{m.match_number} · {courtName}
+                      <div className="flex flex-wrap items-center gap-2">
+                        <div className="label-caps text-[#127475]">
+                          Match #{m.match_number} · {courtName}
+                        </div>
+                        {modalPlayoff && (
+                          <span className="inline-flex items-center gap-1 rounded-[5px] border border-[#CBE9D3] bg-[#F8FDF9] px-1.5 py-[2px] text-[9.5px] font-bold uppercase tracking-wider text-[#272838]">
+                            <span className="text-[11px] leading-none" aria-hidden="true">
+                              {modalPlayoff.emoji}
+                            </span>
+                            {modalPlayoff.label}
+                          </span>
+                        )}
                       </div>
                       <h3 className="font-display text-lg font-semibold text-[#272838] mt-0.5">
                         {m.event?.label ?? 'Match Details'}

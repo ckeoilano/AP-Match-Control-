@@ -16,6 +16,7 @@ import { useAuth } from '../../contexts/AuthContext';
 import { useTournament } from '../../contexts/TournamentContext';
 import {
   downloadPlayerImportTemplate,
+  exportPlayersList,
   parseExcelImportFile,
   validateParsedRow,
   type ParsedImportRow,
@@ -67,6 +68,7 @@ export const PlayersImportTab: React.FC = () => {
   const [rosterCatFilter, setRosterCatFilter] = useState<string>('all');
   const [rosterDivFilter, setRosterDivFilter] = useState<string>('all');
   const [rosterSearch, setRosterSearch] = useState('');
+  const [exportNotice, setExportNotice] = useState<string | null>(null);
 
   useEffect(() => {
     if (!manualEventId && events[0]) setManualEventId(events[0].id);
@@ -681,6 +683,23 @@ export const PlayersImportTab: React.FC = () => {
     await refreshActiveTournament();
   };
 
+  const isRosterFiltered =
+    rosterCatFilter !== 'all' || rosterDivFilter !== 'all' || Boolean(rosterSearch.trim());
+
+  const handleExportPlayers = (format: 'xlsx' | 'csv') => {
+    if (!activeTournament || filteredRosterEntries.length === 0) return;
+    const summary = exportPlayersList(
+      activeTournament.name,
+      filteredRosterEntries,
+      events,
+      format,
+      isRosterFiltered
+    );
+    setExportNotice(
+      `Exported ${summary.uniquePlayers} unique ${summary.uniquePlayers === 1 ? 'player' : 'players'} (${summary.entryCount} ${summary.entryCount === 1 ? 'entry' : 'entries'}) to ${summary.fileName}.`
+    );
+  };
+
   return (
     <div className="space-y-4">
       {/* Excel Import Card */}
@@ -983,7 +1002,7 @@ export const PlayersImportTab: React.FC = () => {
               <ChevronDown className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-[#565A70]" />
             </div>
 
-            {(rosterCatFilter !== 'all' || rosterDivFilter !== 'all' || rosterSearch.trim()) && (
+            {isRosterFiltered && (
               <button
                 type="button"
                 onClick={() => {
@@ -997,8 +1016,55 @@ export const PlayersImportTab: React.FC = () => {
                 Reset
               </button>
             )}
+
+            <button
+              type="button"
+              disabled={filteredRosterEntries.length === 0}
+              onClick={() => handleExportPlayers('xlsx')}
+              title={
+                isRosterFiltered
+                  ? 'Export filtered player names & entries to Excel (.xlsx)'
+                  : 'Export all player names & entries to Excel (.xlsx)'
+              }
+              className="inline-flex h-8 items-center gap-1.5 rounded-[9px] bg-[#272838] px-3 text-xs font-semibold text-[#E4FF1A] hover:bg-[#1B1C28] disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
+            >
+              <Download className="h-3.5 w-3.5" />
+              Export .XLSX
+            </button>
+
+            <button
+              type="button"
+              disabled={filteredRosterEntries.length === 0}
+              onClick={() => handleExportPlayers('csv')}
+              title={
+                isRosterFiltered
+                  ? 'Export filtered player names to CSV'
+                  : 'Export all player names to CSV'
+              }
+              className="inline-flex h-8 items-center gap-1 rounded-[9px] border border-[#272838] bg-white px-2.5 text-xs font-semibold text-[#272838] hover:bg-[#F8FDF9] disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
+            >
+              <Download className="h-3 w-3" />
+              CSV
+            </button>
           </div>
         </div>
+
+        {exportNotice && (
+          <div className="rounded-[12px] bg-[#E4FFE6]/75 border border-[#CBE9D3] px-3.5 py-2 text-xs font-semibold text-[#127475] flex items-center justify-between gap-2">
+            <span className="inline-flex items-center gap-2">
+              <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+              {exportNotice}
+            </span>
+            <button
+              type="button"
+              onClick={() => setExportNotice(null)}
+              aria-label="Dismiss export notice"
+              className="text-[#127475] hover:opacity-75 cursor-pointer"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
 
         {/* Consistent Fun Event Color Key */}
         {events.length > 0 && (

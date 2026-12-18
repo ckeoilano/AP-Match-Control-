@@ -173,7 +173,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ slug, in
         tournament_id: created.id,
         day_start_time: '08:00',
         day_end_time: '19:00',
-        max_wait_minutes: 20,
+        max_wait_minutes: 30,
         court_transfer_minutes: 5,
         min_rest_minutes: 10,
         awarding_mode: 'Per Event',

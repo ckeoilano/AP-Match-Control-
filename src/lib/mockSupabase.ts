@@ -21,23 +21,25 @@ interface MockSession {
 }
 
 type AuthListener = (event: string, session: MockSession | null) => void;
-type ChannelCallback = (payload: { eventType: string; table: string; new?: Row; old?: Row }) => void;
 
 interface ChannelListener {
+  type: string;
   event: string;
   table?: string;
   filter?: string;
-  callback: ChannelCallback;
+  callback: (payload: unknown) => void;
 }
 
 interface MockChannel {
   name: string;
+  selfBroadcast: boolean;
   listeners: ChannelListener[];
   on: (
     type: string,
     opts: { event: string; schema?: string; table?: string; filter?: string },
-    cb: ChannelCallback
+    cb: (payload: unknown) => void
   ) => MockChannel;
+  send: (msg: { type: string; event: string; payload?: unknown }) => Promise<'ok'>;
   subscribe: (cb?: (status: string) => void) => MockChannel;
 }
 
@@ -154,7 +156,7 @@ function createSeedDatabase(): Record<string, Row[]> {
         tournament_id: tid,
         day_start_time: '08:00',
         day_end_time: '19:00',
-        max_wait_minutes: 20,
+        max_wait_minutes: 30,
         court_transfer_minutes: 5,
         min_rest_minutes: 10,
         awarding_mode: 'Per Event',
@@ -353,7 +355,7 @@ function createSeedDatabase(): Record<string, Row[]> {
         tournament_id: tid,
         version_number: 1,
         status: 'Published',
-        generation_settings: { max_wait_minutes: 20, min_rest_minutes: 10, court_transfer_minutes: 5 },
+        generation_settings: { max_wait_minutes: 30, min_rest_minutes: 10, court_transfer_minutes: 5 },
         published_at: ts,
         created_at: ts,
         updated_at: ts,
@@ -447,6 +449,7 @@ export function createMockSupabaseClient() {
   const emitDbChange = (table: string, eventType: string, newRow?: Row, oldRow?: Row) => {
     for (const ch of channels) {
       for (const l of ch.listeners) {
+        if (l.type !== 'postgres_changes') continue;
         if (l.table && l.table !== table) continue;
         if (l.event !== '*' && l.event !== eventType) continue;
         if (l.filter) {
@@ -512,7 +515,13 @@ export function createMockSupabaseClient() {
     }
   };
 
-  class QueryBuilder implements PromiseLike<{ data: unknown; error: null | { code?: string; message: string } }> {
+  type QueryResult = {
+    data: unknown;
+    error: null | { code?: string; message: string };
+    count: number | null;
+  };
+
+  class QueryBuilder implements PromiseLike<QueryResult> {
     private table: string;
     private op: 'select' | 'insert' | 'update' | 'upsert' | 'delete' = 'select';
     private payload: Row | Row[] | null = null;
@@ -521,15 +530,19 @@ export function createMockSupabaseClient() {
     private orders: Array<{ col: string; ascending: boolean }> = [];
     private limitCount: number | null = null;
     private returnMode: 'many' | 'single' | 'maybeSingle' = 'many';
+    private wantCount = false;
+    private headOnly = false;
 
     constructor(table: string) {
       this.table = table;
     }
 
-    select(_cols?: string) {
+    select(_cols?: string, opts?: { count?: 'exact' | 'planned' | 'estimated'; head?: boolean }) {
       if (this.op === 'select') {
         this.op = 'select';
       }
+      if (opts?.count) this.wantCount = true;
+      if (opts?.head) this.headOnly = true;
       return this;
     }
 
@@ -621,13 +634,17 @@ export function createMockSupabaseClient() {
       return this;
     }
 
-    private execute(): { data: unknown; error: null | { code?: string; message: string } } {
+    private execute(): QueryResult {
       const rows = getTable(this.table);
       const ts = nowIso();
       let resultRows: Row[] = [];
+      let totalCount: number | null = null;
 
       if (this.op === 'select') {
         resultRows = rows.filter((r) => this.filters.every((fn) => fn(r)));
+        if (this.wantCount) {
+          totalCount = resultRows.length;
+        }
         if (this.orders.length > 0) {
           resultRows = [...resultRows].sort((a, b) => {
             for (const o of this.orders) {
@@ -719,23 +736,28 @@ export function createMockSupabaseClient() {
       }
 
       const cloned = resultRows.map((r) => ({ ...r }));
+      const count = this.wantCount ? (totalCount ?? cloned.length) : null;
+
+      if (this.headOnly) {
+        return { data: null, error: null, count };
+      }
 
       if (this.returnMode === 'single') {
         if (cloned.length === 0) {
-          return { data: null, error: { code: 'PGRST116', message: 'No rows found' } };
+          return { data: null, error: { code: 'PGRST116', message: 'No rows found' }, count };
         }
-        return { data: cloned[0], error: null };
+        return { data: cloned[0], error: null, count };
       }
 
       if (this.returnMode === 'maybeSingle') {
-        return { data: cloned[0] ?? null, error: null };
+        return { data: cloned[0] ?? null, error: null, count };
       }
 
-      return { data: cloned, error: null };
+      return { data: cloned, error: null, count };
     }
 
-    then<TResult1 = { data: unknown; error: null | { code?: string; message: string } }, TResult2 = never>(
-      onfulfilled?: ((value: { data: unknown; error: null | { code?: string; message: string } }) => TResult1 | PromiseLike<TResult1>) | null,
+    then<TResult1 = QueryResult, TResult2 = never>(
+      onfulfilled?: ((value: QueryResult) => TResult1 | PromiseLike<TResult1>) | null,
       onrejected?: ((reason: unknown) => TResult2 | PromiseLike<TResult2>) | null
     ): Promise<TResult1 | TResult2> {
       return Promise.resolve().then(() => this.execute()).then(onfulfilled, onrejected);
@@ -827,18 +849,38 @@ export function createMockSupabaseClient() {
         return { error: null };
       },
     },
-    channel(name: string): MockChannel {
+    channel(name: string, opts?: { config?: { broadcast?: { self?: boolean } } }): MockChannel {
       const ch: MockChannel = {
         name,
+        selfBroadcast: Boolean(opts?.config?.broadcast?.self),
         listeners: [],
-        on(_type, opts, cb) {
+        on(type, listenerOpts, cb) {
           ch.listeners.push({
-            event: opts.event,
-            table: opts.table,
-            filter: opts.filter,
+            type,
+            event: listenerOpts.event,
+            table: listenerOpts.table,
+            filter: listenerOpts.filter,
             callback: cb,
           });
           return ch;
+        },
+        async send(msg) {
+          if (msg.type === 'broadcast') {
+            for (const target of channels) {
+              if (target.name !== ch.name) continue;
+              if (target === ch && !target.selfBroadcast) continue;
+              for (const l of target.listeners) {
+                if (l.type === 'broadcast' && (l.event === '*' || l.event === msg.event)) {
+                  try {
+                    l.callback({ event: msg.event, payload: msg.payload });
+                  } catch {
+                    // ignore listener errors
+                  }
+                }
+              }
+            }
+          }
+          return 'ok';
         },
         subscribe(cb) {
           channels.add(ch);

@@ -113,8 +113,10 @@ interface TournamentContextValue {
   loadTournaments: () => Promise<void>;
   loadTournamentBySlug: (slug: string) => Promise<void>;
   refreshActiveTournament: () => Promise<void>;
+  selectScheduleVersion: (versionId: string | null) => Promise<void>;
   publishLiveScorePatch: (patch: LiveScorePatchPayload) => void;
   publishCallAlert: (alert: LiveCallAlertPayload) => void;
+  notifyTournamentReset: () => void;
   enqueueOrSendScoreEvent: (
     event: Omit<ScoreEvent, 'id' | 'created_at' | 'updated_at'>
   ) => Promise<boolean>;
@@ -159,6 +161,9 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
   const [matchParticipants, setMatchParticipants] = useState<MatchParticipant[]>([]);
   const [matchGames, setMatchGames] = useState<MatchGame[]>([]);
   const [scheduleVersions, setScheduleVersions] = useState<ScheduleVersion[]>([]);
+  const [selectedScheduleVersionId, setSelectedScheduleVersionId] = useState<string | null>(null);
+  const selectedScheduleVersionIdRef = useRef<string | null>(null);
+  const activeSlugRef = useRef<string | null>(null);
   const [scheduleItems, setScheduleItems] = useState<ScheduleItem[]>([]);
   const [scheduleBlocks, setScheduleBlocks] = useState<ScheduleBlock[]>([]);
   const [umpires, setUmpires] = useState<Umpire[]>([]);
@@ -203,8 +208,9 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     loadTournaments();
   }, [loadTournaments]);
 
-  const fetchTournamentData = useCallback(async (slug: string) => {
-    setLoadingTournamentData(true);
+  const fetchTournamentData = useCallback(
+    async (slug: string, preferredVersionId?: string | null) => {
+      setLoadingTournamentData(true);
     const { data: tData, error: tErr } = await supabase
       .from('tournaments')
       .select('*')
@@ -280,7 +286,21 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     setRawMatches(matchRows);
     const svRows = (svRes.data as ScheduleVersion[]) ?? [];
     setScheduleVersions(svRows);
-    const activeSv = svRows[0];
+    const desiredVersionId =
+      preferredVersionId !== undefined
+        ? preferredVersionId
+        : selectedScheduleVersionIdRef.current;
+    const activeSv =
+      (desiredVersionId ? svRows.find((sv) => sv.id === desiredVersionId) : undefined) ??
+      svRows[0];
+    if (desiredVersionId && !svRows.some((sv) => sv.id === desiredVersionId)) {
+      selectedScheduleVersionIdRef.current = null;
+      setSelectedScheduleVersionId(null);
+    } else if (preferredVersionId !== undefined) {
+      const nextId = activeSv?.id ?? null;
+      selectedScheduleVersionIdRef.current = nextId;
+      setSelectedScheduleVersionId(nextId);
+    }
     const rawSettings = (settingsRes.data as TournamentSettings) ?? null;
     if (rawSettings) {
       const constraintCfg = readScheduleConstraintConfig(
@@ -461,6 +481,11 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
 
   const loadTournamentBySlug = useCallback(
     async (slug: string) => {
+      if (activeSlugRef.current !== slug) {
+        selectedScheduleVersionIdRef.current = null;
+        setSelectedScheduleVersionId(null);
+      }
+      activeSlugRef.current = slug;
       setActiveSlug(slug);
       await fetchTournamentData(slug);
     },
@@ -472,6 +497,17 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       await fetchTournamentData(activeSlug);
     }
   }, [activeSlug, fetchTournamentData]);
+
+  const selectScheduleVersion = useCallback(
+    async (versionId: string | null) => {
+      selectedScheduleVersionIdRef.current = versionId;
+      setSelectedScheduleVersionId(versionId);
+      if (activeSlug) {
+        await fetchTournamentData(activeSlug, versionId);
+      }
+    },
+    [activeSlug, fetchTournamentData]
+  );
 
   const realtimeRefreshTimerRef = useRef<number | null>(null);
   const realtimeChannelRef = useRef<ReturnType<typeof supabase.channel> | null>(null);
@@ -588,6 +624,40 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     [applyLiveCallAlert]
   );
 
+  const syncOfflineQueueCount = useCallback(() => {
+    try {
+      const raw = localStorage.getItem(OFFLINE_QUEUE_KEY);
+      if (!raw) {
+        setOfflineQueueCount(0);
+        return;
+      }
+      const parsed = JSON.parse(raw);
+      setOfflineQueueCount(Array.isArray(parsed) ? parsed.length : 0);
+    } catch {
+      setOfflineQueueCount(0);
+    }
+  }, []);
+
+  const notifyTournamentReset = useCallback(() => {
+    setLatestCallAlert(null);
+    syncOfflineQueueCount();
+    const ch = realtimeChannelRef.current as
+      | { send?: (msg: { type: 'broadcast'; event: string; payload: unknown }) => Promise<unknown> | void }
+      | null;
+    if (ch && typeof ch.send === 'function') {
+      void ch.send({
+        type: 'broadcast',
+        event: 'tournament_reset',
+        payload: { at: new Date().toISOString() },
+      });
+    }
+    try {
+      broadcastTabChannelRef.current?.postMessage({ kind: 'reset' });
+    } catch {
+      // ignore BroadcastChannel errors in unsupported contexts
+    }
+  }, [syncOfflineQueueCount]);
+
   const scheduleRealtimeRefresh = useCallback(() => {
     if (realtimeRefreshTimerRef.current !== null) {
       window.clearTimeout(realtimeRefreshTimerRef.current);
@@ -618,7 +688,11 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
             | LiveScorePatchPayload
             | null;
           if (!msg || typeof msg !== 'object') return;
-          if ('kind' in msg && msg.kind === 'call' && msg.data) {
+          if ('kind' in msg && msg.kind === 'reset') {
+            setLatestCallAlert(null);
+            syncOfflineQueueCount();
+            scheduleRealtimeRefresh();
+          } else if ('kind' in msg && msg.kind === 'call' && msg.data) {
             applyLiveCallAlert(msg.data as LiveCallAlertPayload);
           } else if ('kind' in msg && msg.kind === 'score' && msg.data) {
             applyLiveScorePatch(msg.data as LiveScorePatchPayload);
@@ -647,6 +721,11 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         if (payload?.matchId) {
           applyLiveCallAlert(payload);
         }
+      })
+      .on('broadcast', { event: 'tournament_reset' }, () => {
+        setLatestCallAlert(null);
+        syncOfflineQueueCount();
+        scheduleRealtimeRefresh();
       })
       .on(
         'postgres_changes',
@@ -734,7 +813,7 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       supabase.removeChannel(channel);
       setRealtimeConnected(false);
     };
-  }, [activeTournament, applyLiveCallAlert, applyLiveScorePatch, scheduleRealtimeRefresh]);
+  }, [activeTournament, applyLiveCallAlert, applyLiveScorePatch, scheduleRealtimeRefresh, syncOfflineQueueCount]);
 
   // Fallback sync when phone wakes up or when WebSockets are blocked on venue Wi-Fi
   useEffect(() => {
@@ -906,8 +985,12 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
   }, [rawEntries, entryPlayers, players, importEntryNames]);
 
   const activeScheduleVersion = useMemo<ScheduleVersion | null>(() => {
+    if (selectedScheduleVersionId) {
+      const matched = scheduleVersions.find((sv) => sv.id === selectedScheduleVersionId);
+      if (matched) return matched;
+    }
     return scheduleVersions[0] ?? null;
-  }, [scheduleVersions]);
+  }, [scheduleVersions, selectedScheduleVersionId]);
 
   const matches = useMemo<HydratedMatch[]>(() => {
     const evMap = new Map(events.map((e) => [e.id, e]));
@@ -1028,8 +1111,10 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         loadTournaments,
         loadTournamentBySlug,
         refreshActiveTournament,
+        selectScheduleVersion,
         publishLiveScorePatch,
         publishCallAlert,
+        notifyTournamentReset,
         enqueueOrSendScoreEvent,
         flushOfflineQueue,
         logActivity,

@@ -4,12 +4,14 @@ import { useAuth } from '../../contexts/AuthContext';
 import { useTournament } from '../../contexts/TournamentContext';
 import { supabase } from '../../lib/supabase';
 import {
+  DEFAULT_MAX_WAIT_MINUTES,
   FUN_EVENT_COLORS,
   parseTimeOnDate,
   readAwardingTimeConfig,
   readScheduleConstraintConfig,
   saveAwardingTimeConfig,
   saveScheduleConstraintConfig,
+  SCHEDULE_RULE_HIERARCHY,
   scheduleBlocksToAwardingSlots,
   type AwardingSlotConfig,
 } from '../../lib/tournamentEngine';
@@ -48,7 +50,7 @@ export const TournamentSetupTab: React.FC = () => {
 
   const [dayStart, setDayStart] = useState('08:00');
   const [dayEnd, setDayEnd] = useState('19:00');
-  const [maxWait, setMaxWait] = useState(20);
+  const [maxWait, setMaxWait] = useState(DEFAULT_MAX_WAIT_MINUTES);
   const [transferMin, setTransferMin] = useState(5);
   const [restMin, setRestMin] = useState(10);
   const [preventSimultaneous, setPreventSimultaneous] = useState(true);
@@ -218,7 +220,10 @@ export const TournamentSetupTab: React.FC = () => {
             },
           ];
 
-    const safeMaxWait = Math.max(0, Math.round(Number.isFinite(maxWait) ? maxWait : 20));
+    const safeMaxWait = Math.max(
+      0,
+      Math.round(Number.isFinite(maxWait) ? maxWait : DEFAULT_MAX_WAIT_MINUTES)
+    );
     const safeTransferMin = Math.max(0, Math.round(Number.isFinite(transferMin) ? transferMin : 5));
     const safeRestMin = Math.max(0, Math.round(Number.isFinite(restMin) ? restMin : 10));
 
@@ -695,7 +700,7 @@ export const TournamentSetupTab: React.FC = () => {
                   onChange={(e) => setPreventThreeConsecutive(e.target.checked)}
                   className="h-4 w-4 accent-[#127475]"
                 />
-                No 3 consecutive games
+                No 3 consecutive games per pair
               </label>
             </div>
           </div>
@@ -741,10 +746,24 @@ export const TournamentSetupTab: React.FC = () => {
                 className="h-9 w-full rounded-full border border-[#CBE9D3] px-3 text-sm font-mono-num bg-white"
               />
               <p className="text-[11px] text-[#565A70]">
-                Flags same-day player waits longer than this with{' '}
+                Total gap until a player&apos;s next game, including other matches and transfer/gap
+                time (default 30 min). Longer gaps are flagged{' '}
                 <strong className="text-amber-700">Long wait</strong>.
               </p>
             </div>
+          </div>
+
+          <div className="rounded-[14px] bg-white px-4 py-3 border border-[#CBE9D3] space-y-1.5">
+            <div className="text-[10px] font-semibold uppercase tracking-[0.08em] text-[#127475]">
+              Auto-Schedule Rule Priority (Highest → Lowest)
+            </div>
+            <ol className="list-decimal list-inside grid grid-cols-1 md:grid-cols-2 gap-x-6 gap-y-1 text-[11px] text-[#565A70]">
+              {SCHEDULE_RULE_HIERARCHY.map((rule) => (
+                <li key={rule} className="leading-snug">
+                  {rule}
+                </li>
+              ))}
+            </ol>
           </div>
         </div>
 
