@@ -8,6 +8,7 @@ import {
   Link2,
   Plus,
   QrCode,
+  RotateCcw,
   Trash2,
   UserPlus,
   X,
@@ -17,6 +18,7 @@ import { useAuth } from '../../contexts/AuthContext';
 import { useTournament } from '../../contexts/TournamentContext';
 import { copyTextToClipboard, getRecommendedShareOrigin } from '../../lib/clipboard';
 import { getCourtMatchQueue } from '../../lib/courtQueue';
+import { hasMatchProgress, resetTournamentMatchProgress } from '../../lib/resetMatchProgress';
 import { clearUnneededBestOf5ScheduleMatches } from '../../lib/seriesCleanup';
 import { supabase } from '../../lib/supabase';
 import { buildUmpirePersonalUrl, revokeUmpireToken } from '../../lib/umpireLinks';
@@ -46,6 +48,7 @@ export const MatchControlTab: React.FC = () => {
     activityLogs,
     refreshActiveTournament,
     publishCallAlert,
+    notifyTournamentReset,
     logActivity,
   } = useTournament();
 
@@ -54,6 +57,8 @@ export const MatchControlTab: React.FC = () => {
   const [callingMatchId, setCallingMatchId] = useState<string | null>(null);
   const [assigningMatchId, setAssigningMatchId] = useState<string | null>(null);
   const [assignmentError, setAssignmentError] = useState<string | null>(null);
+  const [confirmResetProgress, setConfirmResetProgress] = useState(false);
+  const [resettingProgress, setResettingProgress] = useState(false);
 
   const [umpName, setUmpName] = useState('');
   const [umpPhone, setUmpPhone] = useState('');
@@ -544,6 +549,39 @@ export const MatchControlTab: React.FC = () => {
     0
   );
 
+  const matchesWithProgressCount = matches.reduce(
+    (sum, m) => sum + (hasMatchProgress(m) ? 1 : 0),
+    0
+  );
+
+  const handleResetAllMatchProgress = async () => {
+    setResettingProgress(true);
+    setAssignmentError(null);
+    try {
+      const res = await resetTournamentMatchProgress({
+        tournamentId: activeTournament.id,
+        clearCourtAssignment: false,
+        resetEventsStatus: true,
+      });
+      notifyTournamentReset();
+      if (res.error) {
+        setAssignmentError(`Could not reset all match progress: ${res.error}`);
+      } else {
+        setConfirmResetProgress(false);
+        await logActivity({
+          tournamentId: activeTournament.id,
+          actorUserId: profile?.id,
+          action: 'MATCH_CONTROL_RESET_ALL_PROGRESS',
+          entityType: 'matches',
+          newData: { resetMatches: res.resetMatchCount },
+        });
+      }
+      await refreshActiveTournament();
+    } finally {
+      setResettingProgress(false);
+    }
+  };
+
   const formatScheduledTime = (m: HydratedMatch | null) => {
     if (!m) return null;
     const iso = m.schedule_item?.estimated_start_at ?? m.schedule_item?.planned_start_at;
@@ -571,6 +609,41 @@ export const MatchControlTab: React.FC = () => {
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            {matchesWithProgressCount > 0 &&
+              (confirmResetProgress ? (
+                <div className="inline-flex items-center gap-1.5 rounded-[10px] border border-red-200 bg-red-50 px-2.5 py-1 text-xs">
+                  <span className="font-semibold text-red-700">
+                    Reset {matchesWithProgressCount} match
+                    {matchesWithProgressCount === 1 ? '' : 'es'}?
+                  </span>
+                  <button
+                    type="button"
+                    disabled={resettingProgress}
+                    onClick={handleResetAllMatchProgress}
+                    className="h-7 rounded-[7px] bg-red-600 px-2.5 font-semibold text-white hover:bg-red-700 cursor-pointer disabled:opacity-50"
+                  >
+                    {resettingProgress ? 'Resetting…' : 'Confirm'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={resettingProgress}
+                    onClick={() => setConfirmResetProgress(false)}
+                    className="h-7 rounded-[7px] border border-[#CBE9D3] bg-white px-2 font-semibold text-[#272838] cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setConfirmResetProgress(true)}
+                  className="inline-flex h-9 items-center gap-1.5 rounded-[10px] border border-red-200 bg-white px-3 text-xs font-semibold text-red-700 hover:bg-red-50 cursor-pointer"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                  Reset Progress ({matchesWithProgressCount})
+                </button>
+              ))}
+
             <div className="inline-flex rounded-[10px] border border-[#CBE9D3] bg-[#F8FDF9] p-0.5 text-xs">
               <button
                 type="button"
