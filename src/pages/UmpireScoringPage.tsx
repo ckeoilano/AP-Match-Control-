@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowLeftRight,
   Bell,
   Check,
   CheckCircle2,
@@ -9,7 +10,6 @@ import {
   Edit2,
   Gavel,
   Lock,
-  RotateCcw,
   Wifi,
   WifiOff,
   X,
@@ -70,6 +70,7 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
     refreshActiveTournament,
     publishLiveScorePatch,
     publishUmpirePatch,
+    publishMatchUmpirePatch,
     publishCallAlert,
     enqueueOrSendScoreEvent,
     flushOfflineQueue,
@@ -91,6 +92,8 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
   const [savingOwnName, setSavingOwnName] = useState(false);
   const [acceptingCallMatchId, setAcceptingCallMatchId] = useState<string | null>(null);
   const [dismissedCallMatchIds, setDismissedCallMatchIds] = useState<string[]>([]);
+  const [sidesSwapped, setSidesSwapped] = useState(false);
+  const [courtChangeAlertVisible, setCourtChangeAlertVisible] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [nextQueuedPrompt, setNextQueuedPrompt] = useState<{
     courtId: string;
@@ -244,6 +247,8 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
     setAcceptingCallMatchId(null);
     setEndingMatch(false);
     setResolutionNotes({});
+    setSidesSwapped(false);
+    setCourtChangeAlertVisible(false);
     setStatusFeedback('Tournament progress was reset to zero. Ready for the next court call.');
   }, [resetSequence]);
 
@@ -465,6 +470,14 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
         '';
       const nowIso = new Date().toISOString();
 
+      // Release any previous un-released match assignments for this umpire so they are only on one court
+      await supabase
+        .from('match_umpires')
+        .update({ released_at: nowIso })
+        .eq('umpire_id', activeUmpire.id)
+        .neq('match_id', match.id)
+        .is('released_at', null);
+
       const alreadyMe = (existingRows ?? []).some(
         (r: { umpire_id?: string | null }) => r.umpire_id === activeUmpire.id
       );
@@ -490,6 +503,14 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
         }
       }
 
+      publishMatchUmpirePatch({
+        tournamentId: activeTournament.id,
+        matchId: match.id,
+        umpireId: activeUmpire.id,
+        courtId: effectiveCourtId,
+        action: 'assign',
+        at: nowIso,
+      });
       publishUmpirePatch({ umpireId: activeUmpire.id, status: 'Assigned' });
       await supabase.from('umpires').update({ status: 'Assigned' }).eq('id', activeUmpire.id);
 
@@ -498,6 +519,8 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
       setActiveMatchId(match.id);
       const latestGameNum = match.games[match.games.length - 1]?.game_number ?? 1;
       setActiveGameNumber(latestGameNum);
+      setSidesSwapped(false);
+      setCourtChangeAlertVisible(false);
       setStatusFeedback(
         `Accepted Match #${match.match_number}. Tap Start Match when players are ready on court.`
       );
@@ -579,6 +602,13 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
       const calledAt = new Date().toISOString();
 
       if (activeUmpire) {
+        await supabase
+          .from('match_umpires')
+          .update({ released_at: calledAt })
+          .eq('umpire_id', activeUmpire.id)
+          .neq('match_id', queuedMatch.id)
+          .is('released_at', null);
+
         const alreadyAssigned = matchUmpires.some(
           (mu) =>
             mu.match_id === queuedMatch.id &&
@@ -603,7 +633,17 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
             });
           }
         }
+        publishMatchUmpirePatch({
+          tournamentId: activeTournament.id,
+          matchId: queuedMatch.id,
+          umpireId: activeUmpire.id,
+          courtId,
+          action: 'assign',
+          at: calledAt,
+        });
       }
+      setSidesSwapped(false);
+      setCourtChangeAlertVisible(false);
 
       if (queuedMatch.status === 'In Progress') {
         if (queuedMatch.court_id !== courtId) {
@@ -835,6 +875,15 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
     const servSide = nextServingSide ?? prev.servingSide;
     const servNum = nextServerNumber ?? prev.serverNumber;
 
+    // Official pickleball court-end change at 6 points
+    if (
+      type === 'Point' &&
+      Math.max(newA, newB) === 6 &&
+      Math.max(prev.scoreA, prev.scoreB) < 6
+    ) {
+      setCourtChangeAlertVisible(true);
+    }
+
     liveGameRef.current = {
       matchId: activeMatch.id,
       gameNumber: gNum,
@@ -951,37 +1000,30 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
     const curServingSide = useLive && live ? live.servingSide : (currentGame?.serving_side ?? 'A');
     const curServerNumber = useLive && live ? live.serverNumber : (currentGame?.server_number ?? 2);
 
-    // Pickleball rule:
-    // - Starting server begins at 0-0-2 (server_number = 2).
-    // - If the current serving side scores, serve stays with that side and server number.
-    // - If the receiving (other) side scores, possession switches to that side as Server 1.
-    const nextServerNumber: 1 | 2 = curServingSide === scoringSide ? curServerNumber : 1;
+    // Pickleball doubles 0-0-2 rally-point rotation when touching the winning side's box:
+    // - Serving side wins round -> +1 point, same server keeps serve.
+    // - Receiving (other) side wins round -> +1 point, and:
+    //     - If currently Server 1 -> change server to Server 2 on same serving side.
+    //     - If currently Server 2 (including 0-0-2 start) -> side-out to winning side as Server 1.
+    let nextServingSide: 'A' | 'B' = curServingSide;
+    let nextServerNumber: 1 | 2 = curServerNumber;
+    if (curServingSide !== scoringSide) {
+      if (curServerNumber === 1) {
+        nextServingSide = curServingSide;
+        nextServerNumber = 2;
+      } else {
+        nextServingSide = scoringSide;
+        nextServerNumber = 1;
+      }
+    }
+
     recordRallyAction(
       'Point',
       scoringSide === 'A' ? 1 : 0,
       scoringSide === 'B' ? 1 : 0,
-      scoringSide,
+      nextServingSide,
       nextServerNumber
     );
-  };
-
-  const handleSideOut = () => {
-    const gNum = currentGame?.game_number ?? activeGameNumber ?? 1;
-    const curSide =
-      liveGameRef.current?.gameNumber === gNum
-        ? liveGameRef.current.servingSide
-        : (currentGame?.serving_side ?? 'A');
-    const curServer =
-      liveGameRef.current?.gameNumber === gNum
-        ? liveGameRef.current.serverNumber
-        : (currentGame?.server_number ?? 2);
-
-    if (scoringType === 'Side-out' && curServer === 1) {
-      recordRallyAction('Side-out', 0, 0, curSide, 2);
-    } else {
-      const nextSide = curSide === 'A' ? 'B' : 'A';
-      recordRallyAction('Side-out', 0, 0, nextSide, 1);
-    }
   };
 
   const handleEndMatch = async () => {
@@ -1161,18 +1203,27 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
       .update({ court_released_at: nowIso })
       .eq('id', activeMatch.id);
 
-    if (activeUmpire) {
+    if (activeUmpire && activeTournament) {
       await supabase
         .from('match_umpires')
         .update({ released_at: nowIso })
         .eq('match_id', activeMatch.id)
         .eq('umpire_id', activeUmpire.id);
+      publishMatchUmpirePatch({
+        tournamentId: activeTournament.id,
+        matchId: activeMatch.id,
+        umpireId: activeUmpire.id,
+        action: 'release',
+        at: nowIso,
+      });
       publishUmpirePatch({ umpireId: activeUmpire.id, status: 'Available' });
       await supabase.from('umpires').update({ status: 'Available' }).eq('id', activeUmpire.id);
     }
 
     const finishedId = activeMatch.id;
     manualCourtBrowseRef.current = false;
+    setSidesSwapped(false);
+    setCourtChangeAlertVisible(false);
     setActiveMatchId('');
     setSelectedCourtId('');
     setStatusFeedback('Court released. Tournament Handler notified for next match call.');
@@ -1749,15 +1800,61 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
                       {callA} – {callB} – {sNum}
                     </span>
                   </div>
-                  <div className="text-[#B1E4E3] font-medium">
-                    Serving:{' '}
-                    <span className="font-bold text-white">
-                      Side {sSide} · Server {sNum}
+                  <div className="text-[#B1E4E3] font-medium flex items-center gap-2.5">
+                    <span>
+                      Serving:{' '}
+                      <span className="font-bold text-white">
+                        Side {sSide} · Server {sNum}
+                      </span>
                     </span>
+                    <button
+                      type="button"
+                      onClick={() => setSidesSwapped((v) => !v)}
+                      className="inline-flex h-7 items-center gap-1 rounded-full border border-[#3B3C55] bg-[#272838] px-2.5 text-[11px] font-semibold text-[#B1E4E3] hover:border-[#E4FF1A] hover:text-white cursor-pointer"
+                    >
+                      <ArrowLeftRight className="h-3 w-3 text-[#E4FF1A]" />
+                      {sidesSwapped ? 'Ends Swapped' : 'Swap Ends'}
+                    </button>
                   </div>
                 </div>
               );
             })()}
+
+            {courtChangeAlertVisible && (
+              <div className="rounded-[16px] bg-[#E4FF1A] text-[#272838] px-4 py-3 flex flex-wrap items-center justify-between gap-3 border-2 border-white">
+                <div className="flex items-center gap-2.5">
+                  <ArrowLeftRight className="h-5 w-5 shrink-0" />
+                  <div>
+                    <div className="font-display text-sm font-bold">
+                      6 Points Reached — Change Court Sides!
+                    </div>
+                    <div className="text-xs font-medium text-[#272838]/80">
+                      Players switch court ends at 6 points. Swap the scoring boxes to match their new sides.
+                    </div>
+                  </div>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSidesSwapped((v) => !v);
+                      setCourtChangeAlertVisible(false);
+                    }}
+                    className="inline-flex h-9 items-center gap-1.5 rounded-full bg-[#272838] px-4 text-xs font-bold text-[#E4FF1A] cursor-pointer"
+                  >
+                    <ArrowLeftRight className="h-3.5 w-3.5" />
+                    Swap Side Boxes
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setCourtChangeAlertVisible(false)}
+                    className="h-9 rounded-full border border-[#272838]/30 px-3 text-xs font-semibold text-[#272838] cursor-pointer"
+                  >
+                    Dismiss
+                  </button>
+                </div>
+              </div>
+            )}
 
             {bestOf > 1 && activeMatch.games.length > 0 && (
               <div className="flex flex-wrap items-center gap-1.5">
@@ -1767,7 +1864,11 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
                     <button
                       key={g.game_number}
                       type="button"
-                      onClick={() => setActiveGameNumber(g.game_number)}
+                      onClick={() => {
+                        setActiveGameNumber(g.game_number);
+                        setSidesSwapped(false);
+                        setCourtChangeAlertVisible(false);
+                      }}
                       className={`px-3 py-1 rounded-[8px] text-xs font-semibold font-mono-num cursor-pointer ${
                         isActive
                           ? 'bg-[#E4FF1A] text-[#272838]'
@@ -1782,126 +1883,101 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
             )}
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
-              <div
-                className={`rounded-[18px] bg-[#1B1C28] p-4 border space-y-3 ${
-                  (currentGame?.serving_side ?? 'A') === 'A'
-                    ? 'border-[#E4FF1A]/70'
-                    : 'border-[#3B3C55]'
-                }`}
-              >
-                <div className="flex items-center justify-between">
-                  <span className="label-caps text-[#B1E4E3]">Side A</span>
-                  {(currentGame?.serving_side ?? 'A') === 'A' && (
-                    <span className="label-caps text-[#E4FF1A]">
-                      Serving (Server {currentGame?.server_number ?? 2})
-                    </span>
-                  )}
-                </div>
-                <div className="text-lg font-semibold text-white">
-                  <EntryPlayers
-                    entry={activeMatch.participantA?.entry}
-                    fallback="Side A"
-                    layout="stacked"
-                    tone="dark"
-                  />
-                </div>
-                <div className="stat-num text-[72px] leading-none text-[#E4FF1A] text-center py-1">
-                  {currentGame?.score_a ?? 0}
-                </div>
-                <div className="grid grid-cols-3 gap-2">
-                  <button
-                    type="button"
-                    onClick={() => handlePointForSide('A')}
-                    className="col-span-2 h-13 rounded-full bg-[#E4FF1A] text-base font-semibold text-[#272838] cursor-pointer"
-                  >
-                    +1 Point
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => recordRallyAction('Correction', -1, 0)}
-                    className="h-13 rounded-full bg-[#272838] border border-[#3B3C55] text-sm font-semibold text-white cursor-pointer"
-                  >
-                    -1
-                  </button>
-                </div>
-              </div>
+              {(sidesSwapped ? (['B', 'A'] as const) : (['A', 'B'] as const)).map((side) => {
+                const isSideA = side === 'A';
+                const isServing = (currentGame?.serving_side ?? 'A') === side;
+                const scoreValue = isSideA
+                  ? (currentGame?.score_a ?? 0)
+                  : (currentGame?.score_b ?? 0);
+                const entry = isSideA
+                  ? activeMatch.participantA?.entry
+                  : activeMatch.participantB?.entry;
+                const deltaA = isSideA ? -1 : 0;
+                const deltaB = isSideA ? 0 : -1;
 
-              <div
-                className={`rounded-[18px] bg-[#1B1C28] p-4 border space-y-3 ${
-                  currentGame?.serving_side === 'B'
-                    ? 'border-[#E4FF1A]/70'
-                    : 'border-[#3B3C55]'
-                }`}
-              >
-                <div className="flex items-center justify-between">
-                  <span className="label-caps text-[#B1E4E3]">Side B</span>
-                  {currentGame?.serving_side === 'B' && (
-                    <span className="label-caps text-[#E4FF1A]">
-                      Serving (Server {currentGame.server_number})
-                    </span>
-                  )}
-                </div>
-                <div className="text-lg font-semibold text-white">
-                  <EntryPlayers
-                    entry={activeMatch.participantB?.entry}
-                    fallback="Side B"
-                    layout="stacked"
-                    tone="dark"
-                  />
-                </div>
-                <div className="stat-num text-[72px] leading-none text-white text-center py-1">
-                  {currentGame?.score_b ?? 0}
-                </div>
-                <div className="grid grid-cols-3 gap-2">
-                  <button
-                    type="button"
-                    onClick={() => handlePointForSide('B')}
-                    className="col-span-2 h-14 rounded-full bg-[#127475] text-base font-semibold text-white cursor-pointer"
+                return (
+                  <div
+                    key={side}
+                    role="button"
+                    tabIndex={0}
+                    onClick={() => handlePointForSide(side)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        handlePointForSide(side);
+                      }
+                    }}
+                    className={`rounded-[18px] bg-[#1B1C28] p-4 border space-y-3 cursor-pointer select-none transition-transform active:scale-[0.99] hover:border-[#E4FF1A] ${
+                      isServing ? 'border-[#E4FF1A]/80 ring-1 ring-[#E4FF1A]/30' : 'border-[#3B3C55]'
+                    }`}
                   >
-                    +1 Point
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => recordRallyAction('Correction', 0, -1)}
-                    className="h-14 rounded-full bg-[#272838] border border-[#3B3C55] text-sm font-semibold text-white cursor-pointer"
-                  >
-                    -1
-                  </button>
-                </div>
-              </div>
+                    <div className="flex items-center justify-between">
+                      <span className="label-caps text-[#B1E4E3]">Side {side}</span>
+                      {isServing && (
+                        <span className="label-caps text-[#E4FF1A]">
+                          Serving (Server {currentGame?.server_number ?? 2})
+                        </span>
+                      )}
+                    </div>
+                    <div className="text-lg font-semibold text-white">
+                      <EntryPlayers
+                        entry={entry}
+                        fallback={`Side ${side}`}
+                        layout="stacked"
+                        tone="dark"
+                      />
+                    </div>
+                    <div
+                      className={`stat-num text-[76px] leading-none text-center py-1 ${
+                        isSideA ? 'text-[#E4FF1A]' : 'text-white'
+                      }`}
+                    >
+                      {scoreValue}
+                    </div>
+                    <div className="flex items-center justify-between gap-2 pt-1">
+                      <span
+                        className={`flex-1 inline-flex h-11 items-center justify-center rounded-full text-xs font-bold ${
+                          isSideA
+                            ? 'bg-[#E4FF1A] text-[#272838]'
+                            : 'bg-[#127475] text-white'
+                        }`}
+                      >
+                        Tap Box · Won Rally (+1)
+                      </span>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          recordRallyAction('Correction', deltaA, deltaB);
+                        }}
+                        className="h-11 px-4 rounded-full bg-[#272838] border border-[#3B3C55] text-sm font-semibold text-white hover:border-[#E4FF1A] cursor-pointer"
+                      >
+                        -1
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
             </div>
 
-            <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-[#3B3C55]">
-              <div className="flex flex-wrap gap-2">
-                <button
-                  type="button"
-                  onClick={handleSideOut}
-                  className="inline-flex h-11 items-center gap-2 rounded-full bg-[#1B1C28] border border-[#3B3C55] px-5 text-xs font-semibold cursor-pointer"
-                >
-                  <RotateCcw className="h-4 w-4 text-[#E4FF1A]" />
-                  Side-Out / Switch Server
-                </button>
-              </div>
-
-              <div className="flex flex-wrap gap-2">
-                <button
-                  type="button"
-                  disabled={endingMatch}
-                  onClick={handleEndMatch}
-                  className="inline-flex h-11 items-center gap-2 rounded-full bg-[#E4FF1A] px-5 text-xs font-semibold text-[#272838] cursor-pointer disabled:opacity-60"
-                >
-                  <CheckCircle2 className="h-4 w-4" />
-                  {endingMatch ? 'Saving…' : 'End Match & Save'}
-                </button>
-                <button
-                  type="button"
-                  onClick={handleReleaseCourt}
-                  className="inline-flex h-11 items-center gap-2 rounded-full bg-[#127475] px-5 text-xs font-semibold text-white cursor-pointer"
-                >
-                  <DoorOpen className="h-4 w-4" />
-                  Players Left · Release Court
-                </button>
-              </div>
+            <div className="flex flex-wrap items-center justify-end gap-2 pt-2 border-t border-[#3B3C55]">
+              <button
+                type="button"
+                disabled={endingMatch}
+                onClick={handleEndMatch}
+                className="inline-flex h-11 items-center gap-2 rounded-full bg-[#E4FF1A] px-5 text-xs font-semibold text-[#272838] cursor-pointer disabled:opacity-60"
+              >
+                <CheckCircle2 className="h-4 w-4" />
+                {endingMatch ? 'Saving…' : 'End Match & Save'}
+              </button>
+              <button
+                type="button"
+                onClick={handleReleaseCourt}
+                className="inline-flex h-11 items-center gap-2 rounded-full bg-[#127475] px-5 text-xs font-semibold text-white cursor-pointer"
+              >
+                <DoorOpen className="h-4 w-4" />
+                Players Left · Release Court
+              </button>
             </div>
           </section>
         )}

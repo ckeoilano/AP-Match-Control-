@@ -1,11 +1,15 @@
-import React, { useState } from 'react';
-import { ArrowLeft, KeyRound, Mail, User } from 'lucide-react';
+import React, { useMemo, useState } from 'react';
+import { ArrowLeft, Check, Copy, KeyRound, Mail, User } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
-import { navigate } from '../lib/routing';
+import { useTournament } from '../contexts/TournamentContext';
+import { copyTextToClipboard } from '../lib/clipboard';
+import { navigate, tournamentBasePath } from '../lib/routing';
 import { Navbar } from '../components/Navbar';
 
 export const AuthPage: React.FC = () => {
-  const { signIn, signUp, user, profile, roles, signOut } = useAuth();
+  const { signIn, signUp, user, profile, roles, isSuperAdmin, hasTournamentAccess, signOut } =
+    useAuth();
+  const { tournaments } = useTournament();
   const [mode, setMode] = useState<'signin' | 'signup'>('signin');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -13,6 +17,20 @@ export const AuthPage: React.FC = () => {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [copiedId, setCopiedId] = useState(false);
+
+  const redirectTarget = useMemo(() => {
+    const raw = new URLSearchParams(window.location.search).get('redirect') ?? '';
+    return raw.startsWith('/') && !raw.startsWith('//') ? raw : null;
+  }, []);
+
+  const handlerTournaments = useMemo(
+    () =>
+      tournaments.filter((t) =>
+        hasTournamentAccess(t.id, ['Tournament Handler', 'Match Control', 'Head Umpire'])
+      ),
+    [tournaments, hasTournamentAccess]
+  );
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -22,7 +40,7 @@ export const AuthPage: React.FC = () => {
     if (mode === 'signin') {
       const res = await signIn(email.trim(), password);
       if (res.error) setError(res.error);
-      else navigate('/organizer');
+      else if (redirectTarget) navigate(redirectTarget);
     } else {
       if (!fullName.trim()) {
         setError('Full name is required.');
@@ -32,7 +50,7 @@ export const AuthPage: React.FC = () => {
       const res = await signUp(email.trim(), password, fullName.trim());
       if (res.error) setError(res.error);
       else if (res.message) setNotice(res.message);
-      else navigate('/organizer');
+      else if (redirectTarget) navigate(redirectTarget);
     }
     setLoading(false);
   };
@@ -55,21 +73,46 @@ export const AuthPage: React.FC = () => {
             <h1 className="font-display text-4xl font-semibold tracking-[-0.04em]">
               Signed <span className="font-serif-accent">in</span>
             </h1>
-            <div className="space-y-1 text-sm">
+            <div className="space-y-1.5 text-sm">
               <div className="font-semibold text-base">{profile?.full_name || user.email}</div>
               <div className="text-[#565A70]">{user.email}</div>
-              <div className="font-mono-num text-[11px] text-[#565A70] break-all">
-                User ID: {profile?.id || user.id}
+              <div className="flex items-center justify-between gap-2 rounded-[12px] bg-white/80 border border-[#CBE9D3] px-3 py-2 mt-2">
+                <div className="font-mono-num text-[11px] text-[#565A70] break-all">
+                  User ID: {profile?.id || user.id}
+                </div>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const ok = await copyTextToClipboard(profile?.id || user.id);
+                    if (ok) {
+                      setCopiedId(true);
+                      setTimeout(() => setCopiedId(false), 2000);
+                    }
+                  }}
+                  className="inline-flex h-7 shrink-0 items-center gap-1 rounded-full bg-[#E4FFE6] border border-[#CBE9D3] px-2.5 text-[11px] font-semibold text-[#127475] cursor-pointer"
+                >
+                  {copiedId ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
+                  {copiedId ? 'Copied' : 'Copy'}
+                </button>
               </div>
               <div className="pt-2 text-xs font-medium text-[#127475]">
                 Roles:{' '}
                 {roles.length > 0
                   ? roles.map((r) => r.role).join(', ')
-                  : 'Authenticated User (no staff role assigned yet)'}
+                  : 'Authenticated User (share your User ID with the organizer for Handler access, or open a Handler link)'}
               </div>
             </div>
-            <div className="flex flex-wrap gap-3 pt-2">
-              {roles.some((r) => r.role === 'Super Admin' && !r.revoked_at) && (
+            <div className="flex flex-wrap gap-2.5 pt-2">
+              {redirectTarget && (
+                <button
+                  type="button"
+                  onClick={() => navigate(redirectTarget)}
+                  className="h-11 rounded-full bg-[#E4FF1A] px-6 text-sm font-semibold text-[#272838] cursor-pointer"
+                >
+                  Continue to Handler Console
+                </button>
+              )}
+              {isSuperAdmin && (
                 <button
                   type="button"
                   onClick={() => navigate('/organizer')}
@@ -78,6 +121,16 @@ export const AuthPage: React.FC = () => {
                   Open Organizer Console
                 </button>
               )}
+              {handlerTournaments.map((t) => (
+                <button
+                  key={t.id}
+                  type="button"
+                  onClick={() => navigate(`${tournamentBasePath(t.slug)}/handler`)}
+                  className="h-11 rounded-full bg-[#272838] px-5 text-sm font-semibold text-[#E4FF1A] cursor-pointer"
+                >
+                  Handler Console · {t.name}
+                </button>
+              ))}
               <button
                 type="button"
                 onClick={() => signOut()}

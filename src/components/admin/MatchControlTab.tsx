@@ -53,11 +53,13 @@ export const MatchControlTab: React.FC = () => {
     matches,
     scheduleVersions,
     umpires,
+    matchUmpires,
     events,
     entries,
     awards,
     activityLogs,
     refreshActiveTournament,
+    publishUmpirePatch,
     publishCallAlert,
     notifyTournamentReset,
     logActivity,
@@ -318,6 +320,12 @@ export const MatchControlTab: React.FC = () => {
           status: editStatus,
           is_head_umpire: editHead,
         },
+      });
+
+      publishUmpirePatch({
+        umpireId: editingUmpireId,
+        displayName: editName.trim(),
+        status: editStatus,
       });
 
       setEditingUmpireId(null);
@@ -1190,7 +1198,28 @@ export const MatchControlTab: React.FC = () => {
           )}
           {umpires.map((u) => {
             const personalUrl = getUmpirePersonalUrl(u.id);
-            const badgeStyle = getUmpireStatusBadgeClasses(u.status);
+            const activeAssignment = matchUmpires.find((mu) => {
+              if (mu.umpire_id !== u.id || mu.released_at) return false;
+              const linkedMatch = matchMap.get(mu.match_id);
+              if (!linkedMatch) return false;
+              return (
+                !['Completed', 'Cancelled', 'Forfeited'].includes(linkedMatch.status) ||
+                !linkedMatch.court_released_at
+              );
+            });
+            const assignedMatch = activeAssignment
+              ? matchMap.get(activeAssignment.match_id)
+              : undefined;
+            const assignedCourtId =
+              activeAssignment?.court_id ||
+              assignedMatch?.court_id ||
+              assignedMatch?.schedule_item?.court_id;
+            const assignedCourt = assignedCourtId
+              ? courts.find((c) => c.id === assignedCourtId)
+              : undefined;
+            const isPhysicallyOnCourt = Boolean(activeAssignment && assignedMatch);
+            const effectiveStatus: UmpireStatus = isPhysicallyOnCourt ? 'Assigned' : u.status;
+            const badgeStyle = getUmpireStatusBadgeClasses(effectiveStatus);
             const isEditing = editingUmpireId === u.id;
             const isConfirmingDelete = confirmDeleteId === u.id;
 
@@ -1275,8 +1304,18 @@ export const MatchControlTab: React.FC = () => {
                       className={`inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[10px] font-semibold ${badgeStyle.pill}`}
                     >
                       <span className={`h-1.5 w-1.5 rounded-full ${badgeStyle.dot}`} />
-                      {u.status}
+                      {effectiveStatus}
                     </span>
+                    {isPhysicallyOnCourt && assignedMatch ? (
+                      <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/20 border border-emerald-400/50 px-2 py-0.5 text-[10px] font-semibold text-emerald-200">
+                        <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                        On {assignedCourt?.name ?? 'Court'} · #{assignedMatch.match_number}
+                      </span>
+                    ) : (
+                      <span className="inline-flex items-center rounded-full border border-[#3B3C55] bg-[#1B1C28] px-2 py-0.5 text-[10px] font-medium text-[#A9ABC2]">
+                        Off Court
+                      </span>
+                    )}
                     {u.contact_number && (
                       <span className="text-[11px] text-[#A9ABC2] font-mono-num">
                         {u.contact_number}

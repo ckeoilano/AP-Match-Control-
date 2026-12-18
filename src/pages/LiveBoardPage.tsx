@@ -15,6 +15,39 @@ function formatCourtNumber(courtName?: string | null, displayOrder = 0): string 
   return String(displayOrder + 1).padStart(2, '0');
 }
 
+function formatInitialLastName(rawName: string, isPlaceholder = false): string {
+  const trimmed = rawName.trim();
+  if (!trimmed) return 'TBD';
+  if (
+    isPlaceholder ||
+    trimmed === 'TBD' ||
+    trimmed === 'BYE' ||
+    trimmed.includes('#') ||
+    /^(Winner|Loser|Pool|Seed)\b/i.test(trimmed)
+  ) {
+    return trimmed;
+  }
+
+  // Handle "Last, First Middle" format
+  if (trimmed.includes(',')) {
+    const [lastPart, givenPart] = trimmed.split(',').map((s) => s.trim());
+    const firstToken = givenPart?.split(/\s+/)[0];
+    if (lastPart && firstToken) {
+      return `${firstToken[0].toUpperCase()}. ${lastPart}`;
+    }
+  }
+
+  const tokens = trimmed.split(/\s+/).filter(Boolean);
+  if (tokens.length === 1) return tokens[0];
+  const suffixes = new Set(['jr', 'jr.', 'sr', 'sr.', 'ii', 'iii', 'iv', 'v']);
+  let lastName = tokens[tokens.length - 1];
+  if (tokens.length >= 3 && suffixes.has(lastName.toLowerCase())) {
+    lastName = `${tokens[tokens.length - 2]} ${lastName}`;
+  }
+  const firstInitial = tokens[0][0].toUpperCase();
+  return `${firstInitial}. ${lastName}`;
+}
+
 export const LiveBoardPage: React.FC<LiveBoardPageProps> = ({ slug }) => {
   const {
     activeTournament,
@@ -184,44 +217,54 @@ export const LiveBoardPage: React.FC<LiveBoardPageProps> = ({ slug }) => {
         </div>
       </header>
 
-      {/* Sporty Broadcast VS Call Banner: Court Number + Pair 1 [Logo/VS] Pair 2 */}
+      {/* Full-Screen Broadcast VS Call Banner: Court Number + Category/Division + Full Player Names */}
       {activeBannerCall && (
         <section
           key={activeBannerCall.nonce}
           aria-label={`Court ${activeBannerCall.courtNumberLabel} matchup call`}
-          className="animate-vs-banner mx-4 sm:mx-6 md:mx-10 mt-5 relative overflow-hidden rounded-[24px] border-2 border-[#E4FF1A] bg-[#06070B] text-white shadow-2xl"
+          className="animate-vs-banner fixed inset-0 z-50 flex flex-col justify-between bg-[#06070B] text-white overflow-hidden"
         >
           {/* Subtle Sport Stadium Diagonal Sweep */}
-          <div className="pointer-events-none absolute inset-0 bg-[radial-gradient(circle_at_center,rgba(18,116,117,0.34)_0%,transparent_64%)]" />
-          <div className="animate-call-slash pointer-events-none absolute inset-y-0 left-0 w-48 bg-gradient-to-r from-transparent via-[#E4FF1A]/25 to-transparent" />
+          <div className="pointer-events-none absolute inset-0 bg-[radial-gradient(circle_at_center,rgba(18,116,117,0.42)_0%,transparent_68%)]" />
+          <div className="animate-call-slash pointer-events-none absolute inset-y-0 left-0 w-56 bg-gradient-to-r from-transparent via-[#E4FF1A]/25 to-transparent" />
 
           {/* Corner Icon-Only Dismiss */}
           <button
             type="button"
             aria-label="Dismiss"
             onClick={() => setCallQueue((prev) => prev.slice(1))}
-            className="absolute top-3.5 right-3.5 z-10 inline-flex h-8 w-8 items-center justify-center rounded-full text-[#A9ABC2] hover:bg-[#272838] hover:text-white cursor-pointer"
+            className="absolute top-6 right-6 z-20 inline-flex h-11 w-11 items-center justify-center rounded-full border border-[#3B3C55] bg-[#1B1C28]/80 text-[#A9ABC2] hover:bg-[#272838] hover:text-white cursor-pointer"
           >
-            <X className="h-4 w-4" />
+            <X className="h-5 w-5" />
           </button>
 
-          <div className="relative px-6 sm:px-10 py-7 sm:py-8 flex flex-col items-center gap-6">
-            {/* Court Number Headline */}
-            <div className="animate-vs-court text-center">
-              <div className="font-sport text-3xl sm:text-5xl tracking-[0.06em] leading-none text-white">
-                COURT <span className="text-[#E4FF1A]">{activeBannerCall.courtNumberLabel}</span>
-              </div>
+          {/* Top Bar */}
+          <div className="relative z-10 pt-8 sm:pt-10 px-6 text-center space-y-2">
+            <div className="label-caps text-[#B1E4E3] tracking-[0.2em]">
+              NOW CALLING TO COURT
             </div>
+            <div className="animate-vs-court font-sport text-5xl sm:text-7xl tracking-[0.06em] leading-none text-white">
+              COURT <span className="text-[#E4FF1A]">{activeBannerCall.courtNumberLabel}</span>
+            </div>
+            {(activeBannerCall.categoryName || activeBannerCall.divisionName || activeBannerCall.eventLabel) && (
+              <div className="inline-flex items-center rounded-full border border-[#E4FF1A]/50 bg-[#1B1C28]/90 px-4 py-1 text-sm sm:text-base font-semibold text-[#E4FF1A]">
+                {[activeBannerCall.categoryName, activeBannerCall.divisionName]
+                  .filter(Boolean)
+                  .join(' · ') || activeBannerCall.eventLabel}
+              </div>
+            )}
+          </div>
 
-            {/* Pair 1  [Logo + VS]  Pair 2 */}
-            <div className="w-full max-w-5xl grid grid-cols-1 md:grid-cols-[1fr_auto_1fr] items-center gap-5 md:gap-10">
-              {/* Pair 1 */}
-              <div className="animate-vs-pair-left text-center md:text-right min-w-0">
-                <div className="flex flex-col gap-1 items-center md:items-end">
+          {/* Centered Full-Screen Pair 1 [Logo + VS] Pair 2 */}
+          <div className="relative z-10 flex-1 flex items-center justify-center px-6 sm:px-12 py-6">
+            <div className="w-full max-w-6xl grid grid-cols-1 md:grid-cols-[1fr_auto_1fr] items-center gap-6 md:gap-12">
+              {/* Pair 1 Full Names */}
+              <div className="animate-vs-pair-left text-center min-w-0">
+                <div className="flex flex-col gap-2 items-center">
                   {activeBannerCall.sideANames.map((playerName, idx) => (
                     <span
                       key={`${playerName}-${idx}`}
-                      className="font-sport text-3xl sm:text-5xl lg:text-[54px] text-white tracking-[0.02em] leading-[0.98] break-words"
+                      className="font-sport text-4xl sm:text-6xl lg:text-[64px] text-white tracking-[0.02em] leading-[1.02] break-words"
                     >
                       {playerName}
                     </span>
@@ -231,26 +274,26 @@ export const LiveBoardPage: React.FC<LiveBoardPageProps> = ({ slug }) => {
 
               {/* Center Logo + VS Clash */}
               <div className="animate-vs-logo relative mx-auto flex flex-col items-center justify-center shrink-0">
-                <div className="animate-vs-ring pointer-events-none absolute h-24 w-24 rounded-full border-2 border-[#E4FF1A]/60" />
-                <div className="relative flex h-20 w-20 sm:h-24 sm:w-24 items-center justify-center rounded-full bg-[#127475]/25 border border-[#E4FF1A]/45">
+                <div className="animate-vs-ring pointer-events-none absolute h-28 w-28 sm:h-32 sm:w-32 rounded-full border-2 border-[#E4FF1A]/60" />
+                <div className="relative flex h-24 w-24 sm:h-28 sm:w-28 items-center justify-center rounded-full bg-[#127475]/30 border border-[#E4FF1A]/50">
                   <img
                     src="/assets/aistudio/AP_PICKLEBALL_82523bbe.png"
                     alt="Arena Pro"
-                    className="h-16 w-16 sm:h-20 sm:w-20 object-contain scale-[1.25] mix-blend-screen"
+                    className="h-20 w-20 sm:h-24 sm:w-24 object-contain scale-[1.25] mix-blend-screen"
                   />
                 </div>
-                <span className="font-sport -mt-3 relative z-10 rounded-[6px] bg-[#E4FF1A] px-2.5 py-0.5 text-lg sm:text-xl leading-none text-[#06070B] tracking-[0.08em]">
+                <span className="font-sport -mt-3 relative z-10 rounded-[6px] bg-[#E4FF1A] px-3.5 py-0.5 text-xl sm:text-2xl leading-none text-[#06070B] tracking-[0.08em]">
                   VS
                 </span>
               </div>
 
-              {/* Pair 2 */}
-              <div className="animate-vs-pair-right text-center md:text-left min-w-0">
-                <div className="flex flex-col gap-1 items-center md:items-start">
+              {/* Pair 2 Full Names */}
+              <div className="animate-vs-pair-right text-center min-w-0">
+                <div className="flex flex-col gap-2 items-center">
                   {activeBannerCall.sideBNames.map((playerName, idx) => (
                     <span
                       key={`${playerName}-${idx}`}
-                      className="font-sport text-3xl sm:text-5xl lg:text-[54px] text-white tracking-[0.02em] leading-[0.98] break-words"
+                      className="font-sport text-4xl sm:text-6xl lg:text-[64px] text-white tracking-[0.02em] leading-[1.02] break-words"
                     >
                       {playerName}
                     </span>
@@ -261,7 +304,7 @@ export const LiveBoardPage: React.FC<LiveBoardPageProps> = ({ slug }) => {
           </div>
 
           {/* 9s Broadcast Progress Bar */}
-          <div className="h-1.5 w-full bg-[#1B1C28]">
+          <div className="relative z-10 h-2 w-full bg-[#1B1C28]">
             <div className="animate-call-progress h-full w-full bg-[#E4FF1A]" />
           </div>
         </section>
@@ -298,10 +341,24 @@ export const LiveBoardPage: React.FC<LiveBoardPageProps> = ({ slug }) => {
                     ? 'NEXT'
                     : 'OPEN';
 
+              const nextSideA = nextMatch
+                ? resolveMatchSide(nextMatch.participantA, poolMap, matchMap)
+                : null;
+              const nextSideB = nextMatch
+                ? resolveMatchSide(nextMatch.participantB, poolMap, matchMap)
+                : null;
+              const categoryDivisionLabel = liveMatch
+                ? [liveMatch.event?.category?.name, liveMatch.event?.division?.name]
+                    .filter(Boolean)
+                    .join(' · ') ||
+                  liveMatch.event?.label ||
+                  liveMatch.stage
+                : '';
+
               return (
                 <div
                   key={court.id}
-                  className={`rounded-[24px] bg-[#06070B] border overflow-hidden flex flex-col justify-between transition-all ${
+                  className={`h-[344px] rounded-[24px] bg-[#06070B] border overflow-hidden flex flex-col justify-between transition-all ${
                     isCourtCalled
                       ? 'border-2 border-[#E4FF1A] animate-court-pulse'
                       : isCourtLive
@@ -309,62 +366,62 @@ export const LiveBoardPage: React.FC<LiveBoardPageProps> = ({ slug }) => {
                         : 'border-[#3B3C55]'
                   }`}
                 >
-                  <div>
-                    {/* Court Number Header */}
-                    <div className="px-5 py-3.5 bg-[#1B1C28] border-b border-[#3B3C55] flex items-center justify-between">
-                      <span className="font-sport text-2xl sm:text-[28px] tracking-[0.04em] text-white">
-                        COURT{' '}
-                        <span className={isCourtLive || isCourtCalled ? 'text-[#E4FF1A]' : 'text-[#B1E4E3]'}>
-                          {courtNumberLabel}
-                        </span>
+                  {/* Court Number Header */}
+                  <div className="h-[56px] shrink-0 px-5 bg-[#1B1C28] border-b border-[#3B3C55] flex items-center justify-between">
+                    <span className="font-sport text-2xl sm:text-[28px] tracking-[0.04em] text-white">
+                      COURT{' '}
+                      <span className={isCourtLive || isCourtCalled ? 'text-[#E4FF1A]' : 'text-[#B1E4E3]'}>
+                        {courtNumberLabel}
                       </span>
-                      <span
-                        className={`font-sport text-sm tracking-[0.08em] ${
-                          isCourtLive || isCourtCalled
-                            ? 'text-[#E4FF1A]'
-                            : liveMatch
-                              ? 'text-[#B1E4E3]'
-                              : 'text-[#A9ABC2]'
-                        }`}
-                      >
-                        {statusLabel}
-                      </span>
-                    </div>
+                    </span>
+                    <span
+                      className={`font-sport text-sm tracking-[0.08em] ${
+                        isCourtLive || isCourtCalled
+                          ? 'text-[#E4FF1A]'
+                          : liveMatch
+                            ? 'text-[#B1E4E3]'
+                            : 'text-[#A9ABC2]'
+                      }`}
+                    >
+                      {statusLabel}
+                    </span>
+                  </div>
 
-                    {/* Pair 1 [Logo / VS] Pair 2 + Live Scores */}
+                  {/* Fixed-Size Centered Matchup Area + Bottom-Middle Category & Division */}
+                  <div className="flex-1 min-h-0 flex flex-col justify-between px-4 py-4 bg-[radial-gradient(circle_at_center,rgba(18,116,117,0.18)_0%,transparent_70%)] overflow-hidden">
                     {liveMatch && sideA && sideB ? (
-                      <div
-                        key={`${liveMatch.id}:${isCourtCalled ? 'called' : 'steady'}`}
-                        className="px-4 sm:px-5 py-6 space-y-4 bg-[radial-gradient(circle_at_center,rgba(18,116,117,0.18)_0%,transparent_70%)]"
-                      >
-                        <div className="grid grid-cols-[1fr_auto_1fr] items-center gap-3">
-                          {/* Pair 1 */}
+                      <>
+                        <div
+                          key={`${liveMatch.id}:${isCourtCalled ? 'called' : 'steady'}`}
+                          className="flex-1 min-h-0 grid grid-cols-[1fr_auto_1fr] items-center gap-2"
+                        >
+                          {/* Pair 1 Centered */}
                           <div
-                            className={`min-w-0 flex flex-col items-start gap-2 ${
+                            className={`min-w-0 flex flex-col items-center justify-center text-center gap-2 ${
                               isCourtCalled ? 'animate-vs-pair-left' : ''
                             }`}
                           >
-                            <div className="flex flex-col leading-none gap-0.5 min-w-0 w-full">
-                              {sideA.names.map((name, idx) => (
+                            <div className="h-[48px] w-full flex flex-col items-center justify-center leading-tight gap-0.5 overflow-hidden">
+                              {sideA.names.slice(0, 2).map((name, idx) => (
                                 <span
                                   key={`${name}-${idx}`}
-                                  className={`font-sport text-xl sm:text-2xl tracking-[0.02em] truncate ${
+                                  className={`font-sport text-lg sm:text-xl tracking-[0.02em] truncate w-full text-center ${
                                     sideA.isPlaceholder ? 'text-[#A9ABC2]' : 'text-white'
                                   }`}
                                 >
-                                  {name}
+                                  {formatInitialLastName(name, sideA.isPlaceholder)}
                                 </span>
                               ))}
                             </div>
-                            <div className="flex items-baseline gap-2">
-                              <span className="stat-num text-5xl sm:text-[56px] leading-none text-[#E4FF1A]">
+                            <div className="flex flex-col items-center justify-center gap-0.5">
+                              <span className="stat-num text-5xl sm:text-[54px] leading-none text-[#E4FF1A]">
                                 {currentGame?.score_a ?? 0}
                               </span>
-                              {currentGame?.serving_side === 'A' && isCourtLive && (
-                                <span className="font-sport text-xs tracking-[0.08em] text-[#B1E4E3]">
-                                  SRV {currentGame.server_number}
-                                </span>
-                              )}
+                              <span className="h-4 font-sport text-[11px] tracking-[0.08em] text-[#B1E4E3]">
+                                {currentGame?.serving_side === 'A' && isCourtLive
+                                  ? `SRV ${currentGame.server_number}`
+                                  : ''}
+                              </span>
                             </div>
                           </div>
 
@@ -374,11 +431,11 @@ export const LiveBoardPage: React.FC<LiveBoardPageProps> = ({ slug }) => {
                               isCourtCalled ? 'animate-vs-logo' : ''
                             }`}
                           >
-                            <div className="h-12 w-12 sm:h-14 sm:w-14 rounded-full bg-[#127475]/20 border border-[#3B3C55] flex items-center justify-center">
+                            <div className="h-11 w-11 sm:h-12 sm:w-12 rounded-full bg-[#127475]/20 border border-[#3B3C55] flex items-center justify-center">
                               <img
                                 src="/assets/aistudio/AP_PICKLEBALL_82523bbe.png"
                                 alt="Arena Pro"
-                                className="h-10 w-10 sm:h-11 sm:w-11 object-contain scale-[1.25] mix-blend-screen"
+                                className="h-9 w-9 sm:h-10 sm:w-10 object-contain scale-[1.25] mix-blend-screen"
                               />
                             </div>
                             <span className="font-sport -mt-2 rounded-[5px] bg-[#E4FF1A] px-2 py-0.5 text-xs leading-none text-[#06070B] tracking-[0.08em]">
@@ -386,76 +443,86 @@ export const LiveBoardPage: React.FC<LiveBoardPageProps> = ({ slug }) => {
                             </span>
                           </div>
 
-                          {/* Pair 2 */}
+                          {/* Pair 2 Centered */}
                           <div
-                            className={`min-w-0 flex flex-col items-end text-right gap-2 ${
+                            className={`min-w-0 flex flex-col items-center justify-center text-center gap-2 ${
                               isCourtCalled ? 'animate-vs-pair-right' : ''
                             }`}
                           >
-                            <div className="flex flex-col items-end leading-none gap-0.5 min-w-0 w-full">
-                              {sideB.names.map((name, idx) => (
+                            <div className="h-[48px] w-full flex flex-col items-center justify-center leading-tight gap-0.5 overflow-hidden">
+                              {sideB.names.slice(0, 2).map((name, idx) => (
                                 <span
                                   key={`${name}-${idx}`}
-                                  className={`font-sport text-xl sm:text-2xl tracking-[0.02em] truncate max-w-full ${
+                                  className={`font-sport text-lg sm:text-xl tracking-[0.02em] truncate w-full text-center ${
                                     sideB.isPlaceholder ? 'text-[#A9ABC2]' : 'text-white'
                                   }`}
                                 >
-                                  {name}
+                                  {formatInitialLastName(name, sideB.isPlaceholder)}
                                 </span>
                               ))}
                             </div>
-                            <div className="flex items-baseline gap-2">
-                              {currentGame?.serving_side === 'B' && isCourtLive && (
-                                <span className="font-sport text-xs tracking-[0.08em] text-[#B1E4E3]">
-                                  SRV {currentGame.server_number}
-                                </span>
-                              )}
-                              <span className="stat-num text-5xl sm:text-[56px] leading-none text-white">
+                            <div className="flex flex-col items-center justify-center gap-0.5">
+                              <span className="stat-num text-5xl sm:text-[54px] leading-none text-white">
                                 {currentGame?.score_b ?? 0}
+                              </span>
+                              <span className="h-4 font-sport text-[11px] tracking-[0.08em] text-[#B1E4E3]">
+                                {currentGame?.serving_side === 'B' && isCourtLive
+                                  ? `SRV ${currentGame.server_number}`
+                                  : ''}
                               </span>
                             </div>
                           </div>
                         </div>
 
-                        {liveMatch.games.length > 1 && (
-                          <div className="text-center text-[11px] font-mono-num text-[#B1E4E3]">
-                            {liveMatch.games
-                              .map((g) => `G${g.game_number} ${g.score_a}-${g.score_b}`)
-                              .join(' · ')}
+                        {/* Bottom Middle of Card: Category & Division (+ Set Scores if multi-set) */}
+                        <div className="shrink-0 pt-2 text-center space-y-0.5">
+                          {liveMatch.games.length > 1 && (
+                            <div className="text-[10.5px] font-mono-num text-[#B1E4E3] truncate">
+                              {liveMatch.games
+                                .map((g) => `G${g.game_number} ${g.score_a}-${g.score_b}`)
+                                .join(' · ')}
+                            </div>
+                          )}
+                          <div className="text-xs font-semibold text-[#B1E4E3] truncate">
+                            {categoryDivisionLabel}
                           </div>
-                        )}
-                      </div>
+                        </div>
+                      </>
                     ) : (
-                      <div className="px-6 py-12 text-center">
+                      <div className="flex-1 flex flex-col items-center justify-center text-center gap-1">
                         <span className="font-sport text-2xl tracking-[0.04em] text-[#3B3C55]">
                           OPEN COURT
                         </span>
+                        <span className="text-[11px] text-[#565A70]">Ready for players</span>
                       </div>
                     )}
                   </div>
 
-                  {nextMatch && (
-                    <div className="px-5 py-3 bg-[#1B1C28] border-t border-[#3B3C55] text-xs flex flex-wrap items-center justify-between gap-2">
-                      <span className="font-sport text-sm tracking-[0.06em] text-[#E4FF1A]">
-                        NEXT
-                      </span>
-                      <div className="flex flex-wrap items-center gap-2 font-semibold text-[#F4F7FB]">
-                        <EntryPlayers
-                          entry={nextMatch.participantA?.entry}
-                          fallback="TBD"
-                          layout="inline"
-                          tone="dark"
-                        />
-                        <span className="font-sport text-xs text-[#E4FF1A]">VS</span>
-                        <EntryPlayers
-                          entry={nextMatch.participantB?.entry}
-                          fallback="TBD"
-                          layout="inline"
-                          tone="dark"
-                        />
+                  {/* Fixed-Height Footer Strip */}
+                  <div className="h-[44px] shrink-0 px-4 bg-[#1B1C28] border-t border-[#3B3C55] text-xs flex items-center justify-center text-center">
+                    {nextMatch && nextSideA && nextSideB ? (
+                      <div className="min-w-0 w-full flex items-center justify-center gap-2 truncate">
+                        <span className="font-sport text-xs tracking-[0.06em] text-[#E4FF1A] shrink-0">
+                          NEXT
+                        </span>
+                        <span className="font-semibold text-[#F4F7FB] truncate">
+                          {nextSideA.names
+                            .map((n) => formatInitialLastName(n, nextSideA.isPlaceholder))
+                            .join(' / ')}
+                        </span>
+                        <span className="font-sport text-[11px] text-[#E4FF1A] shrink-0">VS</span>
+                        <span className="font-semibold text-[#B1E4E3] truncate">
+                          {nextSideB.names
+                            .map((n) => formatInitialLastName(n, nextSideB.isPlaceholder))
+                            .join(' / ')}
+                        </span>
                       </div>
-                    </div>
-                  )}
+                    ) : (
+                      <span className="text-[11px] font-medium text-[#565A70]">
+                        No next match queued
+                      </span>
+                    )}
+                  </div>
                 </div>
               );
             })}
@@ -469,25 +536,29 @@ export const LiveBoardPage: React.FC<LiveBoardPageProps> = ({ slug }) => {
             ON DECK
           </div>
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 text-xs">
-            {upcomingQueue.map((m) => (
-              <div
-                key={m.id}
-                className="flex items-center justify-between rounded-[14px] bg-[#06070B] px-3.5 py-2.5 border border-[#3B3C55] gap-3"
-              >
-                <div className="min-w-0 flex items-center gap-2 truncate">
-                  <span className="font-medium text-white truncate">
-                    <EntryPlayers entry={m.participantA?.entry} fallback="TBD" layout="inline" tone="dark" />
-                  </span>
-                  <span className="font-sport text-xs text-[#E4FF1A] shrink-0">VS</span>
-                  <span className="font-medium text-[#A9ABC2] truncate">
-                    <EntryPlayers entry={m.participantB?.entry} fallback="TBD" layout="inline" tone="dark" />
+            {upcomingQueue.map((m) => {
+              const sA = resolveMatchSide(m.participantA, poolMap, matchMap);
+              const sB = resolveMatchSide(m.participantB, poolMap, matchMap);
+              return (
+                <div
+                  key={m.id}
+                  className="flex items-center justify-between rounded-[14px] bg-[#06070B] px-3.5 py-2.5 border border-[#3B3C55] gap-3"
+                >
+                  <div className="min-w-0 flex-1 flex items-center justify-center gap-2 truncate text-center">
+                    <span className="font-medium text-white truncate">
+                      {sA.names.map((n) => formatInitialLastName(n, sA.isPlaceholder)).join(' / ')}
+                    </span>
+                    <span className="font-sport text-xs text-[#E4FF1A] shrink-0">VS</span>
+                    <span className="font-medium text-[#A9ABC2] truncate">
+                      {sB.names.map((n) => formatInitialLastName(n, sB.isPlaceholder)).join(' / ')}
+                    </span>
+                  </div>
+                  <span className="font-sport text-sm tracking-[0.04em] text-[#E4FF1A] shrink-0">
+                    {m.court?.name ?? 'QUEUE'}
                   </span>
                 </div>
-                <span className="font-sport text-sm tracking-[0.04em] text-[#E4FF1A] shrink-0">
-                  {m.court?.name ?? 'QUEUE'}
-                </span>
-              </div>
-            ))}
+              );
+            })}
           </div>
         </footer>
       )}

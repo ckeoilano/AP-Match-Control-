@@ -150,7 +150,13 @@ export const HandlerConsolePage: React.FC<HandlerConsolePageProps> = ({
           <div className="flex flex-wrap justify-center gap-3">
             <button
               type="button"
-              onClick={() => navigate('/login')}
+              onClick={() =>
+                navigate(
+                  `/login?redirect=${encodeURIComponent(
+                    `${tournamentBasePath(activeTournament.slug)}/handler`
+                  )}`
+                )
+              }
               className="h-11 rounded-full bg-[#E4FF1A] px-7 text-sm font-semibold text-[#272838] cursor-pointer"
             >
               Handler Sign In

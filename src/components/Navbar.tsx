@@ -1,7 +1,6 @@
 import React, { useState } from 'react';
 import { Menu, X } from 'lucide-react';
 import { navigate, tournamentBasePath } from '../lib/routing';
-import { useAuth } from '../contexts/AuthContext';
 import type { Tournament } from '../types/database';
 
 interface NavbarProps {
@@ -11,11 +10,9 @@ interface NavbarProps {
 }
 
 export const Navbar: React.FC<NavbarProps> = ({ tournament, dark: _dark = false, activeSection }) => {
-  const { hasTournamentAccess } = useAuth();
   const [mobileOpen, setMobileOpen] = useState(false);
 
   const base = tournament ? tournamentBasePath(tournament.slug) : '';
-  const isStaffView = activeSection === 'admin' || activeSection === 'handler' || activeSection === 'umpire';
 
   const links = tournament
     ? activeSection === 'umpire'
@@ -36,16 +33,8 @@ export const Navbar: React.FC<NavbarProps> = ({ tournament, dark: _dark = false,
         { label: 'Scoring', href: '/#scoring', section: 'scoring' },
       ];
 
-  const canHandleTournament =
-    Boolean(tournament) &&
-    hasTournamentAccess(tournament!.id, ['Tournament Handler', 'Match Control', 'Head Umpire']);
-
   const primaryAction = tournament
-    ? activeSection === 'umpire'
-      ? { label: 'Live Board', href: `${base}/board` }
-      : canHandleTournament && !isStaffView
-        ? { label: 'Handler Console', href: `${base}/handler` }
-        : { label: 'Live Board', href: `${base}/board` }
+    ? { label: 'Live Board', href: `${base}/board` }
     : { label: 'Browse Tournaments', href: '/#tournaments' };
 
   const handleLinkClick = (e: React.MouseEvent<HTMLAnchorElement>, href: string) => {

@@ -62,6 +62,15 @@ export interface LiveUmpirePatchPayload {
   status?: UmpireStatus;
 }
 
+export interface LiveMatchUmpirePatchPayload {
+  tournamentId: string;
+  matchId: string;
+  umpireId: string | null;
+  courtId?: string;
+  action: 'assign' | 'release';
+  at: string;
+}
+
 export interface LiveCallAlertPayload {
   nonce: string;
   matchId: string;
@@ -125,6 +134,7 @@ interface TournamentContextValue {
   selectScheduleVersion: (versionId: string | null) => Promise<void>;
   publishLiveScorePatch: (patch: LiveScorePatchPayload) => void;
   publishUmpirePatch: (patch: LiveUmpirePatchPayload) => void;
+  publishMatchUmpirePatch: (patch: LiveMatchUmpirePatchPayload) => void;
   publishCallAlert: (alert: LiveCallAlertPayload) => void;
   notifyTournamentReset: () => void;
   enqueueOrSendScoreEvent: (
@@ -203,6 +213,9 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
   >(new Map());
   const recentUmpirePatchesRef = useRef<
     Map<string, { patch: LiveUmpirePatchPayload; expiresAt: number }>
+  >(new Map());
+  const recentMatchUmpirePatchesRef = useRef<
+    Map<string, { patch: LiveMatchUmpirePatchPayload; expiresAt: number }>
   >(new Map());
 
   const loadTournaments = useCallback(async () => {
@@ -492,11 +505,54 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       }
     });
 
+    const nowMsForMatchUmpires = Date.now();
+    let mergedMatchUmpires = [...muRows];
+    recentMatchUmpirePatchesRef.current.forEach((entry, key) => {
+      if (entry.expiresAt <= nowMsForMatchUmpires) {
+        recentMatchUmpirePatchesRef.current.delete(key);
+        return;
+      }
+      const { patch } = entry;
+      if (patch.action === 'release') {
+        mergedMatchUmpires = mergedMatchUmpires.map((mu) =>
+          mu.match_id === patch.matchId &&
+          (!patch.umpireId || mu.umpire_id === patch.umpireId) &&
+          !mu.released_at
+            ? { ...mu, released_at: patch.at }
+            : mu
+        );
+      } else if (patch.action === 'assign' && patch.umpireId) {
+        mergedMatchUmpires = mergedMatchUmpires.map((mu) =>
+          mu.umpire_id === patch.umpireId && mu.match_id !== patch.matchId && !mu.released_at
+            ? { ...mu, released_at: patch.at }
+            : mu
+        );
+        const already = mergedMatchUmpires.some(
+          (mu) =>
+            mu.match_id === patch.matchId &&
+            mu.umpire_id === patch.umpireId &&
+            !mu.released_at
+        );
+        if (!already) {
+          mergedMatchUmpires.push({
+            id: `live-mu-${patch.matchId}-${patch.umpireId}`,
+            match_id: patch.matchId,
+            umpire_id: patch.umpireId,
+            court_id: patch.courtId ?? '',
+            assigned_at: patch.at,
+            released_at: null,
+            created_at: patch.at,
+            updated_at: patch.at,
+          });
+        }
+      }
+    });
+
     setEntryPlayers(epRows);
     setPoolEntries(peRows);
     setMatchParticipants(mpRows);
     setMatchGames(mergedGames);
-    setMatchUmpires(muRows);
+    setMatchUmpires(mergedMatchUmpires);
     setScoreVerifications(svfRows);
     setMatchChallenges(chRows);
     setAwards(awRows);
@@ -802,10 +858,78 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     [applyLiveUmpirePatch]
   );
 
+  const applyLiveMatchUmpirePatch = useCallback((patch: LiveMatchUmpirePatchPayload) => {
+    recentMatchUmpirePatchesRef.current.set(`${patch.matchId}:${patch.umpireId ?? 'all'}`, {
+      patch,
+      expiresAt: Date.now() + 3500,
+    });
+    setMatchUmpires((prev) => {
+      if (patch.action === 'release') {
+        return prev.map((mu) =>
+          mu.match_id === patch.matchId &&
+          (!patch.umpireId || mu.umpire_id === patch.umpireId) &&
+          !mu.released_at
+            ? { ...mu, released_at: patch.at }
+            : mu
+        );
+      }
+      if (!patch.umpireId) return prev;
+      const releasedOthers = prev.map((mu) =>
+        (mu.umpire_id === patch.umpireId && mu.match_id !== patch.matchId && !mu.released_at) ||
+        (mu.match_id === patch.matchId && mu.umpire_id !== patch.umpireId && !mu.released_at)
+          ? { ...mu, released_at: patch.at }
+          : mu
+      );
+      const exists = releasedOthers.some(
+        (mu) =>
+          mu.match_id === patch.matchId &&
+          mu.umpire_id === patch.umpireId &&
+          !mu.released_at
+      );
+      if (exists) return releasedOthers;
+      return [
+        ...releasedOthers,
+        {
+          id: `live-mu-${patch.matchId}-${patch.umpireId}`,
+          match_id: patch.matchId,
+          umpire_id: patch.umpireId,
+          court_id: patch.courtId ?? '',
+          assigned_at: patch.at,
+          released_at: null,
+          created_at: patch.at,
+          updated_at: patch.at,
+        },
+      ];
+    });
+  }, []);
+
+  const publishMatchUmpirePatch = useCallback(
+    (patch: LiveMatchUmpirePatchPayload) => {
+      applyLiveMatchUmpirePatch(patch);
+      const ch = realtimeChannelRef.current as
+        | { send?: (msg: { type: 'broadcast'; event: string; payload: unknown }) => Promise<unknown> | void }
+        | null;
+      if (ch && typeof ch.send === 'function') {
+        void ch.send({
+          type: 'broadcast',
+          event: 'match_umpire_assignment',
+          payload: patch,
+        });
+      }
+      try {
+        broadcastTabChannelRef.current?.postMessage({ kind: 'match_umpire', data: patch });
+      } catch {
+        // ignore BroadcastChannel errors
+      }
+    },
+    [applyLiveMatchUmpirePatch]
+  );
+
   const applyLocalTournamentReset = useCallback(
     (tid?: string | null) => {
       recentPatchesRef.current.clear();
       recentUmpirePatchesRef.current.clear();
+      recentMatchUmpirePatchesRef.current.clear();
       if (tid) {
         clearOfflineScoreQueueForMatches(tid);
       }
@@ -883,13 +1007,22 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         tabCh = new BroadcastChannel(`rallypoint-live:${tid}`);
         tabCh.onmessage = (ev) => {
           const msg = ev.data as
-            | { kind?: string; data?: LiveScorePatchPayload | LiveCallAlertPayload | LiveUmpirePatchPayload }
+            | {
+                kind?: string;
+                data?:
+                  | LiveScorePatchPayload
+                  | LiveCallAlertPayload
+                  | LiveUmpirePatchPayload
+                  | LiveMatchUmpirePatchPayload;
+              }
             | LiveScorePatchPayload
             | null;
           if (!msg || typeof msg !== 'object') return;
           if ('kind' in msg && msg.kind === 'reset') {
             applyLocalTournamentReset(tid);
             scheduleRealtimeRefresh();
+          } else if ('kind' in msg && msg.kind === 'match_umpire' && msg.data) {
+            applyLiveMatchUmpirePatch(msg.data as LiveMatchUmpirePatchPayload);
           } else if ('kind' in msg && msg.kind === 'umpire' && msg.data) {
             applyLiveUmpirePatch(msg.data as LiveUmpirePatchPayload);
           } else if ('kind' in msg && msg.kind === 'call' && msg.data) {
@@ -920,6 +1053,12 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         const payload = (msg as { payload?: LiveUmpirePatchPayload })?.payload;
         if (payload?.umpireId) {
           applyLiveUmpirePatch(payload);
+        }
+      })
+      .on('broadcast', { event: 'match_umpire_assignment' }, (msg) => {
+        const payload = (msg as { payload?: LiveMatchUmpirePatchPayload })?.payload;
+        if (payload?.matchId) {
+          applyLiveMatchUmpirePatch(payload);
         }
       })
       .on('broadcast', { event: 'player_call_alert' }, (msg) => {
@@ -964,7 +1103,7 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       )
       .on(
         'postgres_changes',
-        { event: '*', schema: 'public', table: 'match_umpires', filter: `tournament_id=eq.${tid}` },
+        { event: '*', schema: 'public', table: 'match_umpires' },
         scheduleRealtimeRefresh
       )
       .on(
@@ -1023,6 +1162,7 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     applyLiveCallAlert,
     applyLiveScorePatch,
     applyLiveUmpirePatch,
+    applyLiveMatchUmpirePatch,
     applyLocalTournamentReset,
     scheduleRealtimeRefresh,
   ]);
@@ -1339,6 +1479,7 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         selectScheduleVersion,
         publishLiveScorePatch,
         publishUmpirePatch,
+        publishMatchUmpirePatch,
         publishCallAlert,
         notifyTournamentReset,
         enqueueOrSendScoreEvent,
