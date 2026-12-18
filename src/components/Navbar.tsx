@@ -66,11 +66,15 @@ export const Navbar: React.FC<NavbarProps> = ({ tournament, dark: _dark = false,
           className="inline-flex items-center gap-2.5 font-display text-xl md:text-2xl font-semibold tracking-[-0.04em] text-[#FFFFFF] whitespace-nowrap shrink-0"
         >
           <span className="inline-flex h-9 w-9 items-center justify-center overflow-hidden shrink-0">
-            <img
-              src="/assets/aistudio/AP_PICKLEBALL_82523bbe.png"
-              alt="Arena Pro"
-              className="h-full w-full object-contain scale-[1.45] mix-blend-screen"
-            />
+            <picture className="contents">
+              <source srcSet="/assets/aistudio/AP_PICKLEBALL_82523bbe.webp" type="image/webp" />
+              <img
+                src="/assets/aistudio/AP_PICKLEBALL_82523bbe.png"
+                alt="Arena Pro"
+                decoding="async"
+                className="h-full w-full object-contain scale-[1.45] mix-blend-screen"
+              />
+            </picture>
           </span>
           <span>{tournament ? tournament.name : 'ARENA PRO'}</span>
         </a>

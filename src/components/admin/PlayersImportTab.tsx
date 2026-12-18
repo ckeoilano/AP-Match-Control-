@@ -74,17 +74,20 @@ export const PlayersImportTab: React.FC = () => {
     if (!manualEventId && events[0]) setManualEventId(events[0].id);
   }, [events, manualEventId]);
 
+  const activeTournamentId = activeTournament?.id ?? null;
+
   useEffect(() => {
-    if (!activeTournament) return;
+    if (!activeTournamentId) return;
     supabase
       .from('player_imports')
-      .select('*')
-      .eq('tournament_id', activeTournament.id)
+      .select('id,tournament_id,file_name,status,total_rows,valid_rows,invalid_rows,imported_rows,skipped_rows,created_at')
+      .eq('tournament_id', activeTournamentId)
       .order('created_at', { ascending: false })
+      .limit(20)
       .then(({ data }) => {
         setImportHistory((data as PlayerImport[]) ?? []);
       });
-  }, [activeTournament, importSummary]);
+  }, [activeTournamentId, importSummary]);
 
   const eventMap = useMemo(() => new Map(events.map((ev) => [ev.id, ev])), [events]);
 
@@ -278,7 +281,7 @@ export const PlayersImportTab: React.FC = () => {
         imported_rows: 0,
         skipped_rows: invalidCount,
       })
-      .select('*')
+      .select('id')
       .single();
 
     if (impErr || !impRecord) {

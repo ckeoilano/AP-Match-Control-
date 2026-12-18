@@ -196,11 +196,15 @@ export const LiveBoardPage: React.FC<LiveBoardPageProps> = ({ slug }) => {
           </button>
           <div className="inline-flex items-center gap-3 font-display text-2xl sm:text-3xl md:text-4xl font-semibold tracking-[-0.04em] text-white">
             <span className="inline-flex h-12 w-12 items-center justify-center overflow-hidden shrink-0">
-              <img
-                src="/assets/aistudio/AP_PICKLEBALL_82523bbe.png"
-                alt="Arena Pro"
-                className="h-full w-full object-contain scale-[1.55] mix-blend-screen"
-              />
+              <picture className="contents">
+                <source srcSet="/assets/aistudio/AP_PICKLEBALL_82523bbe.webp" type="image/webp" />
+                <img
+                  src="/assets/aistudio/AP_PICKLEBALL_82523bbe.png"
+                  alt="Arena Pro"
+                  decoding="async"
+                  className="h-full w-full object-contain scale-[1.55] mix-blend-screen"
+                />
+              </picture>
             </span>
             <span>
               {activeTournament?.name ?? 'Tournament'} <span className="font-serif-accent">live</span>
@@ -288,11 +292,15 @@ export const LiveBoardPage: React.FC<LiveBoardPageProps> = ({ slug }) => {
                 <div className="animate-vs-ring pointer-events-none absolute h-40 w-40 sm:h-48 sm:w-48 rounded-full border-2 border-[#E4FF1A]/65" />
                 <div className="animate-vs-ring-delayed pointer-events-none absolute h-40 w-40 sm:h-48 sm:w-48 rounded-full border border-[#B1E4E3]/45" />
                 <div className="relative flex h-32 w-32 sm:h-40 sm:w-40 items-center justify-center rounded-full bg-gradient-to-b from-[#162730] to-[#0A0F16] border-2 border-[#E4FF1A]/60 shadow-[0_18px_40px_rgba(0,0,0,0.85),inset_0_1px_0_rgba(255,255,255,0.16)]">
-                  <img
-                    src="/assets/aistudio/AP_PICKLEBALL_82523bbe.png"
-                    alt="Arena Pro"
-                    className="h-28 w-28 sm:h-36 sm:w-36 object-contain scale-[1.4] mix-blend-screen"
-                  />
+                  <picture className="contents">
+                    <source srcSet="/assets/aistudio/AP_PICKLEBALL_82523bbe.webp" type="image/webp" />
+                    <img
+                      src="/assets/aistudio/AP_PICKLEBALL_82523bbe.png"
+                      alt="Arena Pro"
+                      decoding="async"
+                      className="h-28 w-28 sm:h-36 sm:w-36 object-contain scale-[1.4] mix-blend-screen"
+                    />
+                  </picture>
                 </div>
                 <span className="font-sport -mt-4 relative z-10 rounded-[10px] bg-[#E4FF1A] px-6 py-1.5 text-3xl sm:text-4xl leading-none text-[#06070B] tracking-[0.12em] shadow-[0_6px_24px_rgba(228,255,26,0.45)]">
                   VS
@@ -463,11 +471,18 @@ export const LiveBoardPage: React.FC<LiveBoardPageProps> = ({ slug }) => {
                             }`}
                           >
                             <div className="h-16 w-16 sm:h-[74px] sm:w-[74px] rounded-full bg-[#131A26] border border-[#3B3C55] shadow-[0_8px_20px_rgba(0,0,0,0.75)] flex items-center justify-center">
-                              <img
-                                src="/assets/aistudio/AP_PICKLEBALL_82523bbe.png"
-                                alt="Arena Pro"
-                                className="h-14 w-14 sm:h-16 sm:w-16 object-contain scale-[1.35] mix-blend-screen"
-                              />
+                              <picture className="contents">
+                                <source
+                                  srcSet="/assets/aistudio/AP_PICKLEBALL_82523bbe.webp"
+                                  type="image/webp"
+                                />
+                                <img
+                                  src="/assets/aistudio/AP_PICKLEBALL_82523bbe.png"
+                                  alt="Arena Pro"
+                                  decoding="async"
+                                  className="h-14 w-14 sm:h-16 sm:w-16 object-contain scale-[1.35] mix-blend-screen"
+                                />
+                              </picture>
                             </div>
                             <span className="font-sport -mt-3 rounded-[7px] bg-[#E4FF1A] px-3 py-1 text-base sm:text-lg leading-none text-[#06070B] tracking-[0.1em] shadow-[0_4px_12px_rgba(0,0,0,0.6)]">
                               VS

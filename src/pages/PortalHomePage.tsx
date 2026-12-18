@@ -1,7 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import { ArrowUpRight, Calendar, Globe, MapPin, Search } from 'lucide-react';
 import { Navbar } from '../components/Navbar';
-import { DatabaseSetupNotice } from '../components/DatabaseSetupNotice';
 import { useTournament } from '../contexts/TournamentContext';
 import { buildTournamentSubdomainUrl, navigate } from '../lib/routing';
 import type { TournamentStatus } from '../types/database';
@@ -15,7 +14,7 @@ const STATUS_FILTERS: Array<'All' | TournamentStatus> = [
 ];
 
 export const PortalHomePage: React.FC = () => {
-  const { tournaments, tournamentsLoading, dbError, loadTournaments } = useTournament();
+  const { tournaments, tournamentsLoading } = useTournament();
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<'All' | TournamentStatus>('All');
 
@@ -48,12 +47,20 @@ export const PortalHomePage: React.FC = () => {
       {/* Hero Section: Framed 28px Bento Hero + Proof Row */}
       <section className="mx-auto max-w-[1180px] px-4 md:px-5 pt-6 pb-16">
         <div className="relative overflow-hidden rounded-[28px] bg-[#127475] text-white min-h-[520px] flex items-end">
-          <img
-            src="/src/assets/images/hero_pickleball_court_1797515222696.jpg"
-            alt="Championship pickleball court under twilight stadium lights"
-            referrerPolicy="no-referrer"
-            className="absolute inset-0 h-full w-full object-cover teal-photo-tint"
-          />
+          <picture className="contents">
+            <source
+              srcSet="/src/assets/images/hero_pickleball_court_1797515222696.webp"
+              type="image/webp"
+            />
+            <img
+              src="/src/assets/images/hero_pickleball_court_1797515222696.jpg"
+              alt="Championship pickleball court under twilight stadium lights"
+              referrerPolicy="no-referrer"
+              decoding="async"
+              fetchPriority="high"
+              className="absolute inset-0 h-full w-full object-cover teal-photo-tint"
+            />
+          </picture>
           <div className="absolute inset-0 bg-[#127475]/25 mix-blend-multiply" />
           <div className="absolute inset-0 bg-gradient-to-t from-[#272838] via-[#272838]/65 to-transparent" />
 
@@ -130,8 +137,6 @@ export const PortalHomePage: React.FC = () => {
           </div>
         </div>
       </section>
-
-      {dbError && <DatabaseSetupNotice error={dbError} onRetry={loadTournaments} />}
 
       {/* Tournament Directory */}
       <section id="tournaments" className="mx-auto max-w-[1180px] px-4 md:px-5 py-12 md:py-[88px]">
@@ -312,12 +317,20 @@ export const PortalHomePage: React.FC = () => {
 
           {/* Teal-Tinted Photo Tile */}
           <div className="lg:col-span-5 relative overflow-hidden rounded-[28px] bg-[#127475] min-h-[340px]">
-            <img
-              src="/src/assets/images/doubles_action_rally_1797515223087.jpg"
-              alt="Doubles pickleball teammates at the kitchen line"
-              referrerPolicy="no-referrer"
-              className="absolute inset-0 h-full w-full object-cover teal-photo-tint"
-            />
+            <picture className="contents">
+              <source
+                srcSet="/src/assets/images/doubles_action_rally_1797515223087.webp"
+                type="image/webp"
+              />
+              <img
+                src="/src/assets/images/doubles_action_rally_1797515223087.jpg"
+                alt="Doubles pickleball teammates at the kitchen line"
+                referrerPolicy="no-referrer"
+                loading="lazy"
+                decoding="async"
+                className="absolute inset-0 h-full w-full object-cover teal-photo-tint"
+              />
+            </picture>
             <div className="absolute inset-0 bg-[#127475]/20 mix-blend-multiply" />
             <div className="absolute inset-0 bg-gradient-to-t from-[#272838] via-[#272838]/35 to-transparent" />
             <div className="relative z-10 h-full flex flex-col justify-end p-7 text-white">
@@ -332,12 +345,20 @@ export const PortalHomePage: React.FC = () => {
         {/* Second Bento Row: Photo + Aqua + Chartreuse */}
         <div id="scoring" className="mt-5 grid grid-cols-1 lg:grid-cols-12 gap-5">
           <div className="lg:col-span-5 relative overflow-hidden rounded-[28px] bg-[#127475] min-h-[320px]">
-            <img
-              src="/src/assets/images/umpire_match_control_1797515223876.jpg"
-              alt="Courtside umpire scoring on tablet"
-              referrerPolicy="no-referrer"
-              className="absolute inset-0 h-full w-full object-cover teal-photo-tint"
-            />
+            <picture className="contents">
+              <source
+                srcSet="/src/assets/images/umpire_match_control_1797515223876.webp"
+                type="image/webp"
+              />
+              <img
+                src="/src/assets/images/umpire_match_control_1797515223876.jpg"
+                alt="Courtside umpire scoring on tablet"
+                referrerPolicy="no-referrer"
+                loading="lazy"
+                decoding="async"
+                className="absolute inset-0 h-full w-full object-cover teal-photo-tint"
+              />
+            </picture>
             <div className="absolute inset-0 bg-[#127475]/25 mix-blend-multiply" />
             <div className="absolute inset-0 bg-gradient-to-t from-[#272838] via-[#272838]/35 to-transparent" />
             <div className="relative z-10 h-full flex flex-col justify-end p-7 text-white">
@@ -374,12 +395,20 @@ export const PortalHomePage: React.FC = () => {
           </div>
 
           <div className="lg:col-span-3 relative overflow-hidden rounded-[28px] bg-[#272838] min-h-[320px]">
-            <img
-              src="/src/assets/images/championship_podium_awards_1797515224168.jpg"
-              alt="Gold, silver, and bronze pickleball championship medals"
-              referrerPolicy="no-referrer"
-              className="absolute inset-0 h-full w-full object-cover teal-photo-tint"
-            />
+            <picture className="contents">
+              <source
+                srcSet="/src/assets/images/championship_podium_awards_1797515224168.webp"
+                type="image/webp"
+              />
+              <img
+                src="/src/assets/images/championship_podium_awards_1797515224168.jpg"
+                alt="Gold, silver, and bronze pickleball championship medals"
+                referrerPolicy="no-referrer"
+                loading="lazy"
+                decoding="async"
+                className="absolute inset-0 h-full w-full object-cover teal-photo-tint"
+              />
+            </picture>
             <div className="absolute inset-0 bg-gradient-to-t from-[#272838] via-[#272838]/40 to-transparent" />
             <div className="relative z-10 h-full flex flex-col justify-end p-7 text-white">
               <span className="label-caps text-[#E4FF1A]">Podium</span>

@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { X, Eraser, Check, AlertTriangle } from 'lucide-react';
+import { compressCanvasToModernFormat } from '../lib/mediaStorage';
 import { EntryPlayers } from './MatchupDisplay';
 import type { HydratedEntry, HydratedMatch } from '../types/database';
 
@@ -109,7 +110,11 @@ export const SignaturePadModal: React.FC<SignaturePadModalProps> = ({
           setSubmitting(false);
           return;
         }
-        const dataUrl = canvasRef.current.toDataURL('image/png');
+        const dataUrl = compressCanvasToModernFormat(canvasRef.current, {
+          maxWidth: 320,
+          maxHeight: 112,
+          quality: 0.72,
+        });
         await onSubmitSignature({
           entryId: entry.id,
           playerId: selectedPlayerId || entry.players[0]?.id || null,

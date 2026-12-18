@@ -15,7 +15,6 @@ import {
   X,
 } from 'lucide-react';
 import { Navbar } from '../components/Navbar';
-import { DatabaseSetupNotice } from '../components/DatabaseSetupNotice';
 import { SignaturePadModal } from '../components/SignaturePadModal';
 import { PublicScheduleCalendar } from '../components/PublicScheduleCalendar';
 import { useTournament } from '../contexts/TournamentContext';
@@ -39,7 +38,6 @@ export const TournamentPublicPage: React.FC<TournamentPublicPageProps> = ({
   const {
     activeTournament,
     loadingTournamentData,
-    dbError,
     settings,
     events,
     categories,
@@ -224,9 +222,6 @@ export const TournamentPublicPage: React.FC<TournamentPublicPageProps> = ({
     return (
       <div className="min-h-screen bg-[#FFFFFF] text-[#272838]">
         <Navbar />
-        {dbError && (
-          <DatabaseSetupNotice error={dbError} onRetry={() => loadTournamentBySlug(slug)} />
-        )}
         <div className="mx-auto max-w-[680px] px-4 py-20 text-center space-y-4">
           <h1 className="font-display text-5xl font-semibold tracking-[-0.04em]">
             Tournament <span className="font-serif-accent">not</span> found

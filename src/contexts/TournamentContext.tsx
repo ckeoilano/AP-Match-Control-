@@ -108,6 +108,8 @@ interface QueuedScoreEvent {
 }
 
 const OFFLINE_QUEUE_KEY = 'rallypoint_offline_score_queue_v1';
+const TOURNAMENTS_DIR_CACHE_KEY = 'rallypoint_tournaments_dir_v1';
+const TOURNAMENTS_DIR_TTL_MS = 30_000;
 
 interface TournamentContextValue {
   tournaments: Tournament[];
@@ -142,7 +144,7 @@ interface TournamentContextValue {
   latestCallAlert: LiveCallAlertPayload | null;
   resetSequence: number;
   loadingTournamentData: boolean;
-  loadTournaments: () => Promise<void>;
+  loadTournaments: (force?: boolean) => Promise<void>;
   loadTournamentBySlug: (slug: string) => Promise<void>;
   refreshActiveTournament: () => Promise<void>;
   selectScheduleVersion: (versionId: string | null) => Promise<void>;
@@ -173,8 +175,23 @@ interface TournamentContextValue {
 const TournamentContext = createContext<TournamentContextValue | null>(null);
 
 export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const [tournaments, setTournaments] = useState<Tournament[]>([]);
-  const [tournamentsLoading, setTournamentsLoading] = useState(true);
+  const [tournaments, setTournaments] = useState<Tournament[]>(() => {
+    try {
+      const raw = localStorage.getItem(TOURNAMENTS_DIR_CACHE_KEY);
+      if (!raw) return [];
+      const parsed = JSON.parse(raw) as { items?: Tournament[] };
+      return Array.isArray(parsed?.items) ? parsed.items : [];
+    } catch {
+      return [];
+    }
+  });
+  const [tournamentsLoading, setTournamentsLoading] = useState(() => {
+    try {
+      return !localStorage.getItem(TOURNAMENTS_DIR_CACHE_KEY);
+    } catch {
+      return true;
+    }
+  });
   const [dbError, setDbError] = useState<{ code?: string; message: string } | null>(null);
 
   const [activeSlug, setActiveSlug] = useState<string | null>(null);
@@ -227,6 +244,35 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
   });
 
   const fetchSeqRef = useRef(0);
+  const hasAuthSessionRef = useRef(false);
+  const lastTournamentsFetchAtRef = useRef(0);
+  const inFlightTournamentsRef = useRef<Promise<void> | null>(null);
+  const lastFullFetchAtRef = useRef(0);
+  const lastLiveFetchAtRef = useRef(0);
+  const lastBroadcastAppliedAtRef = useRef(0);
+  const inFlightFullFetchRef = useRef<{ key: string; promise: Promise<void> } | null>(null);
+  const inFlightLiveFetchRef = useRef<{ tid: string; promise: Promise<void> } | null>(null);
+  const knownMatchIdsRef = useRef<Set<string>>(new Set());
+  const knownEventIdsRef = useRef<Set<string>>(new Set());
+  const knownScheduleVersionIdsRef = useRef<Set<string>>(new Set());
+  const resolvedMissingEntryIdsRef = useRef<Set<string>>(new Set());
+  const latestStructuralSnapshotRef = useRef<{
+    slug: string;
+    tournament: Tournament;
+    settings: TournamentSettings | null;
+    categories: Category[];
+    divisions: Division[];
+    ageBrackets: AgeBracket[];
+    matchFormats: MatchFormat[];
+    rawEvents: TournamentEvent[];
+    courts: Court[];
+    pools: Pool[];
+    poolEntries: PoolEntry[];
+    scheduleVersions: ScheduleVersion[];
+    scheduleItems: ScheduleItem[];
+    scheduleBlocks: ScheduleBlock[];
+  } | null>(null);
+
   const recentPatchesRef = useRef<
     Map<string, { patch: LiveScorePatchPayload; expiresAt: number }>
   >(new Map());
@@ -237,35 +283,83 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     Map<string, { patch: LiveMatchUmpirePatchPayload; expiresAt: number }>
   >(new Map());
 
-  const loadTournaments = useCallback(async () => {
-    setTournamentsLoading(true);
-    const { data, error } = await supabase
-      .from('tournaments')
-      .select('*')
-      .is('deleted_at', null)
-      .order('start_date', { ascending: true });
-
-    if (error) {
-      setDbError({ code: error.code, message: error.message });
-      setTournaments([]);
-    } else {
-      setDbError(null);
-      setTournaments((data as Tournament[]) ?? []);
-    }
-    setTournamentsLoading(false);
+  useEffect(() => {
+    let mounted = true;
+    supabase.auth.getSession().then(({ data }) => {
+      if (mounted) hasAuthSessionRef.current = Boolean(data.session?.user);
+    });
+    const { data: authSub } = supabase.auth.onAuthStateChange((_ev, session) => {
+      hasAuthSessionRef.current = Boolean(session?.user);
+    });
+    return () => {
+      mounted = false;
+      authSub.subscription.unsubscribe();
+    };
   }, []);
 
+  const loadTournaments = useCallback(async (force = false) => {
+    const now = Date.now();
+    if (!force && lastTournamentsFetchAtRef.current > 0 && now - lastTournamentsFetchAtRef.current < TOURNAMENTS_DIR_TTL_MS) {
+      return;
+    }
+    if (inFlightTournamentsRef.current) {
+      return inFlightTournamentsRef.current;
+    }
+
+    const run = async () => {
+      if (tournaments.length === 0) {
+        setTournamentsLoading(true);
+      }
+      const { data, error } = await supabase
+        .from('tournaments')
+        .select('*')
+        .is('deleted_at', null)
+        .order('start_date', { ascending: true });
+
+      if (error) {
+        setDbError({ code: error.code, message: error.message });
+      } else {
+        const rows = (data as Tournament[]) ?? [];
+        setDbError(null);
+        setTournaments(rows);
+        lastTournamentsFetchAtRef.current = Date.now();
+        try {
+          localStorage.setItem(
+            TOURNAMENTS_DIR_CACHE_KEY,
+            JSON.stringify({ items: rows, cachedAt: Date.now() })
+          );
+        } catch {
+          // ignore storage quota errors
+        }
+      }
+      setTournamentsLoading(false);
+    };
+
+    const p = run().finally(() => {
+      inFlightTournamentsRef.current = null;
+    });
+    inFlightTournamentsRef.current = p;
+    return p;
+  }, [tournaments.length]);
+
   useEffect(() => {
-    loadTournaments();
+    void loadTournaments();
   }, [loadTournaments]);
 
   const fetchTournamentData = useCallback(
     async (slug: string, preferredVersionId?: string | null) => {
+      const requestKey = `${slug}:${preferredVersionId ?? selectedScheduleVersionIdRef.current ?? ''}`;
+      if (inFlightFullFetchRef.current?.key === requestKey) {
+        return inFlightFullFetchRef.current.promise;
+      }
+
+      const execute = async () => {
       const mySeq = ++fetchSeqRef.current;
       const isInitialSlugLoad = activeSlugRef.current !== slug;
       setLoadingTournamentData((prev) => (isInitialSlugLoad ? true : prev));
 
       if (isInitialSlugLoad) {
+        resolvedMissingEntryIdsRef.current.clear();
         const cached = loadTournamentBackupSnapshot(slug);
         if (cached) {
           const withOutbox = applyOutboxToTournamentRows({
@@ -383,9 +477,21 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       supabase.from('matches').select('*').eq('tournament_id', tid).order('match_number'),
       supabase.from('schedule_versions').select('*').eq('tournament_id', tid).order('version_number', { ascending: false }),
       supabase.from('umpires').select('*').eq('tournament_id', tid),
-      supabase.from('player_calls').select('*').eq('tournament_id', tid).order('called_at', { ascending: false }),
+      supabase
+        .from('player_calls')
+        .select('*')
+        .eq('tournament_id', tid)
+        .is('acknowledged_at', null)
+        .order('called_at', { ascending: false }),
       supabase.from('check_ins').select('*').eq('tournament_id', tid).order('checked_in_at', { ascending: false }),
-      supabase.from('activity_logs').select('*').eq('tournament_id', tid).order('created_at', { ascending: false }).limit(50),
+      hasAuthSessionRef.current
+        ? supabase
+            .from('activity_logs')
+            .select('id,tournament_id,actor_user_id,actor_umpire_id,action,entity_type,entity_id,new_data,created_at')
+            .eq('tournament_id', tid)
+            .order('created_at', { ascending: false })
+            .limit(25)
+        : Promise.resolve({ data: [] }),
     ]);
 
     if (mySeq !== fetchSeqRef.current) return;
@@ -494,16 +600,23 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       table: string,
       column: string,
       ids: string[],
-      orderCol?: string
+      orderCol?: string,
+      columns = '*'
     ): Promise<T[]> => {
       if (ids.length === 0) return [];
       const out: T[] = [];
       const chunkSize = 80;
       for (let i = 0; i < ids.length; i += chunkSize) {
         const slice = ids.slice(i, i + chunkSize);
-        let q = supabase.from(table).select('*').in(column, slice);
+        let q = supabase.from(table).select(columns).in(column, slice);
         if (orderCol) q = q.order(orderCol);
-        const { data } = await q;
+        let { data, error } = await q;
+        if (error?.code === '42703' && columns !== '*') {
+          let fallbackQ = supabase.from(table).select('*').in(column, slice);
+          if (orderCol) fallbackQ = fallbackQ.order(orderCol);
+          const fallbackRes = await fallbackQ;
+          data = fallbackRes.data;
+        }
         if (data) out.push(...(data as T[]));
       }
       return out;
@@ -526,7 +639,13 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       fetchInChunks<MatchParticipant>('match_participants', 'match_id', matchIds),
       fetchInChunks<MatchGame>('match_games', 'match_id', matchIds, 'game_number'),
       fetchInChunks<MatchUmpire>('match_umpires', 'match_id', matchIds),
-      fetchInChunks<ScoreVerification>('score_verifications', 'match_id', matchIds),
+      fetchInChunks<ScoreVerification>(
+        'score_verifications',
+        'match_id',
+        matchIds,
+        undefined,
+        'id,match_id,entry_id,signed_by_player_id,signed_score,signed_at,voided_at'
+      ),
       fetchInChunks<MatchChallenge>('match_challenges', 'match_id', matchIds),
       fetchInChunks<EventAward>('event_awards', 'event_id', eventIds),
       activeSv
@@ -704,24 +823,49 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       });
     setScheduleBlocks(enrichedBlocks);
 
+    const normalizedSettings = rawSettings
+      ? {
+          ...rawSettings,
+          prevent_simultaneous_matches: readScheduleConstraintConfig(
+            tid,
+            activeSv?.generation_settings,
+            rawSettings
+          ).preventSimultaneousMatches,
+          prevent_three_consecutive_games: readScheduleConstraintConfig(
+            tid,
+            activeSv?.generation_settings,
+            rawSettings
+          ).preventThreeConsecutiveGames,
+        }
+      : null;
+
+    knownMatchIdsRef.current = new Set(matchIds);
+    knownEventIdsRef.current = new Set(eventIds);
+    knownScheduleVersionIdsRef.current = new Set(svRows.map((sv) => sv.id));
+    lastFullFetchAtRef.current = Date.now();
+    lastLiveFetchAtRef.current = Date.now();
+
+    latestStructuralSnapshotRef.current = {
+      slug,
+      tournament: t,
+      settings: normalizedSettings,
+      categories: (catRes.data as Category[]) ?? [],
+      divisions: (divRes.data as Division[]) ?? [],
+      ageBrackets: (ageRes.data as AgeBracket[]) ?? [],
+      matchFormats: (fmtRes.data as MatchFormat[]) ?? [],
+      rawEvents: evRows,
+      courts: (courtRes.data as Court[]) ?? [],
+      pools: poolRows,
+      poolEntries: peRows,
+      scheduleVersions: svRows,
+      scheduleItems: siRows,
+      scheduleBlocks: enrichedBlocks,
+    };
+
     saveTournamentBackupSnapshot({
       slug,
       tournament: t,
-      settings: rawSettings
-        ? {
-            ...rawSettings,
-            prevent_simultaneous_matches: readScheduleConstraintConfig(
-              tid,
-              activeSv?.generation_settings,
-              rawSettings
-            ).preventSimultaneousMatches,
-            prevent_three_consecutive_games: readScheduleConstraintConfig(
-              tid,
-              activeSv?.generation_settings,
-              rawSettings
-            ).preventThreeConsecutiveGames,
-          }
-        : null,
+      settings: normalizedSettings,
       categories: (catRes.data as Category[]) ?? [],
       divisions: (divRes.data as Division[]) ?? [],
       ageBrackets: (ageRes.data as AgeBracket[]) ?? [],
@@ -745,18 +889,26 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     const plRows = await fetchInChunks<Player>('players', 'id', playerIds);
     setPlayers(plRows);
 
-    // Recover display names from player_import_rows for any imported entries missing entry_players
+    // Recover display names from player_import_rows once per session for authenticated staff
     const epEntrySet = new Set(epRows.map((ep) => ep.entry_id));
-    const missingEpIds = entRows
-      .filter((e) => !e.team_name?.trim() && !epEntrySet.has(e.id))
-      .map((e) => e.id);
+    const missingEpIds = hasAuthSessionRef.current
+      ? entRows
+          .filter(
+            (e) =>
+              !e.team_name?.trim() &&
+              !epEntrySet.has(e.id) &&
+              !resolvedMissingEntryIdsRef.current.has(e.id)
+          )
+          .map((e) => e.id)
+      : [];
     const recoveredNameMap: Record<string, string> = {};
     if (missingEpIds.length > 0) {
+      missingEpIds.forEach((id) => resolvedMissingEntryIdsRef.current.add(id));
       try {
         const importRows = await fetchInChunks<{
           resulting_entry_id: string | null;
           parsed_data: { player1?: string | null; player2?: string | null } | null;
-        }>('player_import_rows', 'resulting_entry_id', missingEpIds);
+        }>('player_import_rows', 'resulting_entry_id', missingEpIds, undefined, 'resulting_entry_id,parsed_data');
         for (const ir of importRows) {
           if (!ir.resulting_entry_id || !ir.parsed_data) continue;
           const p1 = (ir.parsed_data.player1 ?? '').trim();
@@ -778,22 +930,303 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         // Anon users cannot read player_import_rows; safe to ignore
       }
     }
-    setImportEntryNames(recoveredNameMap);
+    if (Object.keys(recoveredNameMap).length > 0) {
+      setImportEntryNames((prev) => ({ ...prev, ...recoveredNameMap }));
+    }
 
     setLoadingTournamentData(false);
-  }, []);
+      };
+
+      const p = execute().finally(() => {
+        if (inFlightFullFetchRef.current?.key === requestKey) {
+          inFlightFullFetchRef.current = null;
+        }
+      });
+      inFlightFullFetchRef.current = { key: requestKey, promise: p };
+      return p;
+    },
+    []
+  );
+
+  // Lightweight delta fetch: pulls ONLY dynamic live-play tables instead of 26 full tables
+  const fetchLiveTournamentDelta = useCallback(
+    async (tid: string) => {
+      if (inFlightLiveFetchRef.current?.tid === tid) {
+        return inFlightLiveFetchRef.current.promise;
+      }
+
+      const executeDelta = async () => {
+        const fetchChunks = async <T,>(
+          table: string,
+          column: string,
+          ids: string[],
+          orderCol?: string,
+          columns = '*'
+        ): Promise<T[]> => {
+          if (ids.length === 0) return [];
+          const out: T[] = [];
+          const chunkSize = 80;
+          for (let i = 0; i < ids.length; i += chunkSize) {
+            const slice = ids.slice(i, i + chunkSize);
+            let q = supabase.from(table).select(columns).in(column, slice);
+            if (orderCol) q = q.order(orderCol);
+            let { data, error } = await q;
+            if (error?.code === '42703' && columns !== '*') {
+              let fallbackQ = supabase.from(table).select('*').in(column, slice);
+              if (orderCol) fallbackQ = fallbackQ.order(orderCol);
+              const fallbackRes = await fallbackQ;
+              data = fallbackRes.data;
+            }
+            if (data) out.push(...(data as T[]));
+          }
+          return out;
+        };
+
+        const [matchRes, umpRes, callRes] = await Promise.all([
+          supabase.from('matches').select('*').eq('tournament_id', tid).order('match_number'),
+          supabase.from('umpires').select('*').eq('tournament_id', tid),
+          supabase
+            .from('player_calls')
+            .select('*')
+            .eq('tournament_id', tid)
+            .is('acknowledged_at', null)
+            .order('called_at', { ascending: false }),
+        ]);
+
+        if (matchRes.error && umpRes.error) return;
+
+        const rawMatchRows = (matchRes.data as Match[]) ?? [];
+        const matchIds = rawMatchRows.map((m) => m.id);
+
+        // If new matches were created (e.g. draw regenerated), escalate to full sync once
+        const prevIds = knownMatchIdsRef.current;
+        if (
+          prevIds.size > 0 &&
+          (matchIds.length !== prevIds.size || matchIds.some((id) => !prevIds.has(id))) &&
+          activeSlugRef.current
+        ) {
+          await fetchTournamentData(activeSlugRef.current);
+          return;
+        }
+        knownMatchIdsRef.current = new Set(matchIds);
+
+        const [mgRows, muRows, svfRows, chRows] = await Promise.all([
+          fetchChunks<MatchGame>('match_games', 'match_id', matchIds, 'game_number'),
+          fetchChunks<MatchUmpire>('match_umpires', 'match_id', matchIds),
+          fetchChunks<ScoreVerification>(
+            'score_verifications',
+            'match_id',
+            matchIds,
+            undefined,
+            'id,match_id,entry_id,signed_by_player_id,signed_score,signed_at,voided_at'
+          ),
+          fetchChunks<MatchChallenge>('match_challenges', 'match_id', matchIds),
+        ]);
+
+        const nowMsForMatches = Date.now();
+        const matchRows = rawMatchRows.map((m) => {
+          let updated = m;
+          recentPatchesRef.current.forEach(({ patch, expiresAt }) => {
+            if (expiresAt > nowMsForMatches && patch.matchId === m.id) {
+              if (
+                (patch.matchStatus && m.status !== patch.matchStatus) ||
+                (patch.courtId && m.court_id !== patch.courtId) ||
+                (patch.actualStartAt && !m.actual_start_at)
+              ) {
+                updated = {
+                  ...updated,
+                  status: patch.matchStatus ?? updated.status,
+                  court_id: patch.courtId ?? updated.court_id,
+                  actual_start_at: patch.actualStartAt ?? updated.actual_start_at,
+                };
+              }
+            }
+          });
+          return updated;
+        });
+
+        const nowMsForUmpires = Date.now();
+        const rawUmpireRows = (umpRes.data as Umpire[]) ?? [];
+        const mergedUmpires = rawUmpireRows.map((u) => {
+          const entry = recentUmpirePatchesRef.current.get(u.id);
+          if (!entry) return u;
+          if (entry.expiresAt <= nowMsForUmpires) {
+            recentUmpirePatchesRef.current.delete(u.id);
+            return u;
+          }
+          const { patch } = entry;
+          const matchesDb =
+            (patch.displayName === undefined || u.display_name === patch.displayName) &&
+            (patch.status === undefined || u.status === patch.status);
+          if (matchesDb) {
+            recentUmpirePatchesRef.current.delete(u.id);
+            return u;
+          }
+          return {
+            ...u,
+            display_name: patch.displayName ?? u.display_name,
+            status: patch.status ?? u.status,
+          };
+        });
+
+        const nowMsForGames = Date.now();
+        const mergedGames = [...mgRows];
+        recentPatchesRef.current.forEach((entry, key) => {
+          if (entry.expiresAt <= nowMsForGames) {
+            recentPatchesRef.current.delete(key);
+            return;
+          }
+          const { patch } = entry;
+          const idx = mergedGames.findIndex(
+            (g) => g.match_id === patch.matchId && g.game_number === patch.gameNumber
+          );
+          if (idx >= 0) {
+            const dbRow = mergedGames[idx];
+            const dbMatchesPatch =
+              dbRow.score_a === patch.scoreA &&
+              dbRow.score_b === patch.scoreB &&
+              dbRow.serving_side === patch.servingSide &&
+              dbRow.server_number === patch.serverNumber &&
+              (patch.isFinal === undefined || dbRow.is_final === patch.isFinal);
+            if (dbMatchesPatch) {
+              recentPatchesRef.current.delete(key);
+            } else {
+              mergedGames[idx] = {
+                ...dbRow,
+                score_a: patch.scoreA,
+                score_b: patch.scoreB,
+                serving_side: patch.servingSide,
+                server_number: patch.serverNumber,
+                is_final: patch.isFinal ?? dbRow.is_final,
+              };
+            }
+          } else {
+            const nowIso = new Date().toISOString();
+            mergedGames.push({
+              id: `live-${patch.matchId}-g${patch.gameNumber}`,
+              match_id: patch.matchId,
+              game_number: patch.gameNumber,
+              score_a: patch.scoreA,
+              score_b: patch.scoreB,
+              serving_side: patch.servingSide,
+              server_number: patch.serverNumber,
+              is_final: patch.isFinal ?? false,
+              created_at: nowIso,
+              updated_at: nowIso,
+            });
+          }
+        });
+
+        const nowMsForMatchUmpires = Date.now();
+        let mergedMatchUmpires = [...muRows];
+        recentMatchUmpirePatchesRef.current.forEach((entry, key) => {
+          if (entry.expiresAt <= nowMsForMatchUmpires) {
+            recentMatchUmpirePatchesRef.current.delete(key);
+            return;
+          }
+          const { patch } = entry;
+          if (patch.action === 'release') {
+            mergedMatchUmpires = mergedMatchUmpires.map((mu) =>
+              mu.match_id === patch.matchId &&
+              (!patch.umpireId || mu.umpire_id === patch.umpireId) &&
+              !mu.released_at
+                ? { ...mu, released_at: patch.at }
+                : mu
+            );
+          } else if (patch.action === 'assign' && patch.umpireId) {
+            mergedMatchUmpires = mergedMatchUmpires.map((mu) =>
+              mu.umpire_id === patch.umpireId && mu.match_id !== patch.matchId && !mu.released_at
+                ? { ...mu, released_at: patch.at }
+                : mu
+            );
+            const already = mergedMatchUmpires.some(
+              (mu) =>
+                mu.match_id === patch.matchId &&
+                mu.umpire_id === patch.umpireId &&
+                !mu.released_at
+            );
+            if (!already) {
+              mergedMatchUmpires.push({
+                id: `live-mu-${patch.matchId}-${patch.umpireId}`,
+                match_id: patch.matchId,
+                umpire_id: patch.umpireId,
+                court_id: patch.courtId ?? '',
+                assigned_at: patch.at,
+                released_at: null,
+                created_at: patch.at,
+                updated_at: patch.at,
+              });
+            }
+          }
+        });
+
+        const outboxSynced = applyOutboxToTournamentRows({
+          tournamentId: tid,
+          rawMatches: matchRows,
+          matchGames: deduplicateMatchGames(mergedGames),
+          umpires: mergedUmpires,
+          matchUmpires: mergedMatchUmpires,
+        });
+
+        const dedupedGames = deduplicateMatchGames(outboxSynced.matchGames);
+        const callRows = (callRes.data as PlayerCall[]) ?? [];
+
+        setRawMatches(outboxSynced.rawMatches);
+        setMatchGames(dedupedGames);
+        setUmpires(outboxSynced.umpires);
+        setMatchUmpires(outboxSynced.matchUmpires);
+        setPlayerCalls(callRows);
+        setScoreVerifications(svfRows);
+        setMatchChallenges(chRows);
+        lastLiveFetchAtRef.current = Date.now();
+
+        const snap = latestStructuralSnapshotRef.current;
+        if (snap && snap.tournament.id === tid) {
+          saveTournamentBackupSnapshot({
+            ...snap,
+            rawMatches: outboxSynced.rawMatches,
+            matchGames: dedupedGames,
+            umpires: outboxSynced.umpires,
+            matchUmpires: outboxSynced.matchUmpires,
+            playerCalls: callRows,
+            savedAt: new Date().toISOString(),
+          });
+        }
+      };
+
+      const p = executeDelta().finally(() => {
+        if (inFlightLiveFetchRef.current?.tid === tid) {
+          inFlightLiveFetchRef.current = null;
+        }
+      });
+      inFlightLiveFetchRef.current = { tid, promise: p };
+      return p;
+    },
+    [fetchTournamentData]
+  );
 
   const loadTournamentBySlug = useCallback(
     async (slug: string) => {
-      if (activeSlugRef.current !== slug) {
+      const sameSlug = activeSlugRef.current === slug;
+      if (!sameSlug) {
         selectedScheduleVersionIdRef.current = null;
         setSelectedScheduleVersionId(null);
       }
       activeSlugRef.current = slug;
       setActiveSlug(slug);
+
+      if (
+        sameSlug &&
+        latestStructuralSnapshotRef.current?.slug === slug &&
+        Date.now() - lastFullFetchAtRef.current < 15_000
+      ) {
+        await fetchLiveTournamentDelta(latestStructuralSnapshotRef.current.tournament.id);
+        return;
+      }
+
       await fetchTournamentData(slug);
     },
-    [fetchTournamentData]
+    [fetchTournamentData, fetchLiveTournamentDelta]
   );
 
   const refreshActiveTournament = useCallback(async () => {
@@ -814,6 +1247,7 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
   );
 
   const realtimeRefreshTimerRef = useRef<number | null>(null);
+  const realtimeLiveDeltaTimerRef = useRef<number | null>(null);
   const realtimeChannelRef = useRef<ReturnType<typeof supabase.channel> | null>(null);
   const broadcastTabChannelRef = useRef<BroadcastChannel | null>(null);
 
@@ -1116,8 +1550,23 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     realtimeRefreshTimerRef.current = window.setTimeout(() => {
       realtimeRefreshTimerRef.current = null;
       void refreshActiveTournament();
-    }, 150);
+    }, 350);
   }, [refreshActiveTournament]);
+
+  const scheduleLiveDeltaRefresh = useCallback(
+    (tid: string) => {
+      if (realtimeLiveDeltaTimerRef.current !== null) {
+        window.clearTimeout(realtimeLiveDeltaTimerRef.current);
+      }
+      const recentlyBroadcasted = Date.now() - lastBroadcastAppliedAtRef.current < 1500;
+      const delayMs = recentlyBroadcasted ? 1300 : 500;
+      realtimeLiveDeltaTimerRef.current = window.setTimeout(() => {
+        realtimeLiveDeltaTimerRef.current = null;
+        void fetchLiveTournamentDelta(tid);
+      }, delayMs);
+    },
+    [fetchLiveTournamentDelta]
+  );
 
   const sendScoreEventRow = useCallback(
     async (eventPayload: Omit<ScoreEvent, 'id' | 'created_at' | 'updated_at'>) => {
@@ -1261,6 +1710,30 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     }
     broadcastTabChannelRef.current = tabCh;
 
+    const belongsToKnownMatch = (payload: { new?: unknown; old?: unknown }) => {
+      if (knownMatchIdsRef.current.size === 0) return true;
+      const newId = (payload?.new as { match_id?: string } | undefined)?.match_id;
+      const oldId = (payload?.old as { match_id?: string } | undefined)?.match_id;
+      const mid = newId || oldId;
+      return !mid || knownMatchIdsRef.current.has(mid);
+    };
+
+    const belongsToKnownScheduleVersion = (payload: { new?: unknown; old?: unknown }) => {
+      if (knownScheduleVersionIdsRef.current.size === 0) return true;
+      const newId = (payload?.new as { schedule_version_id?: string } | undefined)?.schedule_version_id;
+      const oldId = (payload?.old as { schedule_version_id?: string } | undefined)?.schedule_version_id;
+      const svId = newId || oldId;
+      return !svId || knownScheduleVersionIdsRef.current.has(svId);
+    };
+
+    const belongsToKnownEvent = (payload: { new?: unknown; old?: unknown }) => {
+      if (knownEventIdsRef.current.size === 0) return true;
+      const newId = (payload?.new as { event_id?: string } | undefined)?.event_id;
+      const oldId = (payload?.old as { event_id?: string } | undefined)?.event_id;
+      const evId = newId || oldId;
+      return !evId || knownEventIdsRef.current.has(evId);
+    };
+
     const channel = supabase
       .channel(`tournament:${tid}`, {
         config: { broadcast: { self: false } },
@@ -1268,24 +1741,28 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       .on('broadcast', { event: 'live_score_patch' }, (msg) => {
         const payload = (msg as { payload?: LiveScorePatchPayload })?.payload;
         if (payload?.matchId) {
+          lastBroadcastAppliedAtRef.current = Date.now();
           applyLiveScorePatch(payload);
         }
       })
       .on('broadcast', { event: 'umpire_profile_patch' }, (msg) => {
         const payload = (msg as { payload?: LiveUmpirePatchPayload })?.payload;
         if (payload?.umpireId) {
+          lastBroadcastAppliedAtRef.current = Date.now();
           applyLiveUmpirePatch(payload);
         }
       })
       .on('broadcast', { event: 'match_umpire_assignment' }, (msg) => {
         const payload = (msg as { payload?: LiveMatchUmpirePatchPayload })?.payload;
         if (payload?.matchId) {
+          lastBroadcastAppliedAtRef.current = Date.now();
           applyLiveMatchUmpirePatch(payload);
         }
       })
       .on('broadcast', { event: 'player_call_alert' }, (msg) => {
         const payload = (msg as { payload?: LiveCallAlertPayload })?.payload;
         if (payload?.matchId) {
+          lastBroadcastAppliedAtRef.current = Date.now();
           applyLiveCallAlert(payload);
         }
       })
@@ -1301,17 +1778,19 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'matches', filter: `tournament_id=eq.${tid}` },
-        scheduleRealtimeRefresh
+        () => scheduleLiveDeltaRefresh(tid)
       )
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'match_games' },
-        scheduleRealtimeRefresh
+        (payload) => {
+          if (belongsToKnownMatch(payload)) scheduleLiveDeltaRefresh(tid);
+        }
       )
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'player_calls', filter: `tournament_id=eq.${tid}` },
-        scheduleRealtimeRefresh
+        () => scheduleLiveDeltaRefresh(tid)
       )
       .on(
         'postgres_changes',
@@ -1320,23 +1799,29 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       )
       .on(
         'postgres_changes',
-        { event: '*', schema: 'public', table: 'umpires' },
-        scheduleRealtimeRefresh
+        { event: '*', schema: 'public', table: 'umpires', filter: `tournament_id=eq.${tid}` },
+        () => scheduleLiveDeltaRefresh(tid)
       )
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'match_umpires' },
-        scheduleRealtimeRefresh
+        (payload) => {
+          if (belongsToKnownMatch(payload)) scheduleLiveDeltaRefresh(tid);
+        }
       )
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'score_verifications' },
-        scheduleRealtimeRefresh
+        (payload) => {
+          if (belongsToKnownMatch(payload)) scheduleLiveDeltaRefresh(tid);
+        }
       )
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'match_challenges' },
-        scheduleRealtimeRefresh
+        (payload) => {
+          if (belongsToKnownMatch(payload)) scheduleLiveDeltaRefresh(tid);
+        }
       )
       .on(
         'postgres_changes',
@@ -1346,17 +1831,23 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'schedule_items' },
-        scheduleRealtimeRefresh
+        (payload) => {
+          if (belongsToKnownScheduleVersion(payload)) scheduleRealtimeRefresh();
+        }
       )
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'schedule_blocks' },
-        scheduleRealtimeRefresh
+        (payload) => {
+          if (belongsToKnownScheduleVersion(payload)) scheduleRealtimeRefresh();
+        }
       )
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'event_awards' },
-        scheduleRealtimeRefresh
+        (payload) => {
+          if (belongsToKnownEvent(payload)) scheduleRealtimeRefresh();
+        }
       )
       .subscribe((status) => {
         if (status === 'SUBSCRIBED') {
@@ -1364,7 +1855,7 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
           void flushOfflineQueue();
           if (wasDisconnected) {
             wasDisconnected = false;
-            scheduleRealtimeRefresh();
+            scheduleLiveDeltaRefresh(tid);
           }
         } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
           wasDisconnected = true;
@@ -1388,6 +1879,10 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         window.clearTimeout(realtimeRefreshTimerRef.current);
         realtimeRefreshTimerRef.current = null;
       }
+      if (realtimeLiveDeltaTimerRef.current !== null) {
+        window.clearTimeout(realtimeLiveDeltaTimerRef.current);
+        realtimeLiveDeltaTimerRef.current = null;
+      }
       realtimeChannelRef.current = null;
       broadcastTabChannelRef.current = null;
       try {
@@ -1408,6 +1903,7 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     applyLocalTournamentReset,
     flushOfflineQueue,
     scheduleRealtimeRefresh,
+    scheduleLiveDeltaRefresh,
   ]);
 
   // Fallback sync when phone wakes up, tabs change, or when WebSockets are blocked on venue Wi-Fi
@@ -1415,16 +1911,19 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     if (!activeTournamentId) return;
 
     const handleWake = () => {
-      if (document.visibilityState === 'visible') {
+      if (document.visibilityState !== 'visible') return;
+      if (offlineQueueCount > 0) {
         void flushOfflineQueue();
-        void refreshActiveTournament();
+      }
+      if (Date.now() - lastLiveFetchAtRef.current > 12_000) {
+        void fetchLiveTournamentDelta(activeTournamentId);
       }
     };
 
     const handleStorage = (e: StorageEvent) => {
       if (e.key === LIVE_SYNC_OUTBOX_KEY || e.key === OFFLINE_QUEUE_KEY) {
         syncOfflineQueueCount();
-        void refreshActiveTournament();
+        void fetchLiveTournamentDelta(activeTournamentId);
       }
     };
 
@@ -1434,10 +1933,24 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
 
     let pollId: number | null = null;
     if (isSupabaseConfigured) {
-      const intervalMs = realtimeConnected ? 8000 : 3000;
+      const intervalMs = realtimeConnected ? 45_000 : 8_000;
       pollId = window.setInterval(() => {
-        if (document.visibilityState === 'visible') {
-          void refreshActiveTournament();
+        if (document.visibilityState !== 'visible') return;
+        const now = Date.now();
+        if (realtimeConnected) {
+          const latestSignal = Math.max(
+            lastLiveFetchAtRef.current,
+            lastBroadcastAppliedAtRef.current
+          );
+          if (now - latestSignal > 25_000) {
+            void fetchLiveTournamentDelta(activeTournamentId);
+          }
+        } else {
+          if (now - lastFullFetchAtRef.current > 90_000) {
+            void refreshActiveTournament();
+          } else {
+            void fetchLiveTournamentDelta(activeTournamentId);
+          }
         }
       }, intervalMs);
     }
@@ -1448,16 +1961,28 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       window.removeEventListener('storage', handleStorage);
       if (pollId !== null) window.clearInterval(pollId);
     };
-  }, [activeTournamentId, realtimeConnected, refreshActiveTournament, flushOfflineQueue, syncOfflineQueueCount]);
+  }, [
+    activeTournamentId,
+    realtimeConnected,
+    offlineQueueCount,
+    fetchLiveTournamentDelta,
+    refreshActiveTournament,
+    flushOfflineQueue,
+    syncOfflineQueueCount,
+  ]);
 
   useEffect(() => {
     const onOnline = () => {
       void flushOfflineQueue();
-      void refreshActiveTournament();
+      if (activeTournamentId) {
+        void fetchLiveTournamentDelta(activeTournamentId);
+      } else {
+        void refreshActiveTournament();
+      }
     };
     window.addEventListener('online', onOnline);
     return () => window.removeEventListener('online', onOnline);
-  }, [flushOfflineQueue, refreshActiveTournament]);
+  }, [activeTournamentId, flushOfflineQueue, fetchLiveTournamentDelta, refreshActiveTournament]);
 
   // Auto-retry any backed-up outbox mutations every 3s until synced
   useEffect(() => {

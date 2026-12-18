@@ -14,7 +14,6 @@ import {
   WifiOff,
   X,
 } from 'lucide-react';
-import { DatabaseSetupNotice } from '../components/DatabaseSetupNotice';
 import { Navbar } from '../components/Navbar';
 import { EntryPlayers, MatchupCard } from '../components/MatchupDisplay';
 import { useTournament } from '../contexts/TournamentContext';
@@ -59,7 +58,6 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
   const {
     activeTournament,
     loadingTournamentData,
-    dbError,
     courts,
     umpires,
     pools,
@@ -1307,7 +1305,6 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
     return (
       <div className="min-h-screen bg-[#1B1C28] text-[#F4F7FB]">
         <Navbar dark activeSection="umpire" />
-        {dbError && <DatabaseSetupNotice error={dbError} onRetry={() => loadTournamentBySlug(slug)} />}
         <main className="mx-auto max-w-lg px-4 py-20 text-center space-y-4">
           <Lock className="h-12 w-12 text-[#E4FF1A] mx-auto" />
           <h1 className="font-display text-3xl font-semibold tracking-[-0.04em]">

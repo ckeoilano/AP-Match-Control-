@@ -112,7 +112,6 @@ export const HandlerConsolePage: React.FC<HandlerConsolePageProps> = ({
     return (
       <div className="min-h-screen bg-[#FFFFFF] text-[#272838]">
         <Navbar activeSection="handler" />
-        {dbError && <DatabaseSetupNotice error={dbError} onRetry={refreshActiveTournament} />}
         <main className="mx-auto max-w-lg px-4 py-20 text-center space-y-4">
           <Lock className="h-12 w-12 text-[#127475] mx-auto" />
           <h1 className="font-display text-3xl font-semibold tracking-[-0.04em]">
