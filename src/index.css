@@ -201,22 +201,22 @@
 @keyframes vsBannerReveal {
   0% {
     opacity: 0;
-    transform: translateY(-18px) scale(0.96);
+    transform: scale(1.03);
   }
   100% {
     opacity: 1;
-    transform: translateY(0) scale(1);
+    transform: scale(1);
   }
 }
 
 @keyframes vsCourtSlam {
   0% {
     opacity: 0;
-    transform: translateY(-18px) scale(1.38);
+    transform: translateY(-22px) scale(1.24);
   }
-  70% {
+  65% {
     opacity: 1;
-    transform: translateY(2px) scale(0.97);
+    transform: translateY(2px) scale(0.985);
   }
   100% {
     opacity: 1;
@@ -227,41 +227,41 @@
 @keyframes vsPairLeft {
   0% {
     opacity: 0;
-    transform: translateX(-72px) skewX(-10deg);
+    transform: translateX(-84px) scale(0.96);
   }
-  75% {
+  70% {
     opacity: 1;
-    transform: translateX(6px) skewX(2deg);
+    transform: translateX(6px) scale(1.005);
   }
   100% {
     opacity: 1;
-    transform: translateX(0) skewX(0deg);
+    transform: translateX(0) scale(1);
   }
 }
 
 @keyframes vsPairRight {
   0% {
     opacity: 0;
-    transform: translateX(72px) skewX(10deg);
+    transform: translateX(84px) scale(0.96);
   }
-  75% {
+  70% {
     opacity: 1;
-    transform: translateX(-6px) skewX(-2deg);
+    transform: translateX(-6px) scale(1.005);
   }
   100% {
     opacity: 1;
-    transform: translateX(0) skewX(0deg);
+    transform: translateX(0) scale(1);
   }
 }
 
 @keyframes vsLogoClash {
   0% {
     opacity: 0;
-    transform: scale(0.3) rotate(-14deg);
+    transform: scale(0.35) rotate(-14deg);
   }
   65% {
     opacity: 1;
-    transform: scale(1.14) rotate(3deg);
+    transform: scale(1.12) rotate(2deg);
   }
   100% {
     opacity: 1;
@@ -271,17 +271,28 @@
 
 @keyframes vsShockRing {
   0% {
-    opacity: 0.9;
+    opacity: 0.92;
     transform: scale(0.55);
   }
   100% {
     opacity: 0;
-    transform: scale(1.75);
+    transform: scale(2.05);
+  }
+}
+
+@keyframes vsBeamExpand {
+  0% {
+    opacity: 0;
+    transform: scaleY(0.15);
+  }
+  100% {
+    opacity: 1;
+    transform: scaleY(1);
   }
 }
 
 .animate-vs-banner {
-  animation: vsBannerReveal 420ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  animation: vsBannerReveal 380ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
 }
 
 .animate-vs-court {
@@ -289,11 +300,11 @@
 }
 
 .animate-vs-pair-left {
-  animation: vsPairLeft 560ms cubic-bezier(0.16, 1, 0.3, 1) 140ms both;
+  animation: vsPairLeft 580ms cubic-bezier(0.16, 1, 0.3, 1) 140ms both;
 }
 
 .animate-vs-pair-right {
-  animation: vsPairRight 560ms cubic-bezier(0.16, 1, 0.3, 1) 140ms both;
+  animation: vsPairRight 580ms cubic-bezier(0.16, 1, 0.3, 1) 140ms both;
 }
 
 .animate-vs-logo {
@@ -301,7 +312,15 @@
 }
 
 .animate-vs-ring {
-  animation: vsShockRing 900ms cubic-bezier(0.16, 1, 0.3, 1) 240ms both;
+  animation: vsShockRing 1100ms cubic-bezier(0.16, 1, 0.3, 1) 240ms both;
+}
+
+.animate-vs-ring-delayed {
+  animation: vsShockRing 1250ms cubic-bezier(0.16, 1, 0.3, 1) 420ms both;
+}
+
+.animate-vs-beam {
+  animation: vsBeamExpand 560ms cubic-bezier(0.16, 1, 0.3, 1) 120ms both;
 }
 
 @media (prefers-reduced-motion: reduce) {
