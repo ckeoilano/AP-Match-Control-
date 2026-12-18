@@ -57,6 +57,7 @@ import {
 } from '../../lib/tournamentEngine';
 import { hasMatchProgress, resetTournamentMatchProgress } from '../../lib/resetMatchProgress';
 import { supabase } from '../../lib/supabase';
+import { extractUmpireTokenHashes } from '../../lib/umpireLinks';
 import type {
   HydratedMatch,
   ScheduleBlock,
@@ -1087,10 +1088,16 @@ export const CourtScheduleTab: React.FC = () => {
     const existingHandlerTokenHash = scheduleVersions
       .map((sv) => sv.generation_settings?.handler_token_hash)
       .find((h): h is string => typeof h === 'string' && h.length > 0);
-    const mergedGenerationSettings: Record<string, unknown> =
-      existingHandlerTokenHash && !generationSettings.handler_token_hash
-        ? { handler_token_hash: existingHandlerTokenHash, ...generationSettings }
-        : generationSettings;
+    const existingUmpireTokenHashes = extractUmpireTokenHashes(scheduleVersions);
+    const mergedGenerationSettings: Record<string, unknown> = {
+      ...(existingHandlerTokenHash && !generationSettings.handler_token_hash
+        ? { handler_token_hash: existingHandlerTokenHash }
+        : {}),
+      ...(Object.keys(existingUmpireTokenHashes).length > 0 && !generationSettings.umpire_token_hashes
+        ? { umpire_token_hashes: existingUmpireTokenHashes }
+        : {}),
+      ...generationSettings,
+    };
 
     for (let attempt = 0; attempt < 5; attempt++) {
       const { data: svRow, error: svErr } = await supabase
@@ -1504,11 +1511,15 @@ export const CourtScheduleTab: React.FC = () => {
     const existingHandlerTokenHash = scheduleVersions
       .map((sv) => sv.generation_settings?.handler_token_hash)
       .find((h): h is string => typeof h === 'string' && h.length > 0);
+    const existingUmpireTokenHashes = extractUmpireTokenHashes(scheduleVersions);
     await supabase
       .from('schedule_versions')
       .update({
         generation_settings: {
           ...(existingHandlerTokenHash ? { handler_token_hash: existingHandlerTokenHash } : {}),
+          ...(Object.keys(existingUmpireTokenHashes).length > 0
+            ? { umpire_token_hashes: existingUmpireTokenHashes }
+            : {}),
           ...baseGenerationSettings,
           strategy_name: strategyName ?? null,
           output_signature: outputSignature ?? computeItemsOutputSignature(items),

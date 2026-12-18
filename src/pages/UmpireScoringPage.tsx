@@ -14,7 +14,7 @@ import { Navbar } from '../components/Navbar';
 import { EntryPlayers, MatchupCard, resolveMatchSide } from '../components/MatchupDisplay';
 import { useTournament } from '../contexts/TournamentContext';
 import { getCourtMatchQueue } from '../lib/courtQueue';
-import { navigate } from '../lib/routing';
+import { navigate, tournamentBasePath } from '../lib/routing';
 import {
   cascadeCourtEstimates,
   evaluateBestOf5SeriesMatches,
@@ -22,6 +22,7 @@ import {
 } from '../lib/tournamentEngine';
 import { clearUnneededBestOf5ScheduleMatches } from '../lib/seriesCleanup';
 import { isSupabaseConfigured, supabase } from '../lib/supabase';
+import { verifyUmpireAccessToken } from '../lib/umpireLinks';
 import type { HydratedMatch, UmpireStatus } from '../types/database';
 
 interface UmpireScoringPageProps {
@@ -32,6 +33,7 @@ interface UmpireScoringPageProps {
 
 export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
   slug,
+  token,
   umpireId: initialUmpireId,
 }) => {
   const {
@@ -42,6 +44,8 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
     umpires,
     pools,
     matches,
+    matchUmpires,
+    scheduleVersions,
     scheduleItems,
     realtimeConnected,
     offlineQueueCount,
@@ -53,7 +57,9 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
     flushOfflineQueue,
   } = useTournament();
 
-  const [selectedUmpireId, setSelectedUmpireId] = useState<string>(initialUmpireId ?? '');
+  const [linkStatus, setLinkStatus] = useState<'checking' | 'valid' | 'missing' | 'invalid'>(
+    'checking'
+  );
   const [selectedCourtId, setSelectedCourtId] = useState<string>('');
   const [activeMatchId, setActiveMatchId] = useState<string>('');
   const [activeGameNumber, setActiveGameNumber] = useState<number>(1);
@@ -61,6 +67,7 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
   const [statusFeedback, setStatusFeedback] = useState<string | null>(null);
   const [resolutionNotes, setResolutionNotes] = useState<Record<string, string>>({});
   const [endingMatch, setEndingMatch] = useState(false);
+  const [pendingSyncCount, setPendingSyncCount] = useState(0);
   const [nextQueuedPrompt, setNextQueuedPrompt] = useState<{
     courtId: string;
     courtName: string;
@@ -68,6 +75,8 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
   } | null>(null);
   const seqRef = useRef<number>(1);
   const writeQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const manualCourtBrowseRef = useRef<boolean>(false);
+  const lastLocalTapRef = useRef<{ matchId: string; gameNumber: number; at: number } | null>(null);
   const liveGameRef = useRef<{
     matchId: string;
     gameNumber: number;
@@ -100,24 +109,74 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
   }, [slug, loadTournamentBySlug]);
 
   useEffect(() => {
-    if (initialUmpireId) {
-      setSelectedUmpireId(initialUmpireId);
-    }
-  }, [initialUmpireId]);
+    let active = true;
+    const verify = async () => {
+      if (loadingTournamentData && !activeTournament) {
+        if (active) setLinkStatus('checking');
+        return;
+      }
+      if (!activeTournament) {
+        return;
+      }
+      const uid = initialUmpireId?.trim();
+      const rawTok = token?.trim();
+      if (!uid) {
+        if (active) setLinkStatus('missing');
+        return;
+      }
+      const matched = umpires.some((u) => u.id === uid);
+      if (!matched) {
+        if (active) setLinkStatus('invalid');
+        return;
+      }
+      const result = await verifyUmpireAccessToken({
+        umpireId: uid,
+        token: rawTok,
+        scheduleVersions,
+      });
+      if (active) {
+        setLinkStatus(result);
+      }
+    };
+    void verify();
+    return () => {
+      active = false;
+    };
+  }, [activeTournament, loadingTournamentData, initialUmpireId, token, umpires, scheduleVersions]);
+
+  const activeUmpire =
+    linkStatus === 'valid' && initialUmpireId
+      ? umpires.find((u) => u.id === initialUmpireId.trim()) ?? null
+      : null;
 
   useEffect(() => {
-    if (!initialUmpireId && !selectedUmpireId && umpires.length > 0) {
-      setSelectedUmpireId(umpires[0].id);
+    if (activeUmpire) {
+      void flushOfflineQueue();
     }
-  }, [initialUmpireId, selectedUmpireId, umpires]);
+  }, [activeUmpire?.id, flushOfflineQueue]);
 
-  const activeUmpire = umpires.find((u) => u.id === selectedUmpireId) ?? null;
-  const unmatchedInitialUmpire = Boolean(
-    initialUmpireId &&
-      !loadingTournamentData &&
-      activeTournament &&
-      !umpires.some((u) => u.id === initialUmpireId)
-  );
+  // Auto-open the match currently assigned to this umpire if it is Called or In Progress
+  useEffect(() => {
+    if (!activeUmpire || manualCourtBrowseRef.current) return;
+    if (activeMatchId || selectedCourtId) return;
+
+    const assignedActive =
+      matches.find(
+        (m) => m.active_umpire?.id === activeUmpire.id && m.status === 'In Progress'
+      ) ??
+      matches.find(
+        (m) => m.active_umpire?.id === activeUmpire.id && m.status === 'Called'
+      );
+
+    if (!assignedActive) return;
+
+    const courtId =
+      assignedActive.court_id || assignedActive.schedule_item?.court_id || '';
+    if (courtId) setSelectedCourtId(courtId);
+    setActiveMatchId(assignedActive.id);
+    const latestGame = assignedActive.games[assignedActive.games.length - 1];
+    setActiveGameNumber(latestGame?.game_number ?? 1);
+  }, [activeUmpire, matches, activeMatchId, selectedCourtId]);
 
   const activeMatch = useMemo(() => {
     if (activeMatchId) return matches.find((m) => m.id === activeMatchId) ?? null;
@@ -173,6 +232,19 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
       return;
     }
     const gNum = currentGame?.game_number ?? activeGameNumber ?? 1;
+    const recentTap = lastLocalTapRef.current;
+    const isWithinLocalTapWindow =
+      recentTap &&
+      recentTap.matchId === activeMatch.id &&
+      recentTap.gameNumber === gNum &&
+      Date.now() - recentTap.at < 3500 &&
+      liveGameRef.current?.matchId === activeMatch.id &&
+      liveGameRef.current?.gameNumber === gNum;
+
+    if (isWithinLocalTapWindow) {
+      return;
+    }
+
     liveGameRef.current = {
       matchId: activeMatch.id,
       gameNumber: gNum,
@@ -235,27 +307,34 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
       is_final: params.isFinal,
     };
 
-    const { data: existing } = await supabase
+    const { data: existingRows, error: lookupErr } = await supabase
       .from('match_games')
       .select('id')
       .eq('match_id', params.matchId)
       .eq('game_number', params.gameNumber)
-      .maybeSingle();
+      .order('created_at', { ascending: true })
+      .limit(1);
 
-    if (existing && typeof (existing as { id?: string }).id === 'string') {
+    if (lookupErr) return lookupErr;
+
+    const existingId = Array.isArray(existingRows)
+      ? (existingRows[0] as { id?: string } | undefined)?.id
+      : undefined;
+
+    if (existingId) {
       const { error } = await supabase
         .from('match_games')
         .update(basePayload)
-        .eq('id', (existing as { id: string }).id);
+        .eq('id', existingId);
       return error;
     }
 
-    const { error: insertErr } = await supabase.from('match_games').insert(basePayload);
-    if (insertErr && insertErr.code === '23502') {
-      const { error: retryErr } = await supabase.from('match_games').insert({
-        ...basePayload,
-        tournament_id: params.tournamentId,
-      });
+    const { error: insertErr } = await supabase.from('match_games').insert({
+      ...basePayload,
+      tournament_id: params.tournamentId,
+    });
+    if (insertErr && insertErr.code === '42703') {
+      const { error: retryErr } = await supabase.from('match_games').insert(basePayload);
       return retryErr;
     }
     return insertErr;
@@ -263,7 +342,9 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
 
   const handleEnterCourt = async (courtId: string, queuedMatch?: HydratedMatch) => {
     if (!activeTournament) return;
+    manualCourtBrowseRef.current = false;
     setSelectedCourtId(courtId);
+    setStatusFeedback(null);
 
     if (activeUmpire) {
       await supabase.from('umpires').update({ status: 'Assigned' }).eq('id', activeUmpire.id);
@@ -271,60 +352,99 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
 
     if (queuedMatch) {
       setActiveMatchId(queuedMatch.id);
+      const latestGameNum =
+        queuedMatch.games[queuedMatch.games.length - 1]?.game_number ?? 1;
+      setActiveGameNumber(latestGameNum);
       const calledAt = new Date().toISOString();
-      const courtObj = courts.find((c) => c.id === courtId);
-      const courtName = courtObj?.name ?? 'Court';
-      const numMatch = courtName.match(/\d+/);
-      const courtNumberLabel = numMatch
-        ? numMatch[0].padStart(2, '0')
-        : String((courtObj?.display_order ?? 0) + 1).padStart(2, '0');
-      const sA = resolveMatchSide(queuedMatch.participantA, poolLookup, matchLookup);
-      const sB = resolveMatchSide(queuedMatch.participantB, poolLookup, matchLookup);
-      const categoryName = queuedMatch.event?.category?.name ?? '';
-      const divisionName = queuedMatch.event?.division?.name ?? '';
-      const eventLabel =
-        [categoryName, divisionName].filter(Boolean).join(' · ') ||
-        queuedMatch.event?.label ||
-        'Tournament Match';
-
-      publishCallAlert({
-        nonce: crypto.randomUUID(),
-        matchId: queuedMatch.id,
-        matchNumber: queuedMatch.match_number,
-        courtId,
-        courtName,
-        courtNumberLabel,
-        categoryName: categoryName || eventLabel,
-        divisionName: divisionName || queuedMatch.stage,
-        eventLabel,
-        eventColor: queuedMatch.event?.calendar_color || '#E4FF1A',
-        sideANames: sA.names,
-        sideBNames: sB.names,
-        callNumber: 1,
-        calledAt,
-      });
 
       if (activeUmpire) {
-        const muPayload = {
-          match_id: queuedMatch.id,
-          umpire_id: activeUmpire.id,
-          court_id: courtId,
-          assigned_at: calledAt,
-        };
-        const { error: muErr } = await supabase.from('match_umpires').insert(muPayload);
-        if (muErr && muErr.code === '23502') {
-          await supabase
-            .from('match_umpires')
-            .insert({ ...muPayload, tournament_id: activeTournament.id });
+        const alreadyAssigned = matchUmpires.some(
+          (mu) =>
+            mu.match_id === queuedMatch.id &&
+            mu.umpire_id === activeUmpire.id &&
+            !mu.released_at
+        );
+        if (!alreadyAssigned) {
+          const muPayload = {
+            tournament_id: activeTournament.id,
+            match_id: queuedMatch.id,
+            umpire_id: activeUmpire.id,
+            court_id: courtId,
+            assigned_at: calledAt,
+          };
+          const { error: muErr } = await supabase.from('match_umpires').insert(muPayload);
+          if (muErr && muErr.code === '42703') {
+            await supabase.from('match_umpires').insert({
+              match_id: queuedMatch.id,
+              umpire_id: activeUmpire.id,
+              court_id: courtId,
+              assigned_at: calledAt,
+            });
+          }
         }
       }
-      await supabase.from('player_calls').insert({
-        tournament_id: activeTournament.id,
-        match_id: queuedMatch.id,
-        court_id: courtId,
-        call_number: 1,
-        called_at: calledAt,
-      });
+
+      if (queuedMatch.status === 'In Progress') {
+        if (queuedMatch.court_id !== courtId) {
+          await supabase
+            .from('matches')
+            .update({ court_id: courtId })
+            .eq('id', queuedMatch.id);
+        }
+        setStatusFeedback(
+          `Resumed live Match #${queuedMatch.match_number}. Score taps sync directly to the live board.`
+        );
+        await refreshActiveTournament();
+        return;
+      }
+
+      const needsInitialCall =
+        queuedMatch.status === 'Upcoming' ||
+        queuedMatch.status === 'Delayed' ||
+        !queuedMatch.active_call;
+
+      if (needsInitialCall) {
+        const courtObj = courts.find((c) => c.id === courtId);
+        const courtName = courtObj?.name ?? 'Court';
+        const numMatch = courtName.match(/\d+/);
+        const courtNumberLabel = numMatch
+          ? numMatch[0].padStart(2, '0')
+          : String((courtObj?.display_order ?? 0) + 1).padStart(2, '0');
+        const sA = resolveMatchSide(queuedMatch.participantA, poolLookup, matchLookup);
+        const sB = resolveMatchSide(queuedMatch.participantB, poolLookup, matchLookup);
+        const categoryName = queuedMatch.event?.category?.name ?? '';
+        const divisionName = queuedMatch.event?.division?.name ?? '';
+        const eventLabel =
+          [categoryName, divisionName].filter(Boolean).join(' · ') ||
+          queuedMatch.event?.label ||
+          'Tournament Match';
+
+        publishCallAlert({
+          nonce: crypto.randomUUID(),
+          matchId: queuedMatch.id,
+          matchNumber: queuedMatch.match_number,
+          courtId,
+          courtName,
+          courtNumberLabel,
+          categoryName: categoryName || eventLabel,
+          divisionName: divisionName || queuedMatch.stage,
+          eventLabel,
+          eventColor: queuedMatch.event?.calendar_color || '#E4FF1A',
+          sideANames: sA.names,
+          sideBNames: sB.names,
+          callNumber: 1,
+          calledAt,
+        });
+
+        await supabase.from('player_calls').insert({
+          tournament_id: activeTournament.id,
+          match_id: queuedMatch.id,
+          court_id: courtId,
+          call_number: 1,
+          called_at: calledAt,
+        });
+      }
+
       const { error: matchErr } = await supabase
         .from('matches')
         .update({ court_id: courtId, status: 'Called' })
@@ -333,7 +453,7 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
         setStatusFeedback(`Sync error claiming court: ${matchErr.message}`);
       } else {
         setStatusFeedback(
-          `Entered court and signaled Tournament Handler to call Match #${queuedMatch.match_number}.`
+          `Entered court and signaled Live Board for Match #${queuedMatch.match_number}.`
         );
       }
     }
@@ -341,7 +461,13 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
   };
 
   const handleStartMatch = async () => {
-    if (!activeMatch || !selectedCourtId) return;
+    if (!activeMatch) return;
+    await writeQueueRef.current;
+    const effectiveCourtId =
+      selectedCourtId || activeMatch.court_id || activeMatch.schedule_item?.court_id || '';
+    if (effectiveCourtId && effectiveCourtId !== selectedCourtId) {
+      setSelectedCourtId(effectiveCourtId);
+    }
     const startIso = activeMatch.actual_start_at ?? new Date().toISOString();
     publishLiveScorePatch({
       matchId: activeMatch.id,
@@ -352,21 +478,25 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
       serverNumber: currentGame?.server_number ?? 2,
       isFinal: false,
       matchStatus: 'In Progress',
-      courtId: selectedCourtId,
+      ...(effectiveCourtId ? { courtId: effectiveCourtId } : {}),
       actualStartAt: startIso,
     });
 
-    await supabase
+    const { error: matchErr } = await supabase
       .from('matches')
       .update({
         status: 'In Progress',
-        court_id: selectedCourtId,
+        ...(effectiveCourtId ? { court_id: effectiveCourtId } : {}),
         actual_start_at: startIso,
       })
       .eq('id', activeMatch.id);
 
+    if (matchErr) {
+      setStatusFeedback(`Sync error starting match: ${matchErr.message}`);
+    }
+
     if (activeMatch.games.length === 0) {
-      await persistMatchGameRow({
+      const gameErr = await persistMatchGameRow({
         tournamentId: activeMatch.tournament_id,
         matchId: activeMatch.id,
         gameNumber: 1,
@@ -376,6 +506,9 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
         serverNumber: 2,
         isFinal: false,
       });
+      if (gameErr) {
+        setStatusFeedback(`Sync error initializing game score: ${gameErr.message}`);
+      }
       setActiveGameNumber(1);
     }
     await refreshActiveTournament();
@@ -383,24 +516,43 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
 
   const handleNextGame = async () => {
     if (!activeMatch || bestOf <= 1) return;
+    await writeQueueRef.current;
     const curNum = currentGame?.game_number ?? activeMatch.games.length;
     if (curNum >= bestOf) return;
 
     if (currentGame && !currentGame.is_final) {
+      const curScoreA =
+        liveGameRef.current?.matchId === activeMatch.id &&
+        liveGameRef.current.gameNumber === currentGame.game_number
+          ? liveGameRef.current.scoreA
+          : currentGame.score_a;
+      const curScoreB =
+        liveGameRef.current?.matchId === activeMatch.id &&
+        liveGameRef.current.gameNumber === currentGame.game_number
+          ? liveGameRef.current.scoreB
+          : currentGame.score_b;
       publishLiveScorePatch({
         matchId: activeMatch.id,
         gameNumber: currentGame.game_number,
-        scoreA: currentGame.score_a,
-        scoreB: currentGame.score_b,
+        scoreA: curScoreA,
+        scoreB: curScoreB,
         servingSide: currentGame.serving_side,
         serverNumber: currentGame.server_number,
         isFinal: true,
       });
-      await supabase
-        .from('match_games')
-        .update({ is_final: true })
-        .eq('match_id', activeMatch.id)
-        .eq('game_number', currentGame.game_number);
+      const finalizeErr = await persistMatchGameRow({
+        tournamentId: activeMatch.tournament_id,
+        matchId: activeMatch.id,
+        gameNumber: currentGame.game_number,
+        scoreA: curScoreA,
+        scoreB: curScoreB,
+        servingSide: currentGame.serving_side,
+        serverNumber: currentGame.server_number,
+        isFinal: true,
+      });
+      if (finalizeErr) {
+        setStatusFeedback(`Sync error finalizing game ${currentGame.game_number}: ${finalizeErr.message}`);
+      }
     }
 
     const nextNum = curNum + 1;
@@ -416,7 +568,7 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
         serverNumber: 2,
         isFinal: false,
       });
-      await persistMatchGameRow({
+      const nextErr = await persistMatchGameRow({
         tournamentId: activeMatch.tournament_id,
         matchId: activeMatch.id,
         gameNumber: nextNum,
@@ -426,6 +578,9 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
         serverNumber: 2,
         isFinal: false,
       });
+      if (nextErr) {
+        setStatusFeedback(`Sync error creating game ${nextNum}: ${nextErr.message}`);
+      }
     }
     setActiveGameNumber(nextNum);
     await refreshActiveTournament();
@@ -467,10 +622,16 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
       servingSide: servSide,
       serverNumber: servNum,
     };
+    lastLocalTapRef.current = {
+      matchId: activeMatch.id,
+      gameNumber: gNum,
+      at: Date.now(),
+    };
 
     const shouldPromoteToLive =
       activeMatch.status === 'Upcoming' || activeMatch.status === 'Called';
-    const effectiveCourtId = selectedCourtId || activeMatch.court_id || undefined;
+    const effectiveCourtId =
+      selectedCourtId || activeMatch.court_id || activeMatch.schedule_item?.court_id || undefined;
     const startIso = activeMatch.actual_start_at ?? new Date().toISOString();
 
     publishLiveScorePatch({
@@ -498,8 +659,10 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
     const matchId = activeMatch.id;
     const umpireId = activeUmpire?.id ?? null;
 
+    setPendingSyncCount((c) => c + 1);
     writeQueueRef.current = writeQueueRef.current
       .then(async () => {
+        let hadError = false;
         if (shouldPromoteToLive) {
           const { error: startErr } = await supabase
             .from('matches')
@@ -510,6 +673,7 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
             })
             .eq('id', matchId);
           if (startErr) {
+            hadError = true;
             setStatusFeedback(`Match status sync error: ${startErr.message}`);
           }
         }
@@ -526,7 +690,12 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
         });
 
         if (gameErr) {
+          hadError = true;
           setStatusFeedback(`Score sync error: ${gameErr.message}`);
+        } else if (!hadError) {
+          setStatusFeedback((prevMsg) =>
+            prevMsg && prevMsg.toLowerCase().includes('sync') ? null : prevMsg
+          );
         }
 
         await enqueueOrSendScoreEvent({
@@ -546,6 +715,9 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
         setStatusFeedback(
           `Score sync interrupted: ${err instanceof Error ? err.message : 'Network error'}`
         );
+      })
+      .finally(() => {
+        setPendingSyncCount((c) => Math.max(0, c - 1));
       });
   };
 
@@ -574,19 +746,46 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
     try {
       await writeQueueRef.current;
 
-      const totalA = activeMatch.games.reduce((acc, g) => acc + (g.score_a > g.score_b ? 1 : 0), 0);
-      const totalB = activeMatch.games.reduce((acc, g) => acc + (g.score_b > g.score_a ? 1 : 0), 0);
-
+      const activeGNum = currentGame?.game_number ?? activeGameNumber ?? 1;
       const finalScoreA =
         liveGameRef.current?.matchId === activeMatch.id &&
-        liveGameRef.current.gameNumber === (currentGame?.game_number ?? 1)
+        liveGameRef.current.gameNumber === activeGNum
           ? liveGameRef.current.scoreA
           : (currentGame?.score_a ?? 0);
       const finalScoreB =
         liveGameRef.current?.matchId === activeMatch.id &&
-        liveGameRef.current.gameNumber === (currentGame?.game_number ?? 1)
+        liveGameRef.current.gameNumber === activeGNum
           ? liveGameRef.current.scoreB
           : (currentGame?.score_b ?? 0);
+      const finalServSide =
+        liveGameRef.current?.matchId === activeMatch.id &&
+        liveGameRef.current.gameNumber === activeGNum
+          ? liveGameRef.current.servingSide
+          : (currentGame?.serving_side ?? 'A');
+      const finalServNum =
+        liveGameRef.current?.matchId === activeMatch.id &&
+        liveGameRef.current.gameNumber === activeGNum
+          ? liveGameRef.current.serverNumber
+          : (currentGame?.server_number ?? 2);
+
+      const finalGamesList = activeMatch.games.some((g) => g.game_number === activeGNum)
+        ? activeMatch.games.map((g) =>
+            g.game_number === activeGNum
+              ? { ...g, score_a: finalScoreA, score_b: finalScoreB, is_final: true }
+              : g
+          )
+        : [
+            ...activeMatch.games,
+            {
+              game_number: activeGNum,
+              score_a: finalScoreA,
+              score_b: finalScoreB,
+              is_final: true,
+            },
+          ];
+
+      const totalA = finalGamesList.reduce((acc, g) => acc + (g.score_a > g.score_b ? 1 : 0), 0);
+      const totalB = finalGamesList.reduce((acc, g) => acc + (g.score_b > g.score_a ? 1 : 0), 0);
 
       const winnerEntryId =
         totalA > totalB
@@ -600,31 +799,30 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
       const nextStatus = 'Completed';
       const actualEnd = new Date().toISOString();
 
-      if (currentGame) {
-        publishLiveScorePatch({
-          matchId: activeMatch.id,
-          gameNumber: currentGame.game_number,
-          scoreA: finalScoreA,
-          scoreB: finalScoreB,
-          servingSide: currentGame.serving_side,
-          serverNumber: currentGame.server_number,
-          isFinal: true,
-          matchStatus: nextStatus,
-        });
-        const gameErr = await persistMatchGameRow({
-          tournamentId: activeMatch.tournament_id,
-          matchId: activeMatch.id,
-          gameNumber: currentGame.game_number,
-          scoreA: finalScoreA,
-          scoreB: finalScoreB,
-          servingSide: currentGame.serving_side,
-          serverNumber: currentGame.server_number,
-          isFinal: true,
-        });
-        if (gameErr) {
-          setStatusFeedback(`Unable to finalize game score: ${gameErr.message}`);
-          return;
-        }
+      publishLiveScorePatch({
+        matchId: activeMatch.id,
+        gameNumber: activeGNum,
+        scoreA: finalScoreA,
+        scoreB: finalScoreB,
+        servingSide: finalServSide,
+        serverNumber: finalServNum,
+        isFinal: true,
+        matchStatus: nextStatus,
+      });
+
+      const gameErr = await persistMatchGameRow({
+        tournamentId: activeMatch.tournament_id,
+        matchId: activeMatch.id,
+        gameNumber: activeGNum,
+        scoreA: finalScoreA,
+        scoreB: finalScoreB,
+        servingSide: finalServSide,
+        serverNumber: finalServNum,
+        isFinal: true,
+      });
+      if (gameErr) {
+        setStatusFeedback(`Unable to finalize game score: ${gameErr.message}`);
+        return;
       }
 
       const { error: matchUpdateErr } = await supabase
@@ -709,6 +907,7 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
 
   const handleReleaseCourt = async () => {
     if (!activeMatch) return;
+    await writeQueueRef.current;
     const nowIso = new Date().toISOString();
     const releasedCourtId =
       selectedCourtId || activeMatch.court_id || activeMatch.schedule_item?.court_id || '';
@@ -728,6 +927,7 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
     }
 
     const finishedId = activeMatch.id;
+    manualCourtBrowseRef.current = false;
     setActiveMatchId('');
     setSelectedCourtId('');
     setStatusFeedback('Court released. Tournament Handler notified for next match call.');
@@ -814,50 +1014,86 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
     );
   }
 
+  if (linkStatus === 'checking') {
+    return (
+      <div className="min-h-screen bg-[#1B1C28] text-[#F4F7FB]">
+        <Navbar tournament={activeTournament} dark activeSection="umpire" />
+        <div className="mx-auto max-w-[1180px] px-4 py-12">
+          <div className="h-44 rounded-[24px] bg-[#272838] border border-[#3B3C55] animate-pulse" />
+        </div>
+      </div>
+    );
+  }
+
+  if (linkStatus !== 'valid' || !activeUmpire) {
+    const base = tournamentBasePath(activeTournament.slug);
+    const isMissing = linkStatus === 'missing';
+    return (
+      <div className="min-h-screen bg-[#1B1C28] text-[#F4F7FB]">
+        <Navbar tournament={activeTournament} dark activeSection="umpire" />
+        <main className="mx-auto max-w-lg px-4 py-20 text-center space-y-5">
+          <Lock className="h-12 w-12 text-[#E4FF1A] mx-auto" />
+          <h1 className="font-display text-3xl sm:text-4xl font-semibold tracking-[-0.04em]">
+            {isMissing ? (
+              <>
+                Personal Umpire <span className="font-serif-accent">link</span> required
+              </>
+            ) : (
+              <>
+                Invalid or <span className="font-serif-accent">expired</span> umpire link
+              </>
+            )}
+          </h1>
+          <p className="text-sm text-[#A9ABC2] leading-relaxed">
+            {isMissing
+              ? 'The Umpire Board is only accessible through your unique personal umpire link or QR code. Ask Match Control or the tournament organizer for your assigned link.'
+              : 'This umpire link does not match an active umpire profile or has been rotated/removed. Ask Match Control for your updated personal link.'}
+          </p>
+          <div className="flex flex-wrap justify-center gap-3 pt-1">
+            <button
+              type="button"
+              onClick={() => navigate(`${base}/board`)}
+              className="h-11 rounded-full bg-[#E4FF1A] px-6 text-sm font-semibold text-[#272838] cursor-pointer"
+            >
+              Live TV Board
+            </button>
+            <button
+              type="button"
+              onClick={() => navigate(base || '/')}
+              className="h-11 rounded-full border border-[#3B3C55] px-6 text-sm font-semibold text-white cursor-pointer"
+            >
+              Tournament Portal
+            </button>
+          </div>
+        </main>
+      </div>
+    );
+  }
+
   return (
     <div className="min-h-screen bg-[#1B1C28] text-[#F4F7FB]">
       <Navbar tournament={activeTournament} dark activeSection="umpire" />
 
       <main className="mx-auto max-w-[1180px] px-4 md:px-5 py-5 space-y-4">
-        {unmatchedInitialUmpire && (
-          <div className="rounded-[18px] bg-amber-500/15 border border-amber-400/40 px-4 py-3 text-xs text-amber-200 flex items-start gap-2.5">
-            <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5 text-amber-300" />
-            <div>
-              <span className="font-semibold text-white">
-                This personal umpire QR/link did not match an active umpire profile
-              </span>{' '}
-              — the umpire may have been re-created or deleted. Select your name below or ask
-              Match Control for a refreshed link.
-            </div>
-          </div>
-        )}
-
         <div className="rounded-[22px] bg-[#272838] p-4 sm:p-5 border border-[#3B3C55] flex flex-col md:flex-row md:items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-4">
             <div>
               <div className="flex items-center gap-2">
                 <div className="label-caps text-[#B1E4E3]">Official Umpire Console</div>
-                {activeUmpire && initialUmpireId === activeUmpire.id && (
-                  <span className="rounded-full bg-[#E4FF1A]/15 border border-[#E4FF1A]/40 px-2 py-0.5 text-[10px] font-semibold text-[#E4FF1A]">
-                    Personal Link
+                <span className="rounded-full bg-[#E4FF1A]/15 border border-[#E4FF1A]/40 px-2 py-0.5 text-[10px] font-semibold text-[#E4FF1A]">
+                  Personal Link
+                </span>
+              </div>
+              <div className="mt-1.5 flex flex-wrap items-center gap-2">
+                <span className="font-display text-xl font-semibold tracking-[-0.02em] text-white">
+                  {activeUmpire.display_name}
+                </span>
+                {activeUmpire.is_head_umpire && (
+                  <span className="rounded-full bg-[#E4FF1A] px-2.5 py-0.5 text-[11px] font-bold text-[#272838]">
+                    Head Umpire
                   </span>
                 )}
               </div>
-              <select
-                value={selectedUmpireId}
-                onChange={(e) => setSelectedUmpireId(e.target.value)}
-                className="mt-1.5 h-10 rounded-full bg-[#1B1C28] border border-[#3B3C55] px-4 text-sm font-semibold text-white"
-              >
-                {umpires.length === 0 && <option value="">No Umpires Registered</option>}
-                {unmatchedInitialUmpire && (
-                  <option value={initialUmpireId}>Select your umpire name…</option>
-                )}
-                {umpires.map((u) => (
-                  <option key={u.id} value={u.id}>
-                    {u.display_name} {u.is_head_umpire ? '(Head Umpire)' : ''}
-                  </option>
-                ))}
-              </select>
             </div>
 
             {activeUmpire && (
@@ -883,7 +1119,12 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
           </div>
 
           <div className="flex items-center gap-3 text-xs font-semibold">
-            {offlineQueueCount > 0 ? (
+            {pendingSyncCount > 0 ? (
+              <span className="inline-flex items-center gap-1.5 text-[#E4FF1A]">
+                <Wifi className="h-4 w-4 animate-pulse" />
+                <span>Syncing Score…</span>
+              </span>
+            ) : offlineQueueCount > 0 ? (
               <button
                 type="button"
                 onClick={() => flushOfflineQueue()}
@@ -903,9 +1144,9 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
                 <span>Live Sync Active</span>
               </span>
             ) : (
-              <span className="inline-flex items-center gap-1.5 text-amber-300">
-                <Wifi className="h-4 w-4" />
-                <span>Reconnecting Live Sync…</span>
+              <span className="inline-flex items-center gap-1.5 text-[#B1E4E3]">
+                <Wifi className="h-4 w-4 text-amber-300" />
+                <span>Auto-Syncing (Cloud Poll)</span>
               </span>
             )}
           </div>
@@ -935,19 +1176,30 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
                 .sort((a, b) => a.display_order - b.display_order)
                 .map((court) => {
                   const nextMatch = getCourtMatchQueue(court.id, matches).spotlightMatch;
+                  const isAssignedToMe =
+                    Boolean(nextMatch && activeUmpire && nextMatch.active_umpire?.id === activeUmpire.id);
                   return (
                     <div
                       key={court.id}
-                      className="rounded-[20px] bg-[#272838] p-4 border border-[#3B3C55] flex flex-col justify-between gap-3.5"
+                      className={`rounded-[20px] bg-[#272838] p-4 border flex flex-col justify-between gap-3.5 ${
+                        isAssignedToMe ? 'border-[#E4FF1A] ring-1 ring-[#E4FF1A]/40' : 'border-[#3B3C55]'
+                      }`}
                     >
                       <div>
-                        <div className="flex items-center justify-between">
+                        <div className="flex items-center justify-between gap-2">
                           <h3 className="font-display text-xl font-semibold tracking-[-0.03em]">
                             {court.name}
                           </h3>
-                          <span className="label-caps text-[#B1E4E3]">
-                            {nextMatch ? nextMatch.status : 'Idle'}
-                          </span>
+                          <div className="flex items-center gap-1.5">
+                            {isAssignedToMe && (
+                              <span className="rounded-full bg-[#E4FF1A] px-2 py-0.5 text-[10px] font-bold text-[#272838]">
+                                Assigned to You
+                              </span>
+                            )}
+                            <span className="label-caps text-[#B1E4E3]">
+                              {nextMatch ? nextMatch.status : 'Idle'}
+                            </span>
+                          </div>
                         </div>
                         {nextMatch ? (
                           <div className="mt-2.5 space-y-1.5 text-sm">
@@ -981,7 +1233,13 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
                         onClick={() => handleEnterCourt(court.id, nextMatch ?? undefined)}
                         className="h-10 w-full rounded-full bg-[#E4FF1A] text-xs font-semibold text-[#272838] cursor-pointer"
                       >
-                        {nextMatch ? 'Enter Court & Call Players' : 'Claim Court'}
+                        {nextMatch
+                          ? nextMatch.status === 'In Progress'
+                            ? 'Resume Live Match'
+                            : nextMatch.status === 'Called'
+                              ? 'Open Match Scoring'
+                              : 'Enter Court & Call Players'
+                          : 'Claim Court'}
                       </button>
                     </div>
                   );
@@ -1033,6 +1291,7 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
                 <button
                   type="button"
                   onClick={() => {
+                    manualCourtBrowseRef.current = true;
                     setActiveMatchId('');
                     setSelectedCourtId('');
                   }}

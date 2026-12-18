@@ -4,6 +4,7 @@ import { QRCodeSVG } from 'qrcode.react';
 import { Navbar } from '../components/Navbar';
 import { EntryPlayers } from '../components/MatchupDisplay';
 import { useTournament } from '../contexts/TournamentContext';
+import { getRecommendedShareOrigin } from '../lib/clipboard';
 import { navigate, tournamentBasePath } from '../lib/routing';
 import { supabase } from '../lib/supabase';
 
@@ -61,7 +62,8 @@ export const CheckInPage: React.FC<CheckInPageProps> = ({ slug, token }) => {
   }, [entries, selectedPlayer]);
 
   const base = activeTournament ? tournamentBasePath(activeTournament.slug) : `/t/${slug}`;
-  const boothQrUrl = `${window.location.origin}${base}/checkin?token=booth-${activeTournament?.slug ?? slug}`;
+  const { origin: shareOrigin } = getRecommendedShareOrigin();
+  const boothQrUrl = `${shareOrigin}${base}/checkin?token=booth-${activeTournament?.slug ?? slug}`;
 
   const handleConfirmCheckIn = async () => {
     if (!activeTournament || !selectedPlayer) return;

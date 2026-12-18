@@ -26,23 +26,48 @@ export async function copyTextToClipboard(text: string): Promise<boolean> {
   }
 }
 
+export const DEFAULT_VERCEL_APP_ORIGIN = (
+  (import.meta.env.VITE_PUBLIC_APP_URL as string | undefined)?.trim() ||
+  'https://ap-match-control-keoa.vercel.app'
+).replace(/\/+$/, '');
+
 export function getRecommendedShareOrigin(): {
   origin: string;
+  currentOrigin: string;
   isPrivateDevPreview: boolean;
   publicPreviewOrigin: string | null;
 } {
   if (typeof window === 'undefined') {
-    return { origin: '', isPrivateDevPreview: false, publicPreviewOrigin: null };
+    return {
+      origin: DEFAULT_VERCEL_APP_ORIGIN,
+      currentOrigin: DEFAULT_VERCEL_APP_ORIGIN,
+      isPrivateDevPreview: false,
+      publicPreviewOrigin: DEFAULT_VERCEL_APP_ORIGIN,
+    };
   }
-  const { protocol, hostname, origin } = window.location;
-  const isPrivateDevPreview = hostname.startsWith('ais-dev-') && hostname.endsWith('.run.app');
-  const publicPreviewOrigin = isPrivateDevPreview
-    ? `${protocol}//${hostname.replace(/^ais-dev-/, 'ais-pre-')}`
-    : null;
+  const { hostname, origin: currentOrigin } = window.location;
+  const vercelHostname = (() => {
+    try {
+      return new URL(DEFAULT_VERCEL_APP_ORIGIN).hostname;
+    } catch {
+      return 'ap-match-control-keoa.vercel.app';
+    }
+  })();
+  const isPreviewOrLocal =
+    hostname === 'localhost' ||
+    hostname === '127.0.0.1' ||
+    hostname.endsWith('.run.app') ||
+    hostname.endsWith('.googleusercontent.com') ||
+    hostname.endsWith('.usercontent.goog') ||
+    hostname.endsWith('.web.app') ||
+    hostname.endsWith('.firebaseapp.com');
+  const isPrivateDevPreview =
+    isPreviewOrLocal || (hostname !== vercelHostname && !hostname.endsWith('.vercel.app'));
   return {
-    origin,
+    origin: isPreviewOrLocal ? DEFAULT_VERCEL_APP_ORIGIN : currentOrigin,
+    currentOrigin,
     isPrivateDevPreview,
-    publicPreviewOrigin,
+    publicPreviewOrigin: DEFAULT_VERCEL_APP_ORIGIN,
   };
 }
 

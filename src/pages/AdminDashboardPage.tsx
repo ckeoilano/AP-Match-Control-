@@ -32,6 +32,7 @@ import { useTournament } from '../contexts/TournamentContext';
 import { copyTextToClipboard, getRecommendedShareOrigin, sha256Hex } from '../lib/clipboard';
 import { navigate, tournamentBasePath } from '../lib/routing';
 import { supabase } from '../lib/supabase';
+import { buildUmpirePersonalUrl } from '../lib/umpireLinks';
 import schemaSql from '../../supabase/schema.sql?raw';
 
 interface AdminDashboardPageProps {
@@ -60,6 +61,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ slug, in
     umpires,
     scheduleVersions,
     activeScheduleVersion,
+    activityLogs,
     loadTournaments,
     loadTournamentBySlug,
     refreshActiveTournament,
@@ -467,12 +469,10 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ slug, in
   const activeCourtsCount = courts.filter((c) => c.is_active).length;
 
   const base = activeTournament ? tournamentBasePath(activeTournament.slug) : '';
-  const { origin: currentOrigin, isPrivateDevPreview, publicPreviewOrigin } =
+  const { origin: vercelOrigin, currentOrigin, isPrivateDevPreview } =
     getRecommendedShareOrigin();
   const shareOrigin =
-    isPrivateDevPreview && usePublicShareOrigin && publicPreviewOrigin
-      ? publicPreviewOrigin
-      : currentOrigin;
+    isPrivateDevPreview && usePublicShareOrigin ? currentOrigin : vercelOrigin;
   const activeTournamentPathBase = activeTournament ? `/t/${activeTournament.slug}` : '';
 
   const hasConfiguredHandlerToken = scheduleVersions.some((sv) => {
@@ -511,8 +511,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ slug, in
         const { error } = await supabase.from('schedule_versions').insert({
           tournament_id: activeTournament.id,
           version_number: 1,
-          label: 'Official Schedule v1',
-          is_active: true,
+          status: 'Draft',
           generation_settings: { handler_token_hash: tokenHash },
         });
         if (error) throw error;
@@ -601,13 +600,6 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ slug, in
               >
                 <Tv className="h-3.5 w-3.5 text-[#E4FF1A]" />
                 TV Board
-              </button>
-              <button
-                type="button"
-                onClick={() => navigate(`${base}/umpire`)}
-                className="inline-flex h-8 items-center rounded-[9px] border border-[#3B3C55] px-3 font-medium hover:border-[#E4FF1A] cursor-pointer"
-              >
-                Umpire Console
               </button>
               <button
                 type="button"
@@ -922,29 +914,22 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ slug, in
               </button>
             </div>
 
-            {isPrivateDevPreview && publicPreviewOrigin && (
+            {isPrivateDevPreview && (
               <div className="rounded-[18px] bg-[#E4FFE6] border border-[#CBE9D3] p-3.5 text-xs space-y-2">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="font-semibold text-[#272838]">
                     {usePublicShareOrigin
-                      ? 'Using Shared URL (ais-pre-) — requires app to be Shared/Published first'
-                      : 'Using Current Preview URL (ais-dev-) — works immediately in your browser'}
+                      ? 'Using Current Preview URL — for local testing only'
+                      : `Using Vercel App URL (${vercelOrigin}) — ready to share`}
                   </span>
                   <button
                     type="button"
                     onClick={() => setUsePublicShareOrigin((v) => !v)}
                     className="h-7 rounded-full bg-[#272838] px-3 text-[11px] font-semibold text-[#E4FF1A] cursor-pointer"
                   >
-                    {usePublicShareOrigin ? 'Use Active Preview URL' : 'Preview Shared URL'}
+                    {usePublicShareOrigin ? 'Use Vercel URL' : 'Use Preview URL'}
                   </button>
                 </div>
-                <p className="text-[11px] text-[#565A70]">
-                  Before sharing links or QR codes with other phones, click <strong>Share</strong>{' '}
-                  or <strong>Publish</strong> in AI Studio (otherwise{' '}
-                  <span className="font-mono-num">ais-pre-</span> returns 404, and{' '}
-                  <span className="font-mono-num">ais-dev-</span> only works in your signed-in
-                  browser).
-                </p>
               </div>
             )}
 
@@ -1105,76 +1090,62 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ slug, in
               </div>
             </div>
 
-            {/* 3. Umpires */}
+            {/* 3. Umpires (Unique Personal Links Only) */}
             <div className="space-y-2">
-              <div className="label-caps text-[#127475]">Umpires</div>
+              <div className="label-caps text-[#127475]">
+                Umpires (Unique Personal Links Only)
+              </div>
               <div className="rounded-[18px] border border-[#CBE9D3] divide-y divide-[#CBE9D3] text-xs">
-                <div className="p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                  <div className="min-w-0">
-                    <div className="font-semibold text-[#272838]">General Umpire Scoring Console</div>
-                    <div className="font-mono-num text-[11px] text-[#565A70] truncate">
-                      {`${shareOrigin}${activeTournamentPathBase}/umpire`}
-                    </div>
+                {umpires.length === 0 ? (
+                  <div className="p-3 text-[#565A70]">
+                    No umpires registered yet. Add umpires in Match Control to generate their unique
+                    personal links.
                   </div>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      handleCopyUrl('umpire-general', `${shareOrigin}${activeTournamentPathBase}/umpire`)
-                    }
-                    className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full border border-[#CBE9D3] px-3.5 font-semibold text-[#272838] hover:bg-[#E4FFE6] cursor-pointer"
-                  >
-                    {copiedLinkKey === 'umpire-general' ? (
-                      <>
-                        <Check className="h-3.5 w-3.5 text-[#127475]" />
-                        Copied
-                      </>
-                    ) : (
-                      <>
-                        <Copy className="h-3.5 w-3.5" />
-                        Copy
-                      </>
-                    )}
-                  </button>
-                </div>
+                ) : (
+                  umpires.map((u) => {
+                    const personalUrl = buildUmpirePersonalUrl({
+                      origin: shareOrigin,
+                      basePath: activeTournamentPathBase,
+                      umpireId: u.id,
+                    });
 
-                {umpires.map((u) => {
-                  const personalUrl = `${shareOrigin}${activeTournamentPathBase}/umpire?umpire=${u.id}`;
-                  return (
-                    <div
-                      key={u.id}
-                      className="p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2"
-                    >
-                      <div className="min-w-0">
-                        <div className="font-semibold text-[#272838]">
-                          {u.display_name}{' '}
-                          {u.is_head_umpire && (
-                            <span className="text-[#127475]">(Head Umpire)</span>
-                          )}
-                        </div>
-                        <div className="font-mono-num text-[11px] text-[#565A70] truncate">
-                          {personalUrl}
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => handleCopyUrl(`umpire-${u.id}`, personalUrl)}
-                        className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full border border-[#CBE9D3] px-3.5 font-semibold text-[#272838] hover:bg-[#E4FFE6] cursor-pointer"
+                    return (
+                      <div
+                        key={u.id}
+                        className="p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2"
                       >
-                        {copiedLinkKey === `umpire-${u.id}` ? (
-                          <>
-                            <Check className="h-3.5 w-3.5 text-[#127475]" />
-                            Copied
-                          </>
-                        ) : (
-                          <>
-                            <Copy className="h-3.5 w-3.5" />
-                            Copy
-                          </>
-                        )}
-                      </button>
-                    </div>
-                  );
-                })}
+                        <div className="min-w-0">
+                          <div className="font-semibold text-[#272838]">
+                            {u.display_name}{' '}
+                            {u.is_head_umpire && (
+                              <span className="text-[#127475]">(Head Umpire)</span>
+                            )}
+                          </div>
+                          <div className="font-mono-num text-[11px] text-[#565A70] truncate">
+                            {personalUrl}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => handleCopyUrl(`umpire-${u.id}`, personalUrl)}
+                          className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full border border-[#CBE9D3] px-3.5 font-semibold text-[#272838] hover:bg-[#E4FFE6] cursor-pointer"
+                        >
+                          {copiedLinkKey === `umpire-${u.id}` ? (
+                            <>
+                              <Check className="h-3.5 w-3.5 text-[#127475]" />
+                              Copied
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="h-3.5 w-3.5" />
+                              Copy
+                            </>
+                          )}
+                        </button>
+                      </div>
+                    );
+                  })
+                )}
               </div>
             </div>
 
