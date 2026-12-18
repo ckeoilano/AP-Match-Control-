@@ -21,6 +21,10 @@ import { useTournament } from '../contexts/TournamentContext';
 import { getCourtMatchQueue } from '../lib/courtQueue';
 import { navigate, tournamentBasePath } from '../lib/routing';
 import {
+  loadUmpireSessionBackup,
+  saveUmpireSessionBackup,
+} from '../lib/liveSyncBackup';
+import {
   cascadeCourtEstimates,
   evaluateBestOf5SeriesMatches,
   type BestOf5SeriesEvaluation,
@@ -72,6 +76,7 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
     publishUmpirePatch,
     publishMatchUmpirePatch,
     enqueueOrSendScoreEvent,
+    syncWithBackup,
     flushOfflineQueue,
   } = useTournament();
 
@@ -184,9 +189,11 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
     }
   }, [activeUmpire?.id, flushOfflineQueue]);
 
-  // Auto-open the match currently assigned to this umpire if it is Called or In Progress
+  const sessionRestoredRef = useRef<boolean>(false);
+
+  // Restore saved local session or auto-open the match currently assigned to this umpire
   useEffect(() => {
-    if (!activeUmpire || manualCourtBrowseRef.current) return;
+    if (!activeTournament || !activeUmpire || manualCourtBrowseRef.current) return;
     if (activeMatchId || selectedCourtId) return;
 
     const assignedActive =
@@ -197,15 +204,48 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
         (m) => m.active_umpire?.id === activeUmpire.id && m.status === 'Called'
       );
 
-    if (!assignedActive) return;
+    if (assignedActive) {
+      const courtId =
+        assignedActive.court_id || assignedActive.schedule_item?.court_id || '';
+      if (courtId) setSelectedCourtId(courtId);
+      setActiveMatchId(assignedActive.id);
+      const latestGame = assignedActive.games[assignedActive.games.length - 1];
+      setActiveGameNumber(latestGame?.game_number ?? 1);
+      sessionRestoredRef.current = true;
+      return;
+    }
 
-    const courtId =
-      assignedActive.court_id || assignedActive.schedule_item?.court_id || '';
-    if (courtId) setSelectedCourtId(courtId);
-    setActiveMatchId(assignedActive.id);
-    const latestGame = assignedActive.games[assignedActive.games.length - 1];
-    setActiveGameNumber(latestGame?.game_number ?? 1);
-  }, [activeUmpire, matches, activeMatchId, selectedCourtId]);
+    if (!sessionRestoredRef.current) {
+      const savedSession = loadUmpireSessionBackup(activeTournament.id, activeUmpire.id);
+      sessionRestoredRef.current = true;
+      if (savedSession?.matchId) {
+        const savedMatch = matches.find((m) => m.id === savedSession.matchId);
+        if (
+          savedMatch &&
+          !['Completed', 'Cancelled', 'Forfeited'].includes(savedMatch.status) &&
+          (!savedMatch.active_umpire || savedMatch.active_umpire.id === activeUmpire.id)
+        ) {
+          const cid =
+            savedMatch.court_id ||
+            savedMatch.schedule_item?.court_id ||
+            savedSession.courtId ||
+            '';
+          if (cid) setSelectedCourtId(cid);
+          setActiveMatchId(savedMatch.id);
+          setActiveGameNumber(
+            savedSession.gameNumber ||
+              savedMatch.games[savedMatch.games.length - 1]?.game_number ||
+              1
+          );
+          setSidesSwapped(Boolean(savedSession.sidesSwapped));
+          if (savedSession.seqCounter > seqRef.current) {
+            seqRef.current = savedSession.seqCounter;
+            setSeqCounter(savedSession.seqCounter);
+          }
+        }
+      }
+    }
+  }, [activeTournament, activeUmpire, matches, activeMatchId, selectedCourtId]);
 
   const activeMatch = useMemo(() => {
     if (activeMatchId) return matches.find((m) => m.id === activeMatchId) ?? null;
@@ -218,6 +258,38 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
       ) ?? null
     );
   }, [matches, activeMatchId, selectedCourtId]);
+
+  // Keep selectedCourtId aligned if Match Control moves the active match to another court
+  useEffect(() => {
+    if (!activeMatch) return;
+    const authoritativeCourtId =
+      activeMatch.court_id || activeMatch.schedule_item?.court_id || '';
+    if (authoritativeCourtId && authoritativeCourtId !== selectedCourtId) {
+      setSelectedCourtId(authoritativeCourtId);
+    }
+  }, [activeMatch, selectedCourtId]);
+
+  // Persist local umpire session backup whenever active match/game state updates
+  useEffect(() => {
+    if (!activeTournament || !activeUmpire) return;
+    if (!activeMatchId) return;
+    saveUmpireSessionBackup(activeTournament.id, activeUmpire.id, {
+      courtId: selectedCourtId,
+      matchId: activeMatchId,
+      gameNumber: activeGameNumber,
+      sidesSwapped,
+      seqCounter,
+      updatedAt: new Date().toISOString(),
+    });
+  }, [
+    activeTournament,
+    activeUmpire,
+    activeMatchId,
+    selectedCourtId,
+    activeGameNumber,
+    sidesSwapped,
+    seqCounter,
+  ]);
 
   const currentGame = useMemo(() => {
     if (!activeMatch) return null;
@@ -385,24 +457,16 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
   }, [hasTimerNeed]);
 
   const handleUmpireStatusChange = async (newStatus: UmpireStatus) => {
-    if (!activeUmpire) return;
+    if (!activeUmpire || !activeTournament) return;
     publishUmpirePatch({ umpireId: activeUmpire.id, status: newStatus });
-    const { data, error } = await supabase
-      .from('umpires')
-      .update({ status: newStatus })
-      .eq('id', activeUmpire.id)
-      .select('id, status')
-      .maybeSingle();
-    if (error) {
-      setStatusFeedback(`Sync error updating status: ${error.message}`);
-      await refreshActiveTournament();
-      return;
-    }
-    if (!data) {
-      setStatusFeedback(
-        'Database permission prevented updating status. Re-run the latest Supabase schema SQL.'
-      );
-      await refreshActiveTournament();
+    const res = await syncWithBackup({
+      kind: 'umpire_patch',
+      tournamentId: activeTournament.id,
+      umpireId: activeUmpire.id,
+      status: newStatus,
+    });
+    if (!res.ok) {
+      setStatusFeedback(`Status saved to local backup (${res.error ?? 'retrying sync'}).`);
       return;
     }
     await refreshActiveTournament();
@@ -410,30 +474,26 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
 
   const handleSaveOwnName = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!activeUmpire) return;
+    if (!activeUmpire || !activeTournament) return;
     const trimmed = ownNameDraft.trim();
     if (!trimmed) return;
     setSavingOwnName(true);
     try {
-      const { data, error } = await supabase
-        .from('umpires')
-        .update({ display_name: trimmed })
-        .eq('id', activeUmpire.id)
-        .select('id, display_name')
-        .maybeSingle();
-      if (error) {
-        setStatusFeedback(`Unable to update umpire name: ${error.message}`);
-        return;
-      }
-      if (!data) {
+      publishUmpirePatch({ umpireId: activeUmpire.id, displayName: trimmed });
+      const res = await syncWithBackup({
+        kind: 'umpire_patch',
+        tournamentId: activeTournament.id,
+        umpireId: activeUmpire.id,
+        displayName: trimmed,
+      });
+      setEditingOwnName(false);
+      if (!res.ok) {
         setStatusFeedback(
-          'Could not save name change due to database permissions. Re-run schema.sql in Supabase to enable public umpire profile updates.'
+          `Name updated locally and queued for backup sync (${res.error ?? 'retrying'}).`
         );
         return;
       }
-      publishUmpirePatch({ umpireId: activeUmpire.id, displayName: data.display_name || trimmed });
-      setEditingOwnName(false);
-      setStatusFeedback(`Name updated to "${data.display_name || trimmed}".`);
+      setStatusFeedback(`Name updated to "${trimmed}".`);
       await refreshActiveTournament();
     } finally {
       setSavingOwnName(false);
@@ -445,20 +505,24 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
     setAcceptingCallMatchId(match.id);
     setStatusFeedback(null);
     try {
-      // Prevent two available umpires from double-claiming the same court call
-      const { data: existingRows } = await supabase
-        .from('match_umpires')
-        .select('id, umpire_id')
-        .eq('match_id', match.id)
-        .is('released_at', null);
+      // Prevent two available umpires from double-claiming the same court call when online
+      try {
+        const { data: existingRows } = await supabase
+          .from('match_umpires')
+          .select('id, umpire_id')
+          .eq('match_id', match.id)
+          .is('released_at', null);
 
-      const claimedByOther = (existingRows ?? []).find(
-        (r: { umpire_id?: string | null }) => r.umpire_id && r.umpire_id !== activeUmpire.id
-      );
-      if (claimedByOther) {
-        setStatusFeedback('This court call was already accepted by another umpire.');
-        await refreshActiveTournament();
-        return;
+        const claimedByOther = (existingRows ?? []).find(
+          (r: { umpire_id?: string | null }) => r.umpire_id && r.umpire_id !== activeUmpire.id
+        );
+        if (claimedByOther) {
+          setStatusFeedback('This court call was already accepted by another umpire.');
+          await refreshActiveTournament();
+          return;
+        }
+      } catch {
+        // Offline / unreachable: proceed with local backup + outbox
       }
 
       const effectiveCourtId =
@@ -469,39 +533,6 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
         '';
       const nowIso = new Date().toISOString();
 
-      // Release any previous un-released match assignments for this umpire so they are only on one court
-      await supabase
-        .from('match_umpires')
-        .update({ released_at: nowIso })
-        .eq('umpire_id', activeUmpire.id)
-        .neq('match_id', match.id)
-        .is('released_at', null);
-
-      const alreadyMe = (existingRows ?? []).some(
-        (r: { umpire_id?: string | null }) => r.umpire_id === activeUmpire.id
-      );
-      if (!alreadyMe) {
-        const muPayload = {
-          tournament_id: activeTournament.id,
-          match_id: match.id,
-          umpire_id: activeUmpire.id,
-          court_id: effectiveCourtId,
-          assigned_at: nowIso,
-        };
-        const { error: muErr } = await supabase.from('match_umpires').insert(muPayload);
-        if (muErr && muErr.code === '42703') {
-          await supabase.from('match_umpires').insert({
-            match_id: match.id,
-            umpire_id: activeUmpire.id,
-            court_id: effectiveCourtId,
-            assigned_at: nowIso,
-          });
-        } else if (muErr) {
-          setStatusFeedback(`Unable to accept court call: ${muErr.message}`);
-          return;
-        }
-      }
-
       publishMatchUmpirePatch({
         tournamentId: activeTournament.id,
         matchId: match.id,
@@ -511,7 +542,6 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
         at: nowIso,
       });
       publishUmpirePatch({ umpireId: activeUmpire.id, status: 'Assigned' });
-      await supabase.from('umpires').update({ status: 'Assigned' }).eq('id', activeUmpire.id);
 
       manualCourtBrowseRef.current = false;
       if (effectiveCourtId) setSelectedCourtId(effectiveCourtId);
@@ -520,66 +550,29 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
       setActiveGameNumber(latestGameNum);
       setSidesSwapped(false);
       setCourtChangeAlertVisible(false);
-      setStatusFeedback(
-        `Accepted Match #${match.match_number}. Tap Start Match when players are ready on court.`
-      );
-      await refreshActiveTournament();
+
+      const res = await syncWithBackup({
+        kind: 'match_umpire_assign',
+        tournamentId: activeTournament.id,
+        matchId: match.id,
+        umpireId: activeUmpire.id,
+        courtId: effectiveCourtId,
+        assignedAt: nowIso,
+      });
+
+      if (!res.ok) {
+        setStatusFeedback(
+          `Accepted Match #${match.match_number} (saved to backup, retrying cloud sync).`
+        );
+      } else {
+        setStatusFeedback(
+          `Accepted Match #${match.match_number}. Tap Start Match when players are ready on court.`
+        );
+        await refreshActiveTournament();
+      }
     } finally {
       setAcceptingCallMatchId(null);
     }
-  };
-
-  const persistMatchGameRow = async (params: {
-    tournamentId: string;
-    matchId: string;
-    gameNumber: number;
-    scoreA: number;
-    scoreB: number;
-    servingSide: 'A' | 'B';
-    serverNumber: 1 | 2;
-    isFinal: boolean;
-  }) => {
-    const basePayload = {
-      match_id: params.matchId,
-      game_number: params.gameNumber,
-      score_a: params.scoreA,
-      score_b: params.scoreB,
-      serving_side: params.servingSide,
-      server_number: params.serverNumber,
-      is_final: params.isFinal,
-    };
-
-    const { data: existingRows, error: lookupErr } = await supabase
-      .from('match_games')
-      .select('id')
-      .eq('match_id', params.matchId)
-      .eq('game_number', params.gameNumber)
-      .order('created_at', { ascending: true })
-      .limit(1);
-
-    if (lookupErr) return lookupErr;
-
-    const existingId = Array.isArray(existingRows)
-      ? (existingRows[0] as { id?: string } | undefined)?.id
-      : undefined;
-
-    if (existingId) {
-      const { error } = await supabase
-        .from('match_games')
-        .update(basePayload)
-        .eq('id', existingId);
-      return error;
-    }
-
-    const { error: insertErr } = await supabase.from('match_games').insert({
-      ...basePayload,
-      tournament_id: params.tournamentId,
-    });
-    if (insertErr && insertErr.code === '42703') {
-      const { error: retryErr } = await supabase.from('match_games').insert(basePayload);
-      return retryErr;
-    }
-    return insertErr;
   };
 
   const handleEnterCourt = async (courtId: string, queuedMatch?: HydratedMatch) => {
@@ -588,50 +581,38 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
     setSelectedCourtId(courtId);
     setStatusFeedback(null);
 
-    if (activeUmpire) {
-      publishUmpirePatch({ umpireId: activeUmpire.id, status: 'Assigned' });
-      await supabase.from('umpires').update({ status: 'Assigned' }).eq('id', activeUmpire.id);
-    }
-
     if (queuedMatch) {
+      try {
+        const { data: existingRows } = await supabase
+          .from('match_umpires')
+          .select('id, umpire_id')
+          .eq('match_id', queuedMatch.id)
+          .is('released_at', null);
+
+        const claimedByOther =
+          activeUmpire &&
+          (existingRows ?? []).find(
+            (r: { umpire_id?: string | null }) => r.umpire_id && r.umpire_id !== activeUmpire.id
+          );
+        if (claimedByOther) {
+          setStatusFeedback('This court already has an active umpire assigned.');
+          await refreshActiveTournament();
+          return;
+        }
+      } catch {
+        // Offline fallback allowed
+      }
+
       setActiveMatchId(queuedMatch.id);
       const latestGameNum =
         queuedMatch.games[queuedMatch.games.length - 1]?.game_number ?? 1;
       setActiveGameNumber(latestGameNum);
+      setSidesSwapped(false);
+      setCourtChangeAlertVisible(false);
       const calledAt = new Date().toISOString();
 
+      let syncHadWarning = false;
       if (activeUmpire) {
-        await supabase
-          .from('match_umpires')
-          .update({ released_at: calledAt })
-          .eq('umpire_id', activeUmpire.id)
-          .neq('match_id', queuedMatch.id)
-          .is('released_at', null);
-
-        const alreadyAssigned = matchUmpires.some(
-          (mu) =>
-            mu.match_id === queuedMatch.id &&
-            mu.umpire_id === activeUmpire.id &&
-            !mu.released_at
-        );
-        if (!alreadyAssigned) {
-          const muPayload = {
-            tournament_id: activeTournament.id,
-            match_id: queuedMatch.id,
-            umpire_id: activeUmpire.id,
-            court_id: courtId,
-            assigned_at: calledAt,
-          };
-          const { error: muErr } = await supabase.from('match_umpires').insert(muPayload);
-          if (muErr && muErr.code === '42703') {
-            await supabase.from('match_umpires').insert({
-              match_id: queuedMatch.id,
-              umpire_id: activeUmpire.id,
-              court_id: courtId,
-              assigned_at: calledAt,
-            });
-          }
-        }
         publishMatchUmpirePatch({
           tournamentId: activeTournament.id,
           matchId: queuedMatch.id,
@@ -640,33 +621,64 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
           action: 'assign',
           at: calledAt,
         });
+        publishUmpirePatch({ umpireId: activeUmpire.id, status: 'Assigned' });
+        const muRes = await syncWithBackup({
+          kind: 'match_umpire_assign',
+          tournamentId: activeTournament.id,
+          matchId: queuedMatch.id,
+          umpireId: activeUmpire.id,
+          courtId,
+          assignedAt: calledAt,
+        });
+        if (!muRes.ok) syncHadWarning = true;
       }
-      setSidesSwapped(false);
-      setCourtChangeAlertVisible(false);
 
       if (queuedMatch.court_id !== courtId) {
-        const { error: matchErr } = await supabase
-          .from('matches')
-          .update({ court_id: courtId })
-          .eq('id', queuedMatch.id);
-        if (matchErr) {
-          setStatusFeedback(`Sync error loading court: ${matchErr.message}`);
-          await refreshActiveTournament();
-          return;
-        }
+        publishLiveScorePatch({
+          matchId: queuedMatch.id,
+          gameNumber: latestGameNum,
+          scoreA: queuedMatch.games[queuedMatch.games.length - 1]?.score_a ?? 0,
+          scoreB: queuedMatch.games[queuedMatch.games.length - 1]?.score_b ?? 0,
+          servingSide: queuedMatch.games[queuedMatch.games.length - 1]?.serving_side ?? 'A',
+          serverNumber: queuedMatch.games[queuedMatch.games.length - 1]?.server_number ?? 2,
+          courtId,
+        });
+        const mRes = await syncWithBackup({
+          kind: 'match_patch',
+          tournamentId: activeTournament.id,
+          matchId: queuedMatch.id,
+          patch: { court_id: courtId },
+        });
+        if (!mRes.ok) syncHadWarning = true;
       }
 
       setStatusFeedback(
-        queuedMatch.status === 'In Progress'
-          ? `Resumed live Match #${queuedMatch.match_number}. Score taps sync directly to the live board.`
-          : `Loaded Match #${queuedMatch.match_number} on court. Tap Start Match when players are ready.`
+        syncHadWarning
+          ? `Loaded Match #${queuedMatch.match_number} (saved to backup, retrying cloud sync).`
+          : queuedMatch.status === 'In Progress'
+            ? `Resumed live Match #${queuedMatch.match_number}. Score taps sync directly to the live board.`
+            : `Loaded Match #${queuedMatch.match_number} on court. Tap Start Match when players are ready.`
       );
+      if (!syncHadWarning) {
+        await refreshActiveTournament();
+      }
+      return;
+    }
+
+    if (activeUmpire) {
+      publishUmpirePatch({ umpireId: activeUmpire.id, status: 'Assigned' });
+      await syncWithBackup({
+        kind: 'umpire_patch',
+        tournamentId: activeTournament.id,
+        umpireId: activeUmpire.id,
+        status: 'Assigned',
+      });
     }
     await refreshActiveTournament();
   };
 
   const handleStartMatch = async () => {
-    if (!activeMatch) return;
+    if (!activeMatch || !activeTournament) return;
     await writeQueueRef.current;
     const effectiveCourtId =
       selectedCourtId || activeMatch.court_id || activeMatch.schedule_item?.court_id || '';
@@ -687,21 +699,45 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
       actualStartAt: startIso,
     });
 
-    const { error: matchErr } = await supabase
-      .from('matches')
-      .update({
+    if (activeUmpire && (!activeMatch.active_umpire || activeMatch.active_umpire.id !== activeUmpire.id)) {
+      const assignIso = new Date().toISOString();
+      publishMatchUmpirePatch({
+        tournamentId: activeTournament.id,
+        matchId: activeMatch.id,
+        umpireId: activeUmpire.id,
+        courtId: effectiveCourtId,
+        action: 'assign',
+        at: assignIso,
+      });
+      publishUmpirePatch({ umpireId: activeUmpire.id, status: 'Assigned' });
+      await syncWithBackup({
+        kind: 'match_umpire_assign',
+        tournamentId: activeTournament.id,
+        matchId: activeMatch.id,
+        umpireId: activeUmpire.id,
+        courtId: effectiveCourtId,
+        assignedAt: assignIso,
+      });
+    }
+
+    const matchRes = await syncWithBackup({
+      kind: 'match_patch',
+      tournamentId: activeTournament.id,
+      matchId: activeMatch.id,
+      patch: {
         status: 'In Progress',
         ...(effectiveCourtId ? { court_id: effectiveCourtId } : {}),
         actual_start_at: startIso,
-      })
-      .eq('id', activeMatch.id);
+      },
+    });
 
-    if (matchErr) {
-      setStatusFeedback(`Sync error starting match: ${matchErr.message}`);
+    if (!matchRes.ok) {
+      setStatusFeedback(`Match started locally & backed up (retrying sync: ${matchRes.error}).`);
     }
 
     if (activeMatch.games.length === 0) {
-      const gameErr = await persistMatchGameRow({
+      const gameRes = await syncWithBackup({
+        kind: 'match_game_upsert',
         tournamentId: activeMatch.tournament_id,
         matchId: activeMatch.id,
         gameNumber: 1,
@@ -711,12 +747,14 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
         serverNumber: 2,
         isFinal: false,
       });
-      if (gameErr) {
-        setStatusFeedback(`Sync error initializing game score: ${gameErr.message}`);
+      if (!gameRes.ok) {
+        setStatusFeedback(`Game initialized locally & backed up (retrying sync: ${gameRes.error}).`);
       }
       setActiveGameNumber(1);
     }
-    await refreshActiveTournament();
+    if (matchRes.ok) {
+      await refreshActiveTournament();
+    }
   };
 
   const handleNextGame = async () => {
@@ -745,7 +783,8 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
         serverNumber: currentGame.server_number,
         isFinal: true,
       });
-      const finalizeErr = await persistMatchGameRow({
+      const finalizeRes = await syncWithBackup({
+        kind: 'match_game_upsert',
         tournamentId: activeMatch.tournament_id,
         matchId: activeMatch.id,
         gameNumber: currentGame.game_number,
@@ -755,8 +794,8 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
         serverNumber: currentGame.server_number,
         isFinal: true,
       });
-      if (finalizeErr) {
-        setStatusFeedback(`Sync error finalizing game ${currentGame.game_number}: ${finalizeErr.message}`);
+      if (!finalizeRes.ok) {
+        setStatusFeedback(`Game ${currentGame.game_number} saved to backup (retrying sync).`);
       }
     }
 
@@ -773,7 +812,8 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
         serverNumber: 2,
         isFinal: false,
       });
-      const nextErr = await persistMatchGameRow({
+      const nextRes = await syncWithBackup({
+        kind: 'match_game_upsert',
         tournamentId: activeMatch.tournament_id,
         matchId: activeMatch.id,
         gameNumber: nextNum,
@@ -783,8 +823,8 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
         serverNumber: 2,
         isFinal: false,
       });
-      if (nextErr) {
-        setStatusFeedback(`Sync error creating game ${nextNum}: ${nextErr.message}`);
+      if (!nextRes.ok) {
+        setStatusFeedback(`Game ${nextNum} started in backup (retrying sync).`);
       }
     }
     setActiveGameNumber(nextNum);
@@ -880,21 +920,50 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
         if (resetEpochRef.current !== tapEpoch) return;
         let hadError = false;
         if (shouldPromoteToLive) {
-          const { error: startErr } = await supabase
-            .from('matches')
-            .update({
+          const startRes = await syncWithBackup({
+            kind: 'match_patch',
+            tournamentId,
+            matchId,
+            patch: {
               status: 'In Progress',
               ...(effectiveCourtId ? { court_id: effectiveCourtId } : {}),
               actual_start_at: startIso,
-            })
-            .eq('id', matchId);
-          if (startErr) {
+            },
+          });
+          if (!startRes.ok) {
             hadError = true;
-            setStatusFeedback(`Match status sync error: ${startErr.message}`);
+            setStatusFeedback(
+              `Score saved to local backup (${startRes.error ?? 'retrying connection'}).`
+            );
           }
         }
 
-        const gameErr = await persistMatchGameRow({
+        if (
+          umpireId &&
+          (!activeMatch.active_umpire || activeMatch.active_umpire.id !== umpireId)
+        ) {
+          const assignIso = new Date().toISOString();
+          publishMatchUmpirePatch({
+            tournamentId,
+            matchId,
+            umpireId,
+            courtId: effectiveCourtId,
+            action: 'assign',
+            at: assignIso,
+          });
+          publishUmpirePatch({ umpireId, status: 'Assigned' });
+          await syncWithBackup({
+            kind: 'match_umpire_assign',
+            tournamentId,
+            matchId,
+            umpireId,
+            courtId: effectiveCourtId ?? '',
+            assignedAt: assignIso,
+          });
+        }
+
+        const gameRes = await syncWithBackup({
+          kind: 'match_game_upsert',
           tournamentId,
           matchId,
           gameNumber: gNum,
@@ -905,12 +974,17 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
           isFinal: false,
         });
 
-        if (gameErr) {
+        if (!gameRes.ok) {
           hadError = true;
-          setStatusFeedback(`Score sync error: ${gameErr.message}`);
+          setStatusFeedback(
+            `Score saved to local backup (${gameRes.error ?? 'auto-retrying'}).`
+          );
         } else if (!hadError) {
           setStatusFeedback((prevMsg) =>
-            prevMsg && prevMsg.toLowerCase().includes('sync') ? null : prevMsg
+            prevMsg &&
+            (prevMsg.toLowerCase().includes('sync') || prevMsg.toLowerCase().includes('backup'))
+              ? null
+              : prevMsg
           );
         }
 
@@ -929,7 +1003,7 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
       })
       .catch((err) => {
         setStatusFeedback(
-          `Score sync interrupted: ${err instanceof Error ? err.message : 'Network error'}`
+          `Score backed up locally: ${err instanceof Error ? err.message : 'Network error'}`
         );
       })
       .finally(() => {
@@ -1040,7 +1114,8 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
         matchStatus: nextStatus,
       });
 
-      const gameErr = await persistMatchGameRow({
+      const gameRes = await syncWithBackup({
+        kind: 'match_game_upsert',
         tournamentId: activeMatch.tournament_id,
         matchId: activeMatch.id,
         gameNumber: activeGNum,
@@ -1050,28 +1125,27 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
         serverNumber: finalServNum,
         isFinal: true,
       });
-      if (gameErr) {
-        setStatusFeedback(`Unable to finalize game score: ${gameErr.message}`);
-        return;
-      }
 
-      const { error: matchUpdateErr } = await supabase
-        .from('matches')
-        .update({
+      const matchUpdateRes = await syncWithBackup({
+        kind: 'match_patch',
+        tournamentId: activeMatch.tournament_id,
+        matchId: activeMatch.id,
+        patch: {
           status: nextStatus,
           winner_entry_id: winnerEntryId ?? null,
           actual_end_at: actualEnd,
-        })
-        .eq('id', activeMatch.id);
+        },
+      });
 
-      if (matchUpdateErr) {
-        setStatusFeedback(`Unable to save match result: ${matchUpdateErr.message}`);
-        return;
+      if (!gameRes.ok || !matchUpdateRes.ok) {
+        setStatusFeedback(
+          `Match result saved to local backup (${gameRes.error ?? matchUpdateRes.error ?? 'auto-retrying sync'}).`
+        );
       }
 
       const effectiveCourtId =
         selectedCourtId || activeMatch.court_id || activeMatch.schedule_item?.court_id || '';
-      if (effectiveCourtId && scheduleItems.length > 0) {
+      if (effectiveCourtId && scheduleItems.length > 0 && matchUpdateRes.ok) {
         const updatedItems = cascadeCourtEstimates(
           effectiveCourtId,
           actualEnd,
@@ -1092,23 +1166,29 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
       let clearedMatchNumbers: number[] = [];
       let seriesWinsA = 0;
       let seriesWinsB = 0;
-      try {
-        const cleanup = await clearUnneededBestOf5ScheduleMatches(activeMatch.event_id);
-        clearedMatchNumbers = cleanup.clearedMatchNumbers;
-        seriesWinsA = cleanup.winsA;
-        seriesWinsB = cleanup.winsB;
-      } catch {
-        // non-blocking cleanup
+      if (matchUpdateRes.ok) {
+        try {
+          const cleanup = await clearUnneededBestOf5ScheduleMatches(activeMatch.event_id);
+          clearedMatchNumbers = cleanup.clearedMatchNumbers;
+          seriesWinsA = cleanup.winsA;
+          seriesWinsB = cleanup.winsB;
+        } catch {
+          // non-blocking cleanup
+        }
       }
 
-      if (clearedMatchNumbers.length > 0) {
+      if (!gameRes.ok || !matchUpdateRes.ok) {
+        // feedback already set above
+      } else if (clearedMatchNumbers.length > 0) {
         setStatusFeedback(
           `Series clinched (${seriesWinsA}–${seriesWinsB})! Cleared unneeded scheduled match${clearedMatchNumbers.length > 1 ? 'es' : ''} #${clearedMatchNumbers.join(', #')} from the court schedule.`
         );
       } else {
         setStatusFeedback('Match completed and saved.');
       }
-      await refreshActiveTournament();
+      if (matchUpdateRes.ok) {
+        await refreshActiveTournament();
+      }
 
       if (nextStatus === 'Completed' && effectiveCourtId) {
         const clearedSet = new Set(clearedMatchNumbers);
@@ -1135,24 +1215,21 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
     }
   };
 
-  const handleReleaseCourt = async () => {
-    if (!activeMatch) return;
+  const handleReleaseCourt = async (options?: { skipNextPrompt?: boolean }) => {
+    if (!activeMatch || !activeTournament) return;
     await writeQueueRef.current;
     const nowIso = new Date().toISOString();
     const releasedCourtId =
       selectedCourtId || activeMatch.court_id || activeMatch.schedule_item?.court_id || '';
 
-    await supabase
-      .from('matches')
-      .update({ court_released_at: nowIso })
-      .eq('id', activeMatch.id);
+    await syncWithBackup({
+      kind: 'match_patch',
+      tournamentId: activeTournament.id,
+      matchId: activeMatch.id,
+      patch: { court_released_at: nowIso },
+    });
 
-    if (activeUmpire && activeTournament) {
-      await supabase
-        .from('match_umpires')
-        .update({ released_at: nowIso })
-        .eq('match_id', activeMatch.id)
-        .eq('umpire_id', activeUmpire.id);
+    if (activeUmpire) {
       publishMatchUmpirePatch({
         tournamentId: activeTournament.id,
         matchId: activeMatch.id,
@@ -1161,7 +1238,15 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
         at: nowIso,
       });
       publishUmpirePatch({ umpireId: activeUmpire.id, status: 'Available' });
-      await supabase.from('umpires').update({ status: 'Available' }).eq('id', activeUmpire.id);
+      await syncWithBackup({
+        kind: 'match_umpire_release',
+        tournamentId: activeTournament.id,
+        matchId: activeMatch.id,
+        umpireId: activeUmpire.id,
+        releasedAt: nowIso,
+        setUmpireAvailable: true,
+      });
+      saveUmpireSessionBackup(activeTournament.id, activeUmpire.id, null);
     }
 
     const finishedId = activeMatch.id;
@@ -1173,7 +1258,7 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
     setStatusFeedback('Court released. Tournament Handler notified for next match call.');
     await refreshActiveTournament();
 
-    if (releasedCourtId) {
+    if (!options?.skipNextPrompt && releasedCourtId) {
       const remaining = matches.filter((m) => m.id !== finishedId);
       const nextQueue = getCourtMatchQueue(releasedCourtId, remaining);
       const nextUp = nextQueue.queuedMatches[0] ?? null;
@@ -1414,22 +1499,22 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
                 className="inline-flex items-center gap-2 rounded-full bg-amber-400 px-4 py-2 text-[#272838] cursor-pointer"
               >
                 <WifiOff className="h-4 w-4" />
-                <span>{offlineQueueCount} Queued — Retry Sync</span>
+                <span>{offlineQueueCount} Saved to Backup — Sync Now</span>
               </button>
             ) : !isSupabaseConfigured ? (
               <span className="inline-flex items-center gap-1.5 text-amber-300">
                 <WifiOff className="h-4 w-4" />
-                <span>Local Mode (No Cloud Sync)</span>
+                <span>Local Backup Mode</span>
               </span>
             ) : realtimeConnected ? (
               <span className="inline-flex items-center gap-1.5 text-[#B1E4E3]">
                 <Wifi className="h-4 w-4 text-[#E4FF1A]" />
-                <span>Live Sync Active</span>
+                <span>Live Sync + Backup Ready</span>
               </span>
             ) : (
               <span className="inline-flex items-center gap-1.5 text-[#B1E4E3]">
                 <Wifi className="h-4 w-4 text-amber-300" />
-                <span>Auto-Syncing (Cloud Poll)</span>
+                <span>Backup Sync Active</span>
               </span>
             )}
           </div>
@@ -1916,7 +2001,7 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
               </button>
               <button
                 type="button"
-                onClick={handleReleaseCourt}
+                onClick={() => handleReleaseCourt()}
                 className="inline-flex h-11 items-center gap-2 rounded-full bg-[#127475] px-5 text-xs font-semibold text-white cursor-pointer"
               >
                 <DoorOpen className="h-4 w-4" />
@@ -2044,10 +2129,9 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
               </button>
               <button
                 type="button"
-                onClick={() => {
+                onClick={async () => {
                   setNextQueuedPrompt(null);
-                  setActiveMatchId('');
-                  setSelectedCourtId('');
+                  await handleReleaseCourt({ skipNextPrompt: true });
                 }}
                 className="h-11 rounded-full border border-[#3B3C55] px-4 text-xs font-semibold text-white cursor-pointer"
               >

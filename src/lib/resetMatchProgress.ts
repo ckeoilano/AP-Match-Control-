@@ -1,4 +1,5 @@
 import { supabase } from './supabase';
+import { clearLiveSyncOutboxForMatches } from './liveSyncBackup';
 import type { HydratedMatch } from '../types/database';
 
 export const OFFLINE_SCORE_QUEUE_KEY = 'rallypoint_offline_score_queue_v1';
@@ -32,14 +33,15 @@ export function clearOfflineScoreQueueForMatches(
   tournamentId: string,
   matchIds?: string[]
 ): number {
+  const outboxRemaining = clearLiveSyncOutboxForMatches(tournamentId, matchIds);
   try {
     const raw = localStorage.getItem(OFFLINE_SCORE_QUEUE_KEY);
-    if (!raw) return 0;
+    if (!raw) return outboxRemaining;
     const queue = JSON.parse(raw) as Array<{
       payload?: { tournament_id?: string; match_id?: string };
       queuedAt?: string;
     }>;
-    if (!Array.isArray(queue) || queue.length === 0) return 0;
+    if (!Array.isArray(queue) || queue.length === 0) return outboxRemaining;
 
     const matchIdSet = matchIds ? new Set(matchIds) : null;
     const remaining = queue.filter((item) => {
@@ -56,9 +58,9 @@ export function clearOfflineScoreQueueForMatches(
     } else {
       localStorage.setItem(OFFLINE_SCORE_QUEUE_KEY, JSON.stringify(remaining));
     }
-    return remaining.length;
+    return remaining.length + outboxRemaining;
   } catch {
-    return 0;
+    return outboxRemaining;
   }
 }
 
