@@ -16,7 +16,7 @@ import {
 } from 'lucide-react';
 import { DatabaseSetupNotice } from '../components/DatabaseSetupNotice';
 import { Navbar } from '../components/Navbar';
-import { EntryPlayers, MatchupCard, resolveMatchSide } from '../components/MatchupDisplay';
+import { EntryPlayers, MatchupCard } from '../components/MatchupDisplay';
 import { useTournament } from '../contexts/TournamentContext';
 import { getCourtMatchQueue } from '../lib/courtQueue';
 import { navigate, tournamentBasePath } from '../lib/routing';
@@ -71,7 +71,6 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
     publishLiveScorePatch,
     publishUmpirePatch,
     publishMatchUmpirePatch,
-    publishCallAlert,
     enqueueOrSendScoreEvent,
     flushOfflineQueue,
   } = useTournament();
@@ -645,78 +644,23 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
       setSidesSwapped(false);
       setCourtChangeAlertVisible(false);
 
-      if (queuedMatch.status === 'In Progress') {
-        if (queuedMatch.court_id !== courtId) {
-          await supabase
-            .from('matches')
-            .update({ court_id: courtId })
-            .eq('id', queuedMatch.id);
+      if (queuedMatch.court_id !== courtId) {
+        const { error: matchErr } = await supabase
+          .from('matches')
+          .update({ court_id: courtId })
+          .eq('id', queuedMatch.id);
+        if (matchErr) {
+          setStatusFeedback(`Sync error loading court: ${matchErr.message}`);
+          await refreshActiveTournament();
+          return;
         }
-        setStatusFeedback(
-          `Resumed live Match #${queuedMatch.match_number}. Score taps sync directly to the live board.`
-        );
-        await refreshActiveTournament();
-        return;
       }
 
-      const needsInitialCall =
-        queuedMatch.status === 'Upcoming' ||
-        queuedMatch.status === 'Delayed' ||
-        !queuedMatch.active_call;
-
-      if (needsInitialCall) {
-        const courtObj = courts.find((c) => c.id === courtId);
-        const courtName = courtObj?.name ?? 'Court';
-        const numMatch = courtName.match(/\d+/);
-        const courtNumberLabel = numMatch
-          ? numMatch[0].padStart(2, '0')
-          : String((courtObj?.display_order ?? 0) + 1).padStart(2, '0');
-        const sA = resolveMatchSide(queuedMatch.participantA, poolLookup, matchLookup);
-        const sB = resolveMatchSide(queuedMatch.participantB, poolLookup, matchLookup);
-        const categoryName = queuedMatch.event?.category?.name ?? '';
-        const divisionName = queuedMatch.event?.division?.name ?? '';
-        const eventLabel =
-          [categoryName, divisionName].filter(Boolean).join(' · ') ||
-          queuedMatch.event?.label ||
-          'Tournament Match';
-
-        publishCallAlert({
-          nonce: crypto.randomUUID(),
-          matchId: queuedMatch.id,
-          matchNumber: queuedMatch.match_number,
-          courtId,
-          courtName,
-          courtNumberLabel,
-          categoryName: categoryName || eventLabel,
-          divisionName: divisionName || queuedMatch.stage,
-          eventLabel,
-          eventColor: queuedMatch.event?.calendar_color || '#E4FF1A',
-          sideANames: sA.names,
-          sideBNames: sB.names,
-          callNumber: 1,
-          calledAt,
-        });
-
-        await supabase.from('player_calls').insert({
-          tournament_id: activeTournament.id,
-          match_id: queuedMatch.id,
-          court_id: courtId,
-          call_number: 1,
-          called_at: calledAt,
-        });
-      }
-
-      const { error: matchErr } = await supabase
-        .from('matches')
-        .update({ court_id: courtId, status: 'Called' })
-        .eq('id', queuedMatch.id);
-      if (matchErr) {
-        setStatusFeedback(`Sync error claiming court: ${matchErr.message}`);
-      } else {
-        setStatusFeedback(
-          `Entered court and signaled Live Board for Match #${queuedMatch.match_number}.`
-        );
-      }
+      setStatusFeedback(
+        queuedMatch.status === 'In Progress'
+          ? `Resumed live Match #${queuedMatch.match_number}. Score taps sync directly to the live board.`
+          : `Loaded Match #${queuedMatch.match_number} on court. Tap Start Match when players are ready.`
+      );
     }
     await refreshActiveTournament();
   };
@@ -1683,7 +1627,7 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
                                   : 'Accept Court Call'
                                 : nextMatch.status === 'Called'
                                   ? 'Open Match Scoring'
-                                  : 'Enter Court & Call Players'
+                                  : 'Load Next Match'
                             : 'Claim Court'}
                       </button>
                     </div>
@@ -2096,7 +2040,7 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
                 }}
                 className="flex-1 h-11 rounded-full bg-[#E4FF1A] px-5 text-xs font-bold text-[#272838] cursor-pointer"
               >
-                Load &amp; Call Next Match
+                Load Next Match
               </button>
               <button
                 type="button"
