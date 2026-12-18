@@ -11,7 +11,7 @@ interface NavbarProps {
 }
 
 export const Navbar: React.FC<NavbarProps> = ({ tournament, dark: _dark = false, activeSection }) => {
-  const { isSuperAdmin, hasTournamentAccess } = useAuth();
+  const { hasTournamentAccess } = useAuth();
   const [mobileOpen, setMobileOpen] = useState(false);
 
   const base = tournament ? tournamentBasePath(tournament.slug) : '';
@@ -43,14 +43,10 @@ export const Navbar: React.FC<NavbarProps> = ({ tournament, dark: _dark = false,
   const primaryAction = tournament
     ? activeSection === 'umpire'
       ? { label: 'Live Board', href: `${base}/board` }
-      : isSuperAdmin
-        ? { label: 'Organizer Console', href: `${base}/organizer` }
-        : canHandleTournament && !isStaffView
-          ? { label: 'Handler Console', href: `${base}/handler` }
-          : { label: 'Live Board', href: `${base}/board` }
-    : isSuperAdmin
-      ? { label: 'Organizer Console', href: '/organizer' }
-      : { label: 'Browse Tournaments', href: '/#tournaments' };
+      : canHandleTournament && !isStaffView
+        ? { label: 'Handler Console', href: `${base}/handler` }
+        : { label: 'Live Board', href: `${base}/board` }
+    : { label: 'Browse Tournaments', href: '/#tournaments' };
 
   const handleLinkClick = (e: React.MouseEvent<HTMLAnchorElement>, href: string) => {
     setMobileOpen(false);

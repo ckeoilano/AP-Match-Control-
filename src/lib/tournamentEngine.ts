@@ -1023,6 +1023,100 @@ export function saveScheduleConstraintConfig(
   }
 }
 
+export interface PreschedulePin {
+  matchId: string;
+  courtId: string;
+  date: string;
+  startTime: string;
+  durationMin?: number;
+}
+
+export interface PrescheduleConfig {
+  eventOrder: string[];
+  enforceEventOrder: boolean;
+  matchOrder: string[];
+  pinnedMatches: PreschedulePin[];
+}
+
+export function getPrescheduleStorageKey(tournamentId: string): string {
+  return `arenapro_preschedule_${tournamentId}`;
+}
+
+export function readPrescheduleConfig(
+  tournamentId: string,
+  generationSettings?: Record<string, unknown> | null
+): PrescheduleConfig {
+  let stored: Partial<PrescheduleConfig> | null = null;
+  try {
+    const raw = localStorage.getItem(getPrescheduleStorageKey(tournamentId));
+    if (raw) {
+      stored = JSON.parse(raw) as Partial<PrescheduleConfig>;
+    }
+  } catch {
+    // ignore storage access issues
+  }
+
+  const rawEventOrder =
+    generationSettings && Array.isArray(generationSettings.preschedule_event_order)
+      ? generationSettings.preschedule_event_order
+      : stored?.eventOrder;
+  const eventOrder = Array.isArray(rawEventOrder)
+    ? rawEventOrder.filter((id): id is string => typeof id === 'string' && id.length > 0)
+    : [];
+
+  const enforceEventOrder =
+    generationSettings && typeof generationSettings.preschedule_enforce_event_order === 'boolean'
+      ? Boolean(generationSettings.preschedule_enforce_event_order)
+      : typeof stored?.enforceEventOrder === 'boolean'
+        ? stored.enforceEventOrder
+        : eventOrder.length > 0;
+
+  const rawMatchOrder =
+    generationSettings && Array.isArray(generationSettings.preschedule_match_order)
+      ? generationSettings.preschedule_match_order
+      : stored?.matchOrder;
+  const matchOrder = Array.isArray(rawMatchOrder)
+    ? rawMatchOrder.filter((id): id is string => typeof id === 'string' && id.length > 0)
+    : [];
+
+  const rawPins =
+    generationSettings && Array.isArray(generationSettings.preschedule_pins)
+      ? generationSettings.preschedule_pins
+      : stored?.pinnedMatches;
+  const pinnedMatches: PreschedulePin[] = Array.isArray(rawPins)
+    ? rawPins
+        .filter(
+          (p): p is PreschedulePin =>
+            Boolean(p && typeof p === 'object' && typeof (p as PreschedulePin).matchId === 'string')
+        )
+        .map((p) => ({
+          matchId: p.matchId,
+          courtId: typeof p.courtId === 'string' ? p.courtId : '',
+          date: typeof p.date === 'string' ? p.date : '',
+          startTime: typeof p.startTime === 'string' ? p.startTime : '',
+          durationMin:
+            typeof p.durationMin === 'number' && Number.isFinite(p.durationMin)
+              ? p.durationMin
+              : undefined,
+        }))
+    : [];
+
+  return {
+    eventOrder,
+    enforceEventOrder,
+    matchOrder,
+    pinnedMatches,
+  };
+}
+
+export function savePrescheduleConfig(tournamentId: string, config: PrescheduleConfig): void {
+  try {
+    localStorage.setItem(getPrescheduleStorageKey(tournamentId), JSON.stringify(config));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
 export function getConsecutiveBreakMs(minRestMs: number, transferMs: number): number {
   return Math.max(10 * 60_000, minRestMs + transferMs);
 }
@@ -1147,6 +1241,7 @@ interface ScheduleStrategyConfig {
   concurrentDivisionWindow: number | null;
   strictWindow: boolean;
   finishStartedFirst?: boolean;
+  useExactCustomMatchOrder?: boolean;
   matchSortMode: 'default' | 'most-constrained' | 'longest-first' | 'shortest-first';
   preferEmptyCourtOnMatchTie?: boolean;
 }
@@ -1156,6 +1251,7 @@ interface ScheduleEvaluationScore {
   outsideHoursCount: number;
   flaggedCount: number;
   totalFlags: number;
+  priorityStartPenalty: number;
   emptyCourts: number;
   categoryFinishSumMs: number;
   divisionFinishSumMs: number;
@@ -1185,6 +1281,9 @@ function isBetterScheduleScore(
   }
   if (candidate.totalFlags !== best.totalFlags) {
     return candidate.totalFlags < best.totalFlags;
+  }
+  if (candidate.priorityStartPenalty !== best.priorityStartPenalty) {
+    return candidate.priorityStartPenalty < best.priorityStartPenalty;
   }
   if (candidate.emptyCourts !== best.emptyCourts) {
     return candidate.emptyCourts < best.emptyCourts;
@@ -1226,6 +1325,10 @@ export function generateAutomatedSchedule(params: {
   awardingSpecificTime?: string | null;
   awardingDate?: string | null;
   awardingSlots?: AwardingSlotConfig[] | null;
+  customEventOrder?: string[] | null;
+  enforceCustomEventOrder?: boolean;
+  customMatchOrder?: string[] | null;
+  pinnedMatches?: PreschedulePin[] | null;
 }): AutoScheduleResult {
   const {
     tournament,
@@ -1240,6 +1343,10 @@ export function generateAutomatedSchedule(params: {
     awardingSpecificTime,
     awardingDate,
     awardingSlots,
+    customEventOrder,
+    enforceCustomEventOrder = false,
+    customMatchOrder,
+    pinnedMatches,
   } = params;
   const preventSimultaneous =
     preventSimultaneousParam ?? settings.prevent_simultaneous_matches ?? true;
@@ -1504,7 +1611,90 @@ export function generateAutomatedSchedule(params: {
     }
   }
 
+  const customMatchRank = new Map<string, number>();
+  (customMatchOrder ?? []).forEach((id, idx) => {
+    if (!customMatchRank.has(id)) customMatchRank.set(id, idx);
+  });
+
+  const hasCustomEventOrder = Boolean(customEventOrder && customEventOrder.length > 0);
+  const customEventOrderResolved: string[] = [];
+  if (hasCustomEventOrder) {
+    const seenEv = new Set<string>();
+    for (const evId of customEventOrder!) {
+      if (distinctEventIds.includes(evId) && !seenEv.has(evId)) {
+        seenEv.add(evId);
+        customEventOrderResolved.push(evId);
+      }
+    }
+    for (const evId of eventsSmallestFirst) {
+      if (!seenEv.has(evId)) {
+        seenEv.add(evId);
+        customEventOrderResolved.push(evId);
+      }
+    }
+  }
+
+  const customStrategies: ScheduleStrategyConfig[] = hasCustomEventOrder
+    ? [
+        ...(customMatchRank.size > 0
+          ? [
+              {
+                name: 'custom-exact-preschedule-queue',
+                eventOrder: customEventOrderResolved,
+                interleaveEvents: false,
+                concurrentDivisionWindow: null,
+                strictWindow: false,
+                finishStartedFirst: false,
+                useExactCustomMatchOrder: true,
+                matchSortMode: 'default' as const,
+              },
+            ]
+          : []),
+        {
+          name: 'custom-ordered-sequential',
+          eventOrder: customEventOrderResolved,
+          interleaveEvents: false,
+          concurrentDivisionWindow: null,
+          strictWindow: false,
+          finishStartedFirst: true,
+          matchSortMode: 'default',
+        },
+        {
+          name: 'custom-ordered-2-concurrent',
+          eventOrder: customEventOrderResolved,
+          interleaveEvents: true,
+          concurrentDivisionWindow: 2,
+          strictWindow: true,
+          finishStartedFirst: true,
+          matchSortMode: 'default',
+        },
+        {
+          name: 'custom-ordered-3-concurrent',
+          eventOrder: customEventOrderResolved,
+          interleaveEvents: true,
+          concurrentDivisionWindow: 3,
+          strictWindow: true,
+          finishStartedFirst: true,
+          matchSortMode: 'default',
+        },
+      ]
+    : customMatchRank.size > 0
+      ? [
+          {
+            name: 'custom-match-queue-only',
+            eventOrder: eventsSmallestFirst,
+            interleaveEvents: false,
+            concurrentDivisionWindow: null,
+            strictWindow: false,
+            finishStartedFirst: false,
+            useExactCustomMatchOrder: true,
+            matchSortMode: 'default',
+          },
+        ]
+      : [];
+
   const allStrategies: ScheduleStrategyConfig[] = [
+    ...customStrategies,
     {
       name: '5-div-finish-first-sequential',
       eventOrder: eventsSmallestFirst,
@@ -1599,7 +1789,11 @@ export function generateAutomatedSchedule(params: {
   ];
 
   const candidateStrategies =
-    activeMatches.length > 160 ? allStrategies.slice(0, 6) : allStrategies;
+    enforceCustomEventOrder && customStrategies.length > 0
+      ? customStrategies
+      : activeMatches.length > 160
+        ? allStrategies.slice(0, 6 + customStrategies.length)
+        : allStrategies;
 
   const turnoverMs = 5 * 60_000;
   const minRestMs = (settings.min_rest_minutes ?? 10) * 60_000;
@@ -1621,6 +1815,11 @@ export function generateAutomatedSchedule(params: {
       if (stageWeight[a.stage] !== stageWeight[b.stage]) {
         return stageWeight[a.stage] - stageWeight[b.stage];
       }
+      if (customMatchRank.size > 0) {
+        const crA = customMatchRank.get(a.id) ?? Number.MAX_SAFE_INTEGER;
+        const crB = customMatchRank.get(b.id) ?? Number.MAX_SAFE_INTEGER;
+        if (crA !== crB) return crA - crB;
+      }
       if (strategy.matchSortMode === 'most-constrained') {
         const wDiff =
           (matchConstraintWeight.get(b.id) ?? 0) - (matchConstraintWeight.get(a.id) ?? 0);
@@ -1637,6 +1836,19 @@ export function generateAutomatedSchedule(params: {
     };
 
     if (!strategy.interleaveEvents) {
+      if (strategy.useExactCustomMatchOrder && customMatchRank.size > 0) {
+        const eventRank = new Map(strategy.eventOrder.map((id, idx) => [id, idx]));
+        return [...activeMatches].sort((a, b) => {
+          const crA = customMatchRank.get(a.id) ?? Number.MAX_SAFE_INTEGER;
+          const crB = customMatchRank.get(b.id) ?? Number.MAX_SAFE_INTEGER;
+          if (crA !== crB) return crA - crB;
+          const rankA = eventRank.get(a.event_id) ?? 9999;
+          const rankB = eventRank.get(b.event_id) ?? 9999;
+          if (rankA !== rankB) return rankA - rankB;
+          return compareWithinEvent(a, b);
+        });
+      }
+
       const eventRank = new Map(strategy.eventOrder.map((id, idx) => [id, idx]));
       return [...activeMatches].sort((a, b) => {
         if (strategy.matchSortMode === 'most-constrained' && a.stage === b.stage) {
@@ -1739,6 +1951,98 @@ export function generateAutomatedSchedule(params: {
       }
     });
 
+    const matchById = new Map(orderedMatches.map((m) => [m.id, m]));
+    const activeCourtSet = new Set(activeCourts.map((c) => c.id));
+    const pinByMatchId = new Map<string, PreschedulePin>();
+    (pinnedMatches ?? []).forEach((pin) => {
+      if (pin.matchId && !pinByMatchId.has(pin.matchId)) {
+        pinByMatchId.set(pin.matchId, pin);
+      }
+    });
+
+    const startedEventIds = new Set<string>();
+    const startedCategoryIds = new Set<string>();
+    const eventFirstMatchStart = new Map<string, number>();
+
+    // Anchor pinned preschedule slots (specific court + start time) FIRST and mark locked
+    pinByMatchId.forEach((pin) => {
+      if (!unscheduledIds.has(pin.matchId)) return;
+      if (!pin.courtId || !activeCourtSet.has(pin.courtId)) return;
+      if (!pin.startTime || !/^\d{2}:\d{2}/.test(pin.startTime)) return;
+
+      const m = matchById.get(pin.matchId);
+      if (!m) return;
+
+      const pinStart = parseTimeOnDate(pin.date || startDate, pin.startTime).getTime();
+      if (!Number.isFinite(pinStart)) return;
+      const pinDurMs =
+        pin.durationMin && pin.durationMin > 0
+          ? pin.durationMin * 60_000
+          : (matchDurationMap.get(m.id) ?? 25 * 60_000);
+      const pinEnd = pinStart + pinDurMs;
+
+      unscheduledIds.delete(m.id);
+      startedEventIds.add(m.event_id);
+      startedCategoryIds.add(getCategoryId(m.event_id));
+      remainingTotalByEvent.set(
+        m.event_id,
+        Math.max(0, (remainingTotalByEvent.get(m.event_id) ?? 1) - 1)
+      );
+      if (m.stage === 'Round Robin') {
+        remainingRRByEvent.set(
+          m.event_id,
+          Math.max(0, (remainingRRByEvent.get(m.event_id) ?? 1) - 1)
+        );
+      }
+
+      const courtList = courtIntervals.get(pin.courtId) ?? [];
+      courtList.push({ start: pinStart, endWithTurnover: pinEnd + turnoverMs });
+      courtList.sort((a, b) => a.start - b.start);
+      courtIntervals.set(pin.courtId, courtList);
+      courtMatchCounts.set(pin.courtId, (courtMatchCounts.get(pin.courtId) ?? 0) + 1);
+
+      matchAssignedEnd.set(m.id, pinEnd);
+      if (seriesEvents.has(m.event_id) && m.stage === 'Gold') {
+        seriesGameEnd.set(`${m.event_id}|${m.round_number}`, pinEnd);
+      }
+      if (m.stage === 'Round Robin') {
+        eventRoundRobinMaxEnd.set(
+          m.event_id,
+          Math.max(eventRoundRobinMaxEnd.get(m.event_id) ?? 0, pinEnd)
+        );
+      }
+      const prevFirst = eventFirstMatchStart.get(m.event_id);
+      eventFirstMatchStart.set(
+        m.event_id,
+        prevFirst === undefined ? pinStart : Math.min(prevFirst, pinStart)
+      );
+      eventLastMatchEnd.set(
+        m.event_id,
+        Math.max(eventLastMatchEnd.get(m.event_id) ?? 0, pinEnd)
+      );
+
+      const pids = matchPlayerIdsMap.get(m.id) ?? [];
+      pids.forEach((pid) => {
+        const list = playerIntervals.get(pid) ?? [];
+        list.push({ start: pinStart, end: pinEnd, courtId: pin.courtId });
+        playerIntervals.set(pid, list);
+      });
+
+      items.push({
+        schedule_version_id: scheduleVersionId,
+        match_id: m.id,
+        court_id: pin.courtId,
+        planned_start_at: new Date(pinStart).toISOString(),
+        planned_end_at: new Date(pinEnd).toISOString(),
+        estimated_start_at: new Date(pinStart).toISOString(),
+        estimated_end_at: new Date(pinEnd).toISOString(),
+        is_locked: true,
+        rule_flags: [],
+        override_reason: 'Manual preschedule pin',
+        overridden_by: null,
+      });
+    });
+
     const isMatchReady = (m: HydratedMatch): boolean => {
       if (m.stage !== 'Round Robin' && (remainingRRByEvent.get(m.event_id) ?? 0) > 0) {
         return false;
@@ -1758,6 +2062,13 @@ export function generateAutomatedSchedule(params: {
 
     const getDependencyMinStart = (match: HydratedMatch): number => {
       let dependencyMinStart = dayStart.getTime();
+      const pin = pinByMatchId.get(match.id);
+      if (pin?.date) {
+        const pinDayMs = parseTimeOnDate(pin.date, startTimeStr).getTime();
+        if (Number.isFinite(pinDayMs)) {
+          dependencyMinStart = Math.max(dependencyMinStart, pinDayMs);
+        }
+      }
       if (match.stage !== 'Round Robin') {
         const rrEnd = eventRoundRobinMaxEnd.get(match.event_id);
         if (rrEnd) dependencyMinStart = Math.max(dependencyMinStart, rrEnd + minRestMs);
@@ -1780,13 +2091,18 @@ export function generateAutomatedSchedule(params: {
     const findEarliestSlotForMatch = (
       durationMs: number,
       playerIds: string[],
-      dependencyMinStart: number
+      dependencyMinStart: number,
+      preferredCourtId?: string
     ) => {
-      let bestCourt = activeCourts[0];
+      const candidateCourts =
+        preferredCourtId && activeCourtSet.has(preferredCourtId)
+          ? activeCourts.filter((c) => c.id === preferredCourtId)
+          : activeCourts;
+      let bestCourt = candidateCourts[0];
       let bestStart = Number.MAX_SAFE_INTEGER;
       let bestCourtCount = Number.MAX_SAFE_INTEGER;
 
-      for (const court of activeCourts) {
+      for (const court of candidateCourts) {
         let candidateStart = alignToOperatingHours(dependencyMinStart, durationMs);
         const cBookings = courtIntervals.get(court.id) ?? [];
 
@@ -1870,8 +2186,6 @@ export function generateAutomatedSchedule(params: {
       Boolean(strategy.preferEmptyCourtOnMatchTie) ||
       Boolean(strategy.finishStartedFirst);
 
-    const startedEventIds = new Set<string>();
-    const startedCategoryIds = new Set<string>();
     const eventRankIndex = new Map(strategy.eventOrder.map((evId, idx) => [evId, idx]));
 
     while (unscheduledIds.size > 0) {
@@ -1929,10 +2243,12 @@ export function generateAutomatedSchedule(params: {
         }
 
         const playerIds = matchPlayerIdsMap.get(candidate.id) ?? [];
+        const preferredCourtId = pinByMatchId.get(candidate.id)?.courtId || undefined;
         const { bestCourt, bestStart, bestCourtCount } = findEarliestSlotForMatch(
           durationMs,
           playerIds,
-          depStart
+          depStart,
+          preferredCourtId
         );
         const inWindow = activeWindowEventSet ? activeWindowEventSet.has(candidate.event_id) : false;
         const startedDiv = startedEventIds.has(candidate.event_id);
@@ -2006,6 +2322,11 @@ export function generateAutomatedSchedule(params: {
           Math.max(eventRoundRobinMaxEnd.get(chosenMatch.event_id) ?? 0, bestEnd)
         );
       }
+      const prevFirst = eventFirstMatchStart.get(chosenMatch.event_id);
+      eventFirstMatchStart.set(
+        chosenMatch.event_id,
+        prevFirst === undefined ? chosenBestStart : Math.min(prevFirst, chosenBestStart)
+      );
       eventLastMatchEnd.set(
         chosenMatch.event_id,
         Math.max(eventLastMatchEnd.get(chosenMatch.event_id) ?? 0, bestEnd)
@@ -2034,13 +2355,12 @@ export function generateAutomatedSchedule(params: {
 
     // Ensure no active court is left empty when there are enough matches across busy courts
     if (items.length >= activeCourts.length) {
-      const matchById = new Map(orderedMatches.map((m) => [m.id, m]));
       const emptyCourts = activeCourts.filter((c) => (courtMatchCounts.get(c.id) ?? 0) === 0);
 
       for (const emptyCourt of emptyCourts) {
         let moved = false;
         const candidateItems = [...items]
-          .filter((it) => (courtMatchCounts.get(it.court_id) ?? 0) >= 2)
+          .filter((it) => !it.is_locked && (courtMatchCounts.get(it.court_id) ?? 0) >= 2)
           .sort((a, b) => {
             const countDiff =
               (courtMatchCounts.get(b.court_id) ?? 0) - (courtMatchCounts.get(a.court_id) ?? 0);
@@ -2272,6 +2592,22 @@ export function generateAutomatedSchedule(params: {
       categoryFinishSumMs += Math.max(0, endMs - dayStart.getTime());
     });
 
+    let priorityStartPenalty = 0;
+    if (enforceCustomEventOrder && customEventOrderResolved.length > 0) {
+      const nEv = customEventOrderResolved.length;
+      customEventOrderResolved.forEach((evId, rankIdx) => {
+        const weight = nEv - rankIdx;
+        const fStart = eventFirstMatchStart.get(evId);
+        const lEnd = eventLastMatchEnd.get(evId);
+        if (fStart !== undefined) {
+          priorityStartPenalty += weight * Math.max(0, fStart - dayStart.getTime());
+        }
+        if (lEnd !== undefined) {
+          priorityStartPenalty += weight * 0.5 * Math.max(0, lEnd - dayStart.getTime());
+        }
+      });
+    }
+
     return {
       strategyName: strategy.name,
       items,
@@ -2282,6 +2618,7 @@ export function generateAutomatedSchedule(params: {
         outsideHoursCount,
         flaggedCount,
         totalFlags,
+        priorityStartPenalty,
         emptyCourts,
         categoryFinishSumMs,
         divisionFinishSumMs,

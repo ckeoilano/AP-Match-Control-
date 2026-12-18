@@ -414,10 +414,17 @@ export const PortalHomePage: React.FC = () => {
               </button>
             </div>
           </div>
-          <div className="mt-8 overflow-hidden">
+          <div className="mt-8 overflow-hidden flex flex-col sm:flex-row sm:items-end justify-between gap-4">
             <div className="font-display text-6xl sm:text-8xl md:text-[136px] font-semibold leading-[0.88] tracking-[-0.04em] uppercase text-[#272838]">
               ARENA PRO
             </div>
+            <button
+              type="button"
+              onClick={() => navigate('/organizer')}
+              className="self-start sm:self-end text-[11px] font-medium text-[#272838]/35 hover:text-[#272838]/80 transition-colors cursor-pointer"
+            >
+              Organizer Console
+            </button>
           </div>
         </div>
       </footer>

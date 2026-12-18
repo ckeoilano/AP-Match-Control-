@@ -16,6 +16,7 @@ import {
   Download,
   Edit3,
   GripHorizontal,
+  ListOrdered,
   Lock,
   Printer,
   RotateCcw,
@@ -34,14 +35,18 @@ import {
   getEventSurfaceColors,
   parseTimeOnDate,
   readAwardingTimeConfig,
+  readPrescheduleConfig,
   recalculateAllScheduleFlags,
   saveAwardingTimeConfig,
+  savePrescheduleConfig,
   saveScheduleConstraintConfig,
   scheduleBlocksToAwardingSlots,
+  type PrescheduleConfig,
 } from '../../lib/tournamentEngine';
 import { supabase } from '../../lib/supabase';
 import type { HydratedMatch, ScheduleBlock, ScheduleItem, TournamentSettings } from '../../types/database';
 import { EntryPlayers, resolveMatchSide } from '../MatchupDisplay';
+import { PrescheduleModal } from './PrescheduleModal';
 
 const PX_PER_MIN = 3.1;
 const SNAP_MINUTES = 5;
@@ -177,6 +182,8 @@ export const CourtScheduleTab: React.FC = () => {
   const [editLocked, setEditLocked] = useState(false);
 
   const [constraintsOpen, setConstraintsOpen] = useState(false);
+  const [prescheduleOpen, setPrescheduleOpen] = useState(false);
+  const [prescheduleNonce, setPrescheduleNonce] = useState(0);
   const [draftPreventSimultaneous, setDraftPreventSimultaneous] = useState(true);
   const [draftPreventThreeConsecutive, setDraftPreventThreeConsecutive] = useState(true);
   const [draftMinRest, setDraftMinRest] = useState(10);
@@ -1003,7 +1010,59 @@ export const CourtScheduleTab: React.FC = () => {
     );
   };
 
-  const handleAutoSchedule = async (overrideSettings?: TournamentSettings) => {
+  const activePrescheduleConfig = useMemo(
+    () =>
+      activeTournament
+        ? readPrescheduleConfig(activeTournament.id, activeScheduleVersion?.generation_settings)
+        : { eventOrder: [], enforceEventOrder: false, matchOrder: [], pinnedMatches: [] },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [activeTournament?.id, activeScheduleVersion?.generation_settings, prescheduleNonce]
+  );
+
+  const handleSavePreschedule = async (
+    config: PrescheduleConfig,
+    andAutoSchedule: boolean
+  ) => {
+    if (!activeTournament) return;
+    setBusy(true);
+    savePrescheduleConfig(activeTournament.id, config);
+    setPrescheduleNonce((n) => n + 1);
+
+    if (activeScheduleVersion) {
+      await supabase
+        .from('schedule_versions')
+        .update({
+          generation_settings: {
+            ...(activeScheduleVersion.generation_settings || {}),
+            preschedule_event_order: config.eventOrder,
+            preschedule_enforce_event_order: config.enforceEventOrder,
+            preschedule_match_order: config.matchOrder,
+            preschedule_pins: config.pinnedMatches,
+          },
+        })
+        .eq('id', activeScheduleVersion.id);
+    }
+
+    setPrescheduleOpen(false);
+    if (andAutoSchedule) {
+      await handleAutoSchedule(undefined, config);
+      return;
+    }
+
+    await refreshActiveTournament();
+    setBusy(false);
+    const pinCount = config.pinnedMatches.filter(
+      (p) => Boolean(p.courtId && /^\d{2}:\d{2}/.test(p.startTime))
+    ).length;
+    setNotice(
+      `Saved preschedule (${config.eventOrder.length} divisions ordered, ${pinCount} pinned slot(s)). Click Auto-Schedule whenever ready to generate.`
+    );
+  };
+
+  const handleAutoSchedule = async (
+    overrideSettings?: TournamentSettings,
+    overridePreschedule?: PrescheduleConfig
+  ) => {
     const activeSettings = overrideSettings ?? settings;
     if (!activeSettings) {
       setNotice('Save tournament operating hours in Setup before generating a schedule.');
@@ -1023,6 +1082,9 @@ export const CourtScheduleTab: React.FC = () => {
       activeScheduleVersion?.generation_settings,
       activeSettings.awarding_minutes
     );
+    const prescheduleCfg =
+      overridePreschedule ??
+      readPrescheduleConfig(activeTournament.id, activeScheduleVersion?.generation_settings);
     const preventSim = activeSettings.prevent_simultaneous_matches ?? true;
     const preventThreeConsecutive = activeSettings.prevent_three_consecutive_games ?? true;
 
@@ -1036,6 +1098,10 @@ export const CourtScheduleTab: React.FC = () => {
       awarding_date: awardCfg.awardingDate,
       awarding_time: awardCfg.awardingTime,
       awarding_slots: awardCfg.slots,
+      preschedule_event_order: prescheduleCfg.eventOrder,
+      preschedule_enforce_event_order: prescheduleCfg.enforceEventOrder,
+      preschedule_match_order: prescheduleCfg.matchOrder,
+      preschedule_pins: prescheduleCfg.pinnedMatches,
     });
 
     if (svErrMsg || !svRow) {
@@ -1058,6 +1124,10 @@ export const CourtScheduleTab: React.FC = () => {
       awardingSpecificTime: awardCfg.useSpecificTime ? awardCfg.awardingTime : null,
       awardingDate: awardCfg.awardingDate,
       awardingSlots: awardCfg.useSpecificTime ? awardCfg.slots : null,
+      customEventOrder: prescheduleCfg.eventOrder,
+      enforceCustomEventOrder: prescheduleCfg.enforceEventOrder,
+      customMatchOrder: prescheduleCfg.matchOrder,
+      pinnedMatches: prescheduleCfg.pinnedMatches,
     });
 
     if (items.length > 0) {
@@ -1776,6 +1846,24 @@ export const CourtScheduleTab: React.FC = () => {
             >
               <Sparkles className="h-3.5 w-3.5" />
               Auto-Schedule
+            </button>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => setPrescheduleOpen(true)}
+              className="inline-flex h-9 items-center gap-1.5 rounded-[10px] border border-[#CBE9D3] bg-white px-3 text-xs font-semibold text-[#272838] hover:border-[#127475] whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+            >
+              <ListOrdered className="h-3.5 w-3.5 text-[#127475]" />
+              Preschedule &amp; Order
+              {(activePrescheduleConfig.enforceEventOrder &&
+                activePrescheduleConfig.eventOrder.length > 0) ||
+              activePrescheduleConfig.pinnedMatches.length > 0 ? (
+                <span className="rounded-full bg-[#E4FFE6] border border-[#CBE9D3] px-1.5 py-0.2 text-[10px] font-mono-num text-[#127475]">
+                  {activePrescheduleConfig.pinnedMatches.length > 0
+                    ? `${activePrescheduleConfig.pinnedMatches.length} pin`
+                    : 'Custom'}
+                </span>
+              ) : null}
             </button>
             <button
               type="button"
@@ -3210,6 +3298,21 @@ export const CourtScheduleTab: React.FC = () => {
           </div>
         </div>
       )}
+
+      <PrescheduleModal
+        open={prescheduleOpen}
+        onClose={() => setPrescheduleOpen(false)}
+        tournament={activeTournament}
+        events={events}
+        categories={categories}
+        courts={courts}
+        pools={pools}
+        matches={matches}
+        existingScheduleItems={effectiveScheduleItems}
+        initialConfig={activePrescheduleConfig}
+        busy={busy}
+        onSaveConfig={handleSavePreschedule}
+      />
     </div>
   );
 };

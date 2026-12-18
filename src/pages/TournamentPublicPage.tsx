@@ -1,20 +1,23 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   Award,
-  Bell,
   Calendar,
   CheckCircle2,
   ClipboardCheck,
   ExternalLink,
   History,
+  LayoutList,
   MapPin,
+  RotateCcw,
   Search,
   Tv,
   Trophy,
+  X,
 } from 'lucide-react';
 import { Navbar } from '../components/Navbar';
 import { DatabaseSetupNotice } from '../components/DatabaseSetupNotice';
 import { SignaturePadModal } from '../components/SignaturePadModal';
+import { PublicScheduleCalendar } from '../components/PublicScheduleCalendar';
 import { useTournament } from '../contexts/TournamentContext';
 import { buildTournamentSubdomainUrl, navigate, tournamentBasePath } from '../lib/routing';
 import { evaluateBestOf5SeriesMatches } from '../lib/tournamentEngine';
@@ -37,6 +40,7 @@ export const TournamentPublicPage: React.FC<TournamentPublicPageProps> = ({
     activeTournament,
     loadingTournamentData,
     dbError,
+    settings,
     events,
     categories,
     divisions,
@@ -46,7 +50,7 @@ export const TournamentPublicPage: React.FC<TournamentPublicPageProps> = ({
     pools,
     poolEntries,
     matches,
-    playerCalls,
+    scheduleItems,
     scheduleBlocks,
     standings,
     awards,
@@ -66,10 +70,13 @@ export const TournamentPublicPage: React.FC<TournamentPublicPageProps> = ({
             : 'schedule'
   );
 
+  const [scheduleViewMode, setScheduleViewMode] = useState<'calendar' | 'list'>('calendar');
   const [catFilter, setCatFilter] = useState('all');
   const [divFilter, setDivFilter] = useState('all');
   const [ageFilter, setAgeFilter] = useState('all');
   const [courtFilter, setCourtFilter] = useState('all');
+  const [statusFilter, setStatusFilter] = useState('all');
+  const [eventFilter, setEventFilter] = useState('all');
   const [playerQuery, setPlayerQuery] = useState('');
   const [standingsEventId, setStandingsEventId] = useState<string>('all');
   const [selectedEntryId, setSelectedEntryId] = useState<string>('');
@@ -83,19 +90,6 @@ export const TournamentPublicPage: React.FC<TournamentPublicPageProps> = ({
   useEffect(() => {
     loadTournamentBySlug(slug);
   }, [slug, loadTournamentBySlug]);
-
-  const activeCalls = useMemo(() => {
-    const matchMap = new Map(matches.map((m) => [m.id, m]));
-    const courtMap = new Map(courts.map((c) => [c.id, c]));
-    return playerCalls
-      .filter((c) => !c.acknowledged_at)
-      .map((c) => ({
-        call: c,
-        match: matchMap.get(c.match_id),
-        court: courtMap.get(c.court_id),
-      }))
-      .filter((x) => Boolean(x.match));
-  }, [playerCalls, matches, courts]);
 
   const seriesEventIds = useMemo(() => {
     const grouped = new Map<string, HydratedMatch[]>();
@@ -111,23 +105,67 @@ export const TournamentPublicPage: React.FC<TournamentPublicPageProps> = ({
     return set;
   }, [matches]);
 
+  const hasActiveScheduleFilters =
+    catFilter !== 'all' ||
+    divFilter !== 'all' ||
+    ageFilter !== 'all' ||
+    courtFilter !== 'all' ||
+    statusFilter !== 'all' ||
+    eventFilter !== 'all' ||
+    playerQuery.trim().length > 0;
+
+  const clearScheduleFilters = () => {
+    setCatFilter('all');
+    setDivFilter('all');
+    setAgeFilter('all');
+    setCourtFilter('all');
+    setStatusFilter('all');
+    setEventFilter('all');
+    setPlayerQuery('');
+  };
+
   const filteredMatches = useMemo(() => {
     return matches.filter((m) => {
+      if (m.status === 'Cancelled') return false;
+      if (eventFilter !== 'all' && m.event_id !== eventFilter) return false;
       if (catFilter !== 'all' && m.event?.category_id !== catFilter) return false;
       if (divFilter !== 'all' && m.event?.division_id !== divFilter) return false;
       if (ageFilter !== 'all' && m.event?.age_bracket_id !== ageFilter) return false;
       if (courtFilter !== 'all' && (m.court_id ?? m.schedule_item?.court_id) !== courtFilter) {
         return false;
       }
+      if (statusFilter !== 'all' && m.status !== statusFilter) return false;
       if (playerQuery.trim()) {
-        const q = playerQuery.toLowerCase();
-        const aName = (m.participantA?.entry?.label ?? '').toLowerCase();
-        const bName = (m.participantB?.entry?.label ?? '').toLowerCase();
-        if (!aName.includes(q) && !bName.includes(q)) return false;
+        const q = playerQuery.toLowerCase().trim();
+        const aLabel = (m.participantA?.entry?.label ?? '').toLowerCase();
+        const bLabel = (m.participantB?.entry?.label ?? '').toLowerCase();
+        const aPlayers = (m.participantA?.entry?.players ?? [])
+          .map((p) => `${p.first_name} ${p.last_name} ${p.display_name}`.toLowerCase())
+          .join(' ');
+        const bPlayers = (m.participantB?.entry?.players ?? [])
+          .map((p) => `${p.first_name} ${p.last_name} ${p.display_name}`.toLowerCase())
+          .join(' ');
+        if (
+          !aLabel.includes(q) &&
+          !bLabel.includes(q) &&
+          !aPlayers.includes(q) &&
+          !bPlayers.includes(q)
+        ) {
+          return false;
+        }
       }
       return true;
     });
-  }, [matches, catFilter, divFilter, ageFilter, courtFilter, playerQuery]);
+  }, [
+    matches,
+    eventFilter,
+    catFilter,
+    divFilter,
+    ageFilter,
+    courtFilter,
+    statusFilter,
+    playerQuery,
+  ]);
 
   const selectedEntry = useMemo(
     () => entries.find((e) => e.id === selectedEntryId) ?? null,
@@ -286,29 +324,6 @@ export const TournamentPublicPage: React.FC<TournamentPublicPageProps> = ({
         </div>
       </section>
 
-      {/* Active Player Calls Strip */}
-      {activeCalls.length > 0 && (
-        <section className="mx-auto max-w-[1180px] px-4 pt-3">
-          <div className="rounded-[18px] bg-[#E4FF1A] text-[#272838] px-4 py-2.5 flex flex-wrap items-center gap-3">
-            <div className="inline-flex items-center gap-2 label-caps font-semibold">
-              <Bell className="h-4 w-4" />
-              <span>Now Calling</span>
-            </div>
-            <div className="flex flex-wrap gap-4 text-xs font-semibold">
-              {activeCalls.map(({ call, match, court }) => (
-                <span key={call.id} className="inline-flex flex-wrap items-center gap-1.5 tabular-nums">
-                  <span>{court?.name ?? 'Court'} · #{match?.match_number}:</span>
-                  <EntryPlayers entry={match?.participantA?.entry} layout="inline" />
-                  <span className="text-[#127475]">•</span>
-                  <EntryPlayers entry={match?.participantB?.entry} layout="inline" />
-                  <span>(Call {call.call_number})</span>
-                </span>
-              ))}
-            </div>
-          </div>
-        </section>
-      )}
-
       {/* Pill Navigation Tabs */}
       <div className="mx-auto max-w-[1180px] px-4 pt-4">
         <div className="inline-flex flex-wrap items-center gap-1 rounded-full bg-[#E4FFE6] p-1 border border-[#CBE9D3]">
@@ -342,74 +357,228 @@ export const TournamentPublicPage: React.FC<TournamentPublicPageProps> = ({
 
       <main className="mx-auto max-w-[1180px] px-4 py-4 pb-14">
         {tab === 'schedule' && (
-          <div className="space-y-4">
-            <div className="rounded-[18px] bg-[#E4FFE6]/55 p-3.5 border border-[#CBE9D3] grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5">
-              <div className="relative">
-                <Search className="absolute left-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-[#565A70]" />
-                <input
-                  type="text"
-                  value={playerQuery}
-                  onChange={(e) => setPlayerQuery(e.target.value)}
-                  placeholder="Player or team name..."
-                  className="h-10 w-full rounded-full bg-white border border-[#CBE9D3] pl-9 pr-3 text-sm"
-                />
+          <div className="space-y-3">
+            {/* Compact Filter Bar + Event Chips + View Toggle */}
+            <div className="rounded-[18px] bg-[#E4FFE6]/55 p-2.5 border border-[#CBE9D3] space-y-2">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <div className="relative flex-1 min-w-[175px]">
+                  <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-[#565A70]" />
+                  <input
+                    type="text"
+                    value={playerQuery}
+                    onChange={(e) => setPlayerQuery(e.target.value)}
+                    placeholder="Find player or pair..."
+                    className="h-8 w-full rounded-full bg-white border border-[#CBE9D3] pl-8 pr-7 text-xs font-medium"
+                  />
+                  {playerQuery && (
+                    <button
+                      type="button"
+                      onClick={() => setPlayerQuery('')}
+                      aria-label="Clear player search"
+                      className="absolute right-2 top-1/2 -translate-y-1/2 text-[#565A70] hover:text-[#272838] cursor-pointer"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                </div>
+
+                {categories.length > 0 && (
+                  <select
+                    aria-label="Filter by category"
+                    value={catFilter}
+                    onChange={(e) => {
+                      setCatFilter(e.target.value);
+                      setEventFilter('all');
+                    }}
+                    className="h-8 rounded-full border border-[#CBE9D3] px-3 text-xs font-medium bg-white cursor-pointer"
+                  >
+                    <option value="all">All Categories</option>
+                    {categories.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.name}
+                      </option>
+                    ))}
+                  </select>
+                )}
+
+                {divisions.length > 0 && (
+                  <select
+                    aria-label="Filter by division"
+                    value={divFilter}
+                    onChange={(e) => {
+                      setDivFilter(e.target.value);
+                      setEventFilter('all');
+                    }}
+                    className="h-8 rounded-full border border-[#CBE9D3] px-3 text-xs font-medium bg-white cursor-pointer"
+                  >
+                    <option value="all">All Divisions</option>
+                    {divisions.map((d) => (
+                      <option key={d.id} value={d.id}>
+                        {d.name}
+                      </option>
+                    ))}
+                  </select>
+                )}
+
+                {ageBrackets.length > 0 && (
+                  <select
+                    aria-label="Filter by age bracket"
+                    value={ageFilter}
+                    onChange={(e) => {
+                      setAgeFilter(e.target.value);
+                      setEventFilter('all');
+                    }}
+                    className="h-8 rounded-full border border-[#CBE9D3] px-3 text-xs font-medium bg-white cursor-pointer"
+                  >
+                    <option value="all">All Ages</option>
+                    {ageBrackets.map((a) => (
+                      <option key={a.id} value={a.id}>
+                        {a.name}
+                      </option>
+                    ))}
+                  </select>
+                )}
+
+                <select
+                  aria-label="Filter by court"
+                  value={courtFilter}
+                  onChange={(e) => setCourtFilter(e.target.value)}
+                  className="h-8 rounded-full border border-[#CBE9D3] px-3 text-xs font-medium bg-white cursor-pointer"
+                >
+                  <option value="all">All Courts</option>
+                  {courts.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.name}
+                    </option>
+                  ))}
+                </select>
+
+                <select
+                  aria-label="Filter by match status"
+                  value={statusFilter}
+                  onChange={(e) => setStatusFilter(e.target.value)}
+                  className="h-8 rounded-full border border-[#CBE9D3] px-3 text-xs font-medium bg-white cursor-pointer"
+                >
+                  <option value="all">All Statuses</option>
+                  <option value="Upcoming">Upcoming</option>
+                  <option value="In Progress">Live</option>
+                  <option value="Completed">Completed</option>
+                </select>
+
+                {hasActiveScheduleFilters && (
+                  <button
+                    type="button"
+                    onClick={clearScheduleFilters}
+                    className="inline-flex h-8 items-center gap-1 rounded-full border border-[#CBE9D3] bg-white px-2.5 text-[11px] font-semibold text-[#127475] hover:border-[#127475] cursor-pointer"
+                  >
+                    <RotateCcw className="h-3 w-3" />
+                    Reset
+                  </button>
+                )}
+
+                {/* Compact Calendar / List View Switcher */}
+                <div className="ml-auto inline-flex items-center gap-0.5 rounded-full bg-white p-0.5 border border-[#CBE9D3]">
+                  <button
+                    type="button"
+                    onClick={() => setScheduleViewMode('calendar')}
+                    className={`inline-flex h-7 items-center gap-1 rounded-full px-2.5 text-[11px] font-semibold cursor-pointer transition-colors ${
+                      scheduleViewMode === 'calendar'
+                        ? 'bg-[#272838] text-[#E4FF1A]'
+                        : 'text-[#565A70] hover:text-[#272838]'
+                    }`}
+                  >
+                    <Calendar className="h-3 w-3" />
+                    Calendar
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setScheduleViewMode('list')}
+                    className={`inline-flex h-7 items-center gap-1 rounded-full px-2.5 text-[11px] font-semibold cursor-pointer transition-colors ${
+                      scheduleViewMode === 'list'
+                        ? 'bg-[#272838] text-[#E4FF1A]'
+                        : 'text-[#565A70] hover:text-[#272838]'
+                    }`}
+                  >
+                    <LayoutList className="h-3 w-3" />
+                    List
+                  </button>
+                </div>
               </div>
-              <select
-                value={catFilter}
-                onChange={(e) => setCatFilter(e.target.value)}
-                className="h-10 rounded-full border border-[#CBE9D3] px-4 text-sm bg-white"
-              >
-                <option value="all">All Categories</option>
-                {categories.map((c) => (
-                  <option key={c.id} value={c.id}>
-                    {c.name}
-                  </option>
-                ))}
-              </select>
-              <select
-                value={divFilter}
-                onChange={(e) => setDivFilter(e.target.value)}
-                className="h-10 rounded-full border border-[#CBE9D3] px-4 text-sm bg-white"
-              >
-                <option value="all">All Divisions</option>
-                {divisions.map((d) => (
-                  <option key={d.id} value={d.id}>
-                    {d.name}
-                  </option>
-                ))}
-              </select>
-              <select
-                value={ageFilter}
-                onChange={(e) => setAgeFilter(e.target.value)}
-                className="h-10 rounded-full border border-[#CBE9D3] px-4 text-sm bg-white"
-              >
-                <option value="all">All Age Brackets</option>
-                {ageBrackets.map((a) => (
-                  <option key={a.id} value={a.id}>
-                    {a.name}
-                  </option>
-                ))}
-              </select>
-              <select
-                value={courtFilter}
-                onChange={(e) => setCourtFilter(e.target.value)}
-                className="h-10 rounded-full border border-[#CBE9D3] px-4 text-sm bg-white"
-              >
-                <option value="all">All Courts</option>
-                {courts.map((c) => (
-                  <option key={c.id} value={c.id}>
-                    {c.name}
-                  </option>
-                ))}
-              </select>
+
+              {/* Compact Clickable Event Chips + Match Count */}
+              {events.length > 0 && (
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                  <div className="flex flex-wrap items-center gap-1">
+                    {events
+                      .filter(
+                        (ev) =>
+                          (catFilter === 'all' || ev.category_id === catFilter) &&
+                          (divFilter === 'all' || ev.division_id === divFilter) &&
+                          (ageFilter === 'all' || ev.age_bracket_id === ageFilter)
+                      )
+                      .map((ev) => {
+                        const selected = eventFilter === ev.id;
+                        return (
+                          <button
+                            key={ev.id}
+                            type="button"
+                            onClick={() =>
+                              setEventFilter((prev) => (prev === ev.id ? 'all' : ev.id))
+                            }
+                            className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-medium border transition-colors cursor-pointer ${
+                              selected
+                                ? 'bg-[#272838] text-[#E4FF1A] border-[#272838]'
+                                : 'bg-white/90 text-[#272838] border-[#CBE9D3] hover:border-[#127475]'
+                            }`}
+                          >
+                            <span
+                              className="h-2 w-2 rounded-full shrink-0"
+                              style={{ backgroundColor: ev.calendar_color || '#0EA5E9' }}
+                            />
+                            <span>{ev.label}</span>
+                          </button>
+                        );
+                      })}
+                  </div>
+                  <span className="font-mono-num text-[11px] text-[#565A70] shrink-0">
+                    {filteredMatches.length}{' '}
+                    {filteredMatches.length === 1 ? 'match' : 'matches'}
+                  </span>
+                </div>
+              )}
             </div>
 
-            {filteredMatches.length === 0 ? (
-              <div className="rounded-[28px] bg-[#E4FFE6]/50 p-10 text-center border border-[#CBE9D3]">
-                <p className="text-base font-semibold">No scheduled matches found</p>
-                <p className="mt-1 text-sm text-[#565A70]">
+            {scheduleViewMode === 'calendar' ? (
+              <PublicScheduleCalendar
+                tournament={activeTournament}
+                settings={settings}
+                courts={courts}
+                pools={pools}
+                matches={matches}
+                filteredMatches={filteredMatches}
+                scheduleItems={scheduleItems}
+                scheduleBlocks={scheduleBlocks}
+                seriesEventIds={seriesEventIds}
+                courtFilter={courtFilter}
+                hasActiveFilters={hasActiveScheduleFilters}
+                onClearFilters={clearScheduleFilters}
+              />
+            ) : filteredMatches.length === 0 ? (
+              <div className="rounded-[20px] bg-[#E4FFE6]/50 p-8 text-center border border-[#CBE9D3] space-y-2">
+                <p className="text-sm font-semibold">No scheduled matches found</p>
+                <p className="text-xs text-[#565A70]">
                   Matches appear here once draws and schedules are published.
                 </p>
+                {hasActiveScheduleFilters && (
+                  <button
+                    type="button"
+                    onClick={clearScheduleFilters}
+                    className="inline-flex h-8 items-center gap-1.5 rounded-full bg-[#272838] px-4 text-xs font-semibold text-[#E4FF1A] cursor-pointer"
+                  >
+                    <RotateCcw className="h-3 w-3" />
+                    Reset Filters
+                  </button>
+                )}
               </div>
             ) : (
               <div className="overflow-x-auto rounded-[20px] bg-white border border-[#CBE9D3]">
@@ -1033,6 +1202,19 @@ export const TournamentPublicPage: React.FC<TournamentPublicPageProps> = ({
           </div>
         )}
       </main>
+
+      <footer className="no-print border-t border-[#CBE9D3]/60 bg-[#FFFFFF] text-[#565A70]">
+        <div className="mx-auto max-w-[1180px] px-4 md:px-5 py-6 flex flex-wrap items-center justify-between gap-3 text-xs">
+          <span>{activeTournament.name}</span>
+          <button
+            type="button"
+            onClick={() => navigate(`${base}/organizer`)}
+            className="text-[11px] text-[#565A70]/40 hover:text-[#272838] transition-colors cursor-pointer"
+          >
+            Organizer Console
+          </button>
+        </div>
+      </footer>
 
       {modalState && (
         <SignaturePadModal

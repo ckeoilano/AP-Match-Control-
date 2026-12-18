@@ -8,12 +8,15 @@ import {
   KeyRound,
   Link2,
   Lock,
+  LogOut,
+  Mail,
   Plus,
   RefreshCw,
   Settings,
   ShieldCheck,
   Shuffle,
   Tv,
+  User,
   Users,
   X,
 } from 'lucide-react';
@@ -37,7 +40,16 @@ interface AdminDashboardPageProps {
 }
 
 export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ slug, initialTab }) => {
-  const { user, profile, loading: authLoading, isSuperAdmin, signOut } = useAuth();
+  const {
+    user,
+    profile,
+    loading: authLoading,
+    permissionError,
+    isSuperAdmin,
+    signIn,
+    signUp,
+    signOut,
+  } = useAuth();
   const {
     tournaments,
     activeTournament,
@@ -65,6 +77,15 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ slug, in
             ? 'control'
             : 'setup'
   );
+
+  const [authMode, setAuthMode] = useState<'signin' | 'signup'>('signin');
+  const [loginUserId, setLoginUserId] = useState('');
+  const [loginPassword, setLoginPassword] = useState('');
+  const [loginFullName, setLoginFullName] = useState('');
+  const [loginBusy, setLoginBusy] = useState(false);
+  const [loginErr, setLoginErr] = useState<string | null>(null);
+  const [loginNotice, setLoginNotice] = useState<string | null>(null);
+  const [copiedUserId, setCopiedUserId] = useState(false);
 
   const [showCreateModal, setShowCreateModal] = useState(false);
   const [showLinksModal, setShowLinksModal] = useState(false);
@@ -210,32 +231,175 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ slug, in
     );
   }
 
+  const handleOrganizerAuthSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setLoginErr(null);
+    setLoginNotice(null);
+    const trimmedId = loginUserId.trim();
+    if (!trimmedId) {
+      setLoginErr('Enter your Login User ID (email).');
+      return;
+    }
+    setLoginBusy(true);
+    try {
+      if (authMode === 'signin') {
+        const res = await signIn(trimmedId, loginPassword);
+        if (res.error) setLoginErr(res.error);
+      } else {
+        if (!loginFullName.trim()) {
+          setLoginErr('Full name is required.');
+          setLoginBusy(false);
+          return;
+        }
+        const res = await signUp(trimmedId, loginPassword, loginFullName.trim());
+        if (res.error) setLoginErr(res.error);
+        else if (res.message) setLoginNotice(res.message);
+      }
+    } finally {
+      setLoginBusy(false);
+    }
+  };
+
   if (!user) {
     return (
       <div className="min-h-screen bg-[#FFFFFF] text-[#272838]">
         <Navbar />
-        <main className="mx-auto max-w-lg px-4 py-20 text-center space-y-5">
-          <ShieldCheck className="h-12 w-12 text-[#127475] mx-auto" />
-          <h1 className="font-display text-4xl font-semibold tracking-[-0.04em]">
-            Staff access <span className="font-serif-accent">required</span>
-          </h1>
-          <p className="text-sm text-[#565A70] leading-relaxed">
-            Sign in with your Supabase operator account to configure tournaments, import player
-            spreadsheets, build draws, and run Match Control.
-          </p>
-          <button
-            type="button"
-            onClick={() => navigate('/login')}
-            className="h-11 rounded-full bg-[#E4FF1A] px-7 text-sm font-semibold text-[#272838] cursor-pointer"
-          >
-            Sign In to Console
-          </button>
+        <main className="mx-auto max-w-md px-4 py-14">
+          <div className="rounded-[28px] bg-[#E4FFE6]/55 p-7 border border-[#CBE9D3] space-y-5">
+            <div className="flex items-center gap-1 rounded-full bg-white p-1 border border-[#CBE9D3]">
+              <button
+                type="button"
+                onClick={() => {
+                  setAuthMode('signin');
+                  setLoginErr(null);
+                  setLoginNotice(null);
+                }}
+                className={`flex-1 h-9 rounded-full text-xs font-semibold cursor-pointer ${
+                  authMode === 'signin' ? 'bg-[#272838] text-[#E4FF1A]' : 'text-[#565A70]'
+                }`}
+              >
+                Super Admin Sign In
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setAuthMode('signup');
+                  setLoginErr(null);
+                  setLoginNotice(null);
+                }}
+                className={`flex-1 h-9 rounded-full text-xs font-semibold cursor-pointer ${
+                  authMode === 'signup' ? 'bg-[#272838] text-[#E4FF1A]' : 'text-[#565A70]'
+                }`}
+              >
+                Create Account
+              </button>
+            </div>
+
+            <div className="space-y-1.5">
+              <div className="inline-flex items-center gap-1.5 label-caps text-[#127475]">
+                <ShieldCheck className="h-4 w-4" />
+                <span>Restricted Organizer Console</span>
+              </div>
+              <h1 className="font-display text-3xl sm:text-4xl font-semibold leading-none tracking-[-0.04em]">
+                {authMode === 'signin' ? (
+                  <>
+                    Login <span className="font-serif-accent">User ID</span> required
+                  </>
+                ) : (
+                  <>
+                    Register <span className="font-serif-accent">Super Admin</span>
+                  </>
+                )}
+              </h1>
+              <p className="text-xs sm:text-sm text-[#565A70] leading-relaxed">
+                Sign in with your Super Admin User ID (email) and password to open the Organizer
+                Console.
+              </p>
+            </div>
+
+            <form onSubmit={handleOrganizerAuthSubmit} className="space-y-3.5">
+              {authMode === 'signup' && (
+                <div>
+                  <label className="block label-caps text-[#565A70] mb-1.5">Full Name</label>
+                  <div className="relative">
+                    <User className="absolute left-4 top-1/2 -translate-y-1/2 h-4 w-4 text-[#565A70]" />
+                    <input
+                      type="text"
+                      required
+                      value={loginFullName}
+                      onChange={(e) => setLoginFullName(e.target.value)}
+                      placeholder="Alex Mendoza"
+                      className="h-11 w-full rounded-full bg-white border border-[#CBE9D3] pl-10 pr-4 text-sm"
+                    />
+                  </div>
+                </div>
+              )}
+
+              <div>
+                <label className="block label-caps text-[#565A70] mb-1.5">
+                  Login User ID (Email)
+                </label>
+                <div className="relative">
+                  <Mail className="absolute left-4 top-1/2 -translate-y-1/2 h-4 w-4 text-[#565A70]" />
+                  <input
+                    type="email"
+                    required
+                    value={loginUserId}
+                    onChange={(e) => setLoginUserId(e.target.value)}
+                    placeholder="director@club.org"
+                    className="h-11 w-full rounded-full bg-white border border-[#CBE9D3] pl-10 pr-4 text-sm"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block label-caps text-[#565A70] mb-1.5">Password</label>
+                <div className="relative">
+                  <KeyRound className="absolute left-4 top-1/2 -translate-y-1/2 h-4 w-4 text-[#565A70]" />
+                  <input
+                    type="password"
+                    required
+                    minLength={6}
+                    value={loginPassword}
+                    onChange={(e) => setLoginPassword(e.target.value)}
+                    placeholder="Minimum 6 characters"
+                    className="h-11 w-full rounded-full bg-white border border-[#CBE9D3] pl-10 pr-4 text-sm"
+                  />
+                </div>
+              </div>
+
+              {loginErr && (
+                <div className="rounded-[18px] bg-red-50 border border-red-200 px-4 py-2.5 text-xs font-semibold text-red-700">
+                  {loginErr}
+                </div>
+              )}
+
+              {loginNotice && (
+                <div className="rounded-[18px] bg-[#E4FFE6] border border-[#CBE9D3] px-4 py-2.5 text-xs font-semibold text-[#127475]">
+                  {loginNotice}
+                </div>
+              )}
+
+              <button
+                type="submit"
+                disabled={loginBusy}
+                className="w-full h-11 rounded-full bg-[#E4FF1A] text-sm font-semibold text-[#272838] cursor-pointer disabled:opacity-60"
+              >
+                {loginBusy
+                  ? 'Verifying User ID…'
+                  : authMode === 'signin'
+                    ? 'Sign In to Organizer Console'
+                    : 'Register Account'}
+              </button>
+            </form>
+          </div>
         </main>
       </div>
     );
   }
 
   if (!isSuperAdmin) {
+    const activeUserId = profile?.id || user.id;
     return (
       <div className="min-h-screen bg-[#FFFFFF] text-[#272838]">
         <Navbar />
@@ -248,6 +412,31 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ slug, in
             The Organizer Console is restricted to Super Admin accounts. Signed in as{' '}
             <span className="font-semibold text-[#272838]">{profile?.email || user.email}</span>.
           </p>
+          <div className="rounded-[18px] bg-[#E4FFE6]/60 border border-[#CBE9D3] p-4 text-left space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="label-caps text-[#127475]">Signed-In User ID</span>
+              <button
+                type="button"
+                onClick={async () => {
+                  const ok = await copyTextToClipboard(activeUserId);
+                  if (ok) {
+                    setCopiedUserId(true);
+                    setTimeout(() => setCopiedUserId(false), 2000);
+                  }
+                }}
+                className="inline-flex h-7 items-center gap-1 rounded-full bg-white border border-[#CBE9D3] px-3 text-[11px] font-semibold text-[#272838] cursor-pointer"
+              >
+                {copiedUserId ? <Check className="h-3 w-3 text-[#127475]" /> : <Copy className="h-3 w-3" />}
+                {copiedUserId ? 'Copied ID' : 'Copy User ID'}
+              </button>
+            </div>
+            <div className="font-mono-num text-xs break-all text-[#272838]">{activeUserId}</div>
+            {permissionError && (
+              <div className="text-[11px] text-red-700 pt-1 border-t border-[#CBE9D3]">
+                Role lookup error: {permissionError}
+              </div>
+            )}
+          </div>
           <div className="flex flex-wrap justify-center gap-3">
             <button
               type="button"
@@ -258,13 +447,10 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ slug, in
             </button>
             <button
               type="button"
-              onClick={async () => {
-                await signOut();
-                navigate('/login');
-              }}
+              onClick={() => signOut()}
               className="h-11 rounded-full border border-[#CBE9D3] px-6 text-sm font-semibold text-[#272838] cursor-pointer"
             >
-              Sign Out &amp; Switch Account
+              Sign Out &amp; Switch User ID
             </button>
           </div>
         </main>
@@ -430,7 +616,27 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ slug, in
               >
                 Check-In
               </button>
+              <button
+                type="button"
+                onClick={() => signOut()}
+                title={`Signed in as ${profile?.email || user.email} (ID: ${profile?.id || user.id})`}
+                className="inline-flex h-8 items-center gap-1.5 rounded-[9px] border border-[#3B3C55] px-3 font-medium text-[#B1E4E3] hover:border-[#E4FF1A] hover:text-white cursor-pointer"
+              >
+                <LogOut className="h-3.5 w-3.5" />
+                Sign Out
+              </button>
             </div>
+          )}
+          {!activeTournament && (
+            <button
+              type="button"
+              onClick={() => signOut()}
+              title={`Signed in as ${profile?.email || user.email} (ID: ${profile?.id || user.id})`}
+              className="inline-flex h-8 items-center gap-1.5 rounded-[9px] border border-[#3B3C55] px-3 text-xs font-medium text-[#B1E4E3] hover:border-[#E4FF1A] hover:text-white cursor-pointer"
+            >
+              <LogOut className="h-3.5 w-3.5" />
+              Sign Out
+            </button>
           )}
         </div>
       </div>

@@ -58,6 +58,9 @@ export const AuthPage: React.FC = () => {
             <div className="space-y-1 text-sm">
               <div className="font-semibold text-base">{profile?.full_name || user.email}</div>
               <div className="text-[#565A70]">{user.email}</div>
+              <div className="font-mono-num text-[11px] text-[#565A70] break-all">
+                User ID: {profile?.id || user.id}
+              </div>
               <div className="pt-2 text-xs font-medium text-[#127475]">
                 Roles:{' '}
                 {roles.length > 0
@@ -147,7 +150,9 @@ export const AuthPage: React.FC = () => {
               )}
 
               <div>
-                <label className="block label-caps text-[#565A70] mb-1.5">Email Address</label>
+                <label className="block label-caps text-[#565A70] mb-1.5">
+                  Login User ID (Email)
+                </label>
                 <div className="relative">
                   <Mail className="absolute left-4 top-1/2 -translate-y-1/2 h-4 w-4 text-[#565A70]" />
                   <input
