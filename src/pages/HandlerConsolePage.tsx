@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Calendar, ClipboardCheck, Lock, Tv, Users } from 'lucide-react';
+import { Calendar, ClipboardCheck, Lock, Tv } from 'lucide-react';
 import { Navbar } from '../components/Navbar';
 import { DatabaseSetupNotice } from '../components/DatabaseSetupNotice';
 import { CourtScheduleTab } from '../components/admin/CourtScheduleTab';
@@ -27,7 +27,6 @@ export const HandlerConsolePage: React.FC<HandlerConsolePageProps> = ({
     dbError,
     courts,
     matches,
-    checkIns,
     scheduleVersions,
     loadTournamentBySlug,
     refreshActiveTournament,
@@ -206,23 +205,11 @@ export const HandlerConsolePage: React.FC<HandlerConsolePageProps> = ({
               <Tv className="h-3.5 w-3.5 text-[#E4FF1A]" />
               TV Board
             </button>
-            <button
-              type="button"
-              onClick={() => navigate(`${base}/checkin`)}
-              className="inline-flex h-8 items-center gap-1.5 rounded-[9px] border border-[#3B3C55] px-3 font-medium hover:border-[#E4FF1A] cursor-pointer"
-            >
-              <Users className="h-3.5 w-3.5 text-[#B1E4E3]" />
-              Check-In
-            </button>
           </div>
         </div>
       </div>
 
-      <div className="no-print mx-auto max-w-[1180px] px-4 pt-3 grid grid-cols-2 md:grid-cols-5 gap-2.5">
-        <div className="rounded-[18px] bg-[#E4FFE6] px-4 py-3 border border-[#CBE9D3]">
-          <div className="label-caps text-[#127475]">Check-Ins</div>
-          <div className="stat-num text-2xl mt-1">{checkIns.length}</div>
-        </div>
+      <div className="no-print mx-auto max-w-[1180px] px-4 pt-3 grid grid-cols-2 md:grid-cols-4 gap-2.5">
         <div className="rounded-[18px] bg-[#272838] px-4 py-3 text-white">
           <div className="label-caps text-[#B1E4E3]">Ongoing / Courts</div>
           <div className="stat-num text-2xl mt-1 text-[#E4FF1A]">

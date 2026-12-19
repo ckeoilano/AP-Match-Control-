@@ -160,7 +160,7 @@ export const TournamentSetupTab: React.FC = () => {
         time: '17:00',
         durationMin: awardMin || 15,
         eventId: null,
-        courtId: courts[0]?.id ?? null,
+        courtId: null,
       },
     ]);
   };
@@ -206,7 +206,7 @@ export const TournamentSetupTab: React.FC = () => {
             time: slot.time || '17:00',
             durationMin: Math.max(5, slot.durationMin || awardMin || 15),
             eventId: slot.eventId || null,
-            courtId: slot.courtId || courts[0]?.id || null,
+            courtId: slot.courtId || null,
           }))
         : [
             {
@@ -216,7 +216,7 @@ export const TournamentSetupTab: React.FC = () => {
               time: '17:00',
               durationMin: Math.max(5, awardMin || 15),
               eventId: null,
-              courtId: courts[0]?.id ?? null,
+              courtId: null,
             },
           ];
 
@@ -289,7 +289,7 @@ export const TournamentSetupTab: React.FC = () => {
           return {
             schedule_version_id: activeScheduleVersion.id,
             block_type: 'Awarding' as const,
-            court_id: slot.courtId || courts[0]?.id || null,
+            court_id: slot.courtId || null,
             event_id: slot.eventId || null,
             starts_at: ceremonyStart.toISOString(),
             ends_at: ceremonyEnd.toISOString(),
@@ -318,7 +318,12 @@ export const TournamentSetupTab: React.FC = () => {
         max_wait_minutes: maxWait,
         awarding_mode: awardMode,
         awarding_slots: useSpecificTime
-          ? normalizedSlots.map((s) => `${s.label} (${s.date} ${s.time})`)
+          ? normalizedSlots.map((s) => {
+              const courtName = s.courtId
+                ? (courts.find((c) => c.id === s.courtId)?.name ?? 'Court')
+                : 'All Courts';
+              return `${s.label} (${s.date} ${s.time} · ${courtName})`;
+            })
           : null,
       },
     });
@@ -791,75 +796,94 @@ export const TournamentSetupTab: React.FC = () => {
               {awardSlots.map((slot, idx) => (
                 <div
                   key={slot.id}
-                  className="rounded-[18px] bg-white p-3.5 border border-[#CBE9D3] grid grid-cols-1 sm:grid-cols-12 gap-3 items-end"
+                  className="rounded-[18px] bg-white p-3.5 border border-[#CBE9D3] space-y-3"
                 >
-                  <div className="sm:col-span-3">
-                    <label className="block label-caps text-[#565A70] mb-1">Ceremony Title</label>
-                    <input
-                      type="text"
-                      value={slot.label}
-                      onChange={(e) => updateAwardSlot(idx, { label: e.target.value })}
-                      placeholder="Awarding Ceremony"
-                      className="h-9 w-full rounded-full border border-[#CBE9D3] px-3.5 text-xs bg-white"
-                    />
+                  <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-end">
+                    <div className="sm:col-span-5">
+                      <label className="block label-caps text-[#565A70] mb-1">Ceremony Title</label>
+                      <input
+                        type="text"
+                        value={slot.label}
+                        onChange={(e) => updateAwardSlot(idx, { label: e.target.value })}
+                        placeholder="Awarding Ceremony"
+                        className="h-9 w-full rounded-full border border-[#CBE9D3] px-3.5 text-xs bg-white"
+                      />
+                    </div>
+                    <div className="sm:col-span-3">
+                      <label className="block label-caps text-[#565A70] mb-1">Court / Area</label>
+                      <select
+                        value={slot.courtId ?? ''}
+                        onChange={(e) => updateAwardSlot(idx, { courtId: e.target.value || null })}
+                        className="h-9 w-full rounded-full border border-[#CBE9D3] px-3 text-xs bg-white"
+                      >
+                        <option value="">All Courts</option>
+                        {courts.map((c) => (
+                          <option key={c.id} value={c.id}>
+                            {c.name}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div className="sm:col-span-3">
+                      <label className="block label-caps text-[#565A70] mb-1">Event Scope</label>
+                      <select
+                        value={slot.eventId ?? ''}
+                        onChange={(e) => updateAwardSlot(idx, { eventId: e.target.value || null })}
+                        className="h-9 w-full rounded-full border border-[#CBE9D3] px-3 text-xs bg-white"
+                      >
+                        <option value="">All Events</option>
+                        {events.map((ev) => (
+                          <option key={ev.id} value={ev.id}>
+                            {ev.label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div className="sm:col-span-1 flex justify-end">
+                      <button
+                        type="button"
+                        disabled={awardSlots.length <= 1}
+                        onClick={() => removeAwardSlot(idx)}
+                        title="Remove awarding slot"
+                        className="inline-flex h-9 w-9 items-center justify-center rounded-full border border-red-200 text-red-600 hover:bg-red-50 disabled:opacity-35 cursor-pointer"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
                   </div>
-                  <div className="sm:col-span-2">
-                    <label className="block label-caps text-[#565A70] mb-1">Date</label>
-                    <input
-                      type="date"
-                      min={tStart}
-                      max={tEnd}
-                      value={slot.date || tEnd || tStart}
-                      onChange={(e) => updateAwardSlot(idx, { date: e.target.value })}
-                      className="h-9 w-full rounded-full border border-[#CBE9D3] px-3 text-xs bg-white"
-                    />
-                  </div>
-                  <div className="sm:col-span-2">
-                    <label className="block label-caps text-[#565A70] mb-1">Time</label>
-                    <input
-                      type="time"
-                      value={slot.time}
-                      onChange={(e) => updateAwardSlot(idx, { time: e.target.value })}
-                      className="h-9 w-full rounded-full border border-[#CBE9D3] px-3 text-xs font-mono-num bg-white"
-                    />
-                  </div>
-                  <div className="sm:col-span-2">
-                    <label className="block label-caps text-[#565A70] mb-1">Minutes</label>
-                    <input
-                      type="number"
-                      min={5}
-                      value={slot.durationMin}
-                      onChange={(e) =>
-                        updateAwardSlot(idx, { durationMin: Number(e.target.value) })
-                      }
-                      className="h-9 w-full rounded-full border border-[#CBE9D3] px-3 text-xs font-mono-num bg-white"
-                    />
-                  </div>
-                  <div className="sm:col-span-2">
-                    <label className="block label-caps text-[#565A70] mb-1">Event Scope</label>
-                    <select
-                      value={slot.eventId ?? ''}
-                      onChange={(e) => updateAwardSlot(idx, { eventId: e.target.value || null })}
-                      className="h-9 w-full rounded-full border border-[#CBE9D3] px-3 text-xs bg-white"
-                    >
-                      <option value="">All Events</option>
-                      {events.map((ev) => (
-                        <option key={ev.id} value={ev.id}>
-                          {ev.label}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                  <div className="sm:col-span-1 flex justify-end">
-                    <button
-                      type="button"
-                      disabled={awardSlots.length <= 1}
-                      onClick={() => removeAwardSlot(idx)}
-                      title="Remove awarding slot"
-                      className="inline-flex h-9 w-9 items-center justify-center rounded-full border border-red-200 text-red-600 hover:bg-red-50 disabled:opacity-35 cursor-pointer"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </button>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-end">
+                    <div>
+                      <label className="block label-caps text-[#565A70] mb-1">Date</label>
+                      <input
+                        type="date"
+                        min={tStart}
+                        max={tEnd}
+                        value={slot.date || tEnd || tStart}
+                        onChange={(e) => updateAwardSlot(idx, { date: e.target.value })}
+                        className="h-9 w-full rounded-full border border-[#CBE9D3] px-3 text-xs bg-white"
+                      />
+                    </div>
+                    <div>
+                      <label className="block label-caps text-[#565A70] mb-1">Time</label>
+                      <input
+                        type="time"
+                        value={slot.time}
+                        onChange={(e) => updateAwardSlot(idx, { time: e.target.value })}
+                        className="h-9 w-full rounded-full border border-[#CBE9D3] px-3 text-xs font-mono-num bg-white"
+                      />
+                    </div>
+                    <div>
+                      <label className="block label-caps text-[#565A70] mb-1">Minutes</label>
+                      <input
+                        type="number"
+                        min={5}
+                        value={slot.durationMin}
+                        onChange={(e) =>
+                          updateAwardSlot(idx, { durationMin: Number(e.target.value) })
+                        }
+                        className="h-9 w-full rounded-full border border-[#CBE9D3] px-3 text-xs font-mono-num bg-white"
+                      />
+                    </div>
                   </div>
                 </div>
               ))}

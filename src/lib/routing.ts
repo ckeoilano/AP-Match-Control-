@@ -3,6 +3,7 @@ export type AppRoute =
   | { view: 'auth' }
   | { view: 'admin'; tab?: string }
   | { view: 'tournament-public'; slug: string; section?: string }
+  | { view: 'tournament-schedule'; slug: string }
   | { view: 'tournament-board'; slug: string }
   | { view: 'tournament-checkin'; slug: string; token?: string }
   | { view: 'tournament-umpire'; slug: string; token?: string; umpireId?: string }
@@ -86,6 +87,7 @@ export function parseRoute(pathname: string = window.location.pathname, search: 
   if (segments[0] === 't' && segments[1]) {
     const slug = safeDecodeSegment(segments[1]);
     const sub = segments[2];
+    if (sub === 'schedule') return { view: 'tournament-schedule', slug };
     if (sub === 'board') return { view: 'tournament-board', slug };
     if (sub === 'checkin') {
       return { view: 'tournament-checkin', slug, token: params.get('token') ?? undefined };
@@ -115,6 +117,7 @@ export function parseRoute(pathname: string = window.location.pathname, search: 
   // Subdomain-scoped environment (tournament-a.example.com)
   if (subdomainSlug) {
     const subAction = segments[0];
+    if (subAction === 'schedule') return { view: 'tournament-schedule', slug: subdomainSlug };
     if (subAction === 'board') return { view: 'tournament-board', slug: subdomainSlug };
     if (subAction === 'checkin') {
       return { view: 'tournament-checkin', slug: subdomainSlug, token: params.get('token') ?? undefined };

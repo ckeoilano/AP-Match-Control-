@@ -1141,6 +1141,71 @@ export function getConsecutiveBreakMs(minRestMs: number, transferMs: number): nu
   return Math.max(10 * 60_000, minRestMs + transferMs + 5 * 60_000);
 }
 
+function normalizePersonName(value?: string | null): string {
+  if (!value) return '';
+  return value
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function getBestNormalizedPlayerName(p: {
+  first_name?: string | null;
+  middle_name?: string | null;
+  last_name?: string | null;
+  display_name?: string | null;
+}): string {
+  const firstLast = normalizePersonName([p.first_name, p.last_name].filter(Boolean).join(' '));
+  if (firstLast && firstLast.includes(' ') && firstLast.length >= 4) return firstLast;
+  const display = normalizePersonName(p.display_name);
+  if (display && display.includes(' ') && display.length >= 4) return display;
+  const full = normalizePersonName(
+    [p.first_name, p.middle_name, p.last_name].filter(Boolean).join(' ')
+  );
+  if (full && full.includes(' ') && full.length >= 4) return full;
+  return '';
+}
+
+function getPlayerIdentityKeys(p: {
+  id: string;
+  merged_into_player_id?: string | null;
+  first_name?: string | null;
+  middle_name?: string | null;
+  last_name?: string | null;
+  display_name?: string | null;
+}): string[] {
+  const keys = new Set<string>();
+  const resolvedId = p.merged_into_player_id || p.id;
+  if (resolvedId) keys.add(`id:${resolvedId}`);
+  const normName = getBestNormalizedPlayerName(p);
+  if (normName) keys.add(`name:${normName}`);
+  return Array.from(keys);
+}
+
+function getCanonicalPlayerKey(p: {
+  id: string;
+  merged_into_player_id?: string | null;
+  first_name?: string | null;
+  middle_name?: string | null;
+  last_name?: string | null;
+  display_name?: string | null;
+}): string {
+  const normName = getBestNormalizedPlayerName(p);
+  if (normName) return `name:${normName}`;
+  return `id:${p.merged_into_player_id || p.id}`;
+}
+
+function parseEntryFallbackNames(rawLabel?: string | null): string[] {
+  if (!rawLabel) return [];
+  return rawLabel
+    .split(/\s*(?:\/|&|\+|\band\b)\s*/i)
+    .map((part) => normalizePersonName(part))
+    .filter((name) => Boolean(name && name.includes(' ') && name.length >= 4));
+}
+
 function getEntryPairKey(
   part: (MatchParticipant & { entry?: HydratedEntry }) | undefined,
   entryMap?: Map<string, HydratedEntry>
@@ -1149,10 +1214,14 @@ function getEntryPairKey(
   const hydratedEnt = part.entry ?? (part.entry_id ? entryMap?.get(part.entry_id) : undefined);
   if (hydratedEnt?.players && hydratedEnt.players.length > 0) {
     return hydratedEnt.players
-      .map((p) => p.id)
+      .map((p) => getCanonicalPlayerKey(p))
       .slice()
       .sort()
       .join('|');
+  }
+  const fallbackNames = parseEntryFallbackNames(hydratedEnt?.team_name || hydratedEnt?.label);
+  if (fallbackNames.length > 0) {
+    return fallbackNames.slice().sort().join('|');
   }
   if (part.entry_id) {
     return `entry:${part.entry_id}`;
@@ -1590,9 +1659,16 @@ export function generateAutomatedSchedule(params: {
     [m.participantA, m.participantB].forEach((part) => {
       const hydratedEnt = part?.entry ?? (part?.entry_id ? entryMap.get(part.entry_id) : undefined);
       if (hydratedEnt?.players && hydratedEnt.players.length > 0) {
-        hydratedEnt.players.forEach((p) => ids.add(p.id));
-      } else if (part?.entry_id) {
-        ids.add(`entry:${part.entry_id}`);
+        hydratedEnt.players.forEach((p) => {
+          getPlayerIdentityKeys(p).forEach((k) => ids.add(k));
+        });
+      } else {
+        const parsedNames = parseEntryFallbackNames(hydratedEnt?.team_name || hydratedEnt?.label);
+        if (parsedNames.length > 0) {
+          parsedNames.forEach((n) => ids.add(`name:${n}`));
+        } else if (part?.entry_id) {
+          ids.add(`entry:${part.entry_id}`);
+        }
       }
     });
     return Array.from(ids);
@@ -3264,7 +3340,7 @@ export function generateAutomatedSchedule(params: {
       blocks.push({
         schedule_version_id: scheduleVersionId,
         block_type: 'Awarding',
-        court_id: slot.courtId || activeCourts[0].id,
+        court_id: slot.courtId || null,
         event_id: slot.eventId || null,
         starts_at: new Date(ceremonyStart).toISOString(),
         ends_at: new Date(ceremonyStart + slotDurationMs).toISOString(),
@@ -3378,9 +3454,16 @@ export function detectScheduleFlags(
     const set = new Set<string>();
     [m.participantA, m.participantB].forEach((part) => {
       if (part?.entry?.players && part.entry.players.length > 0) {
-        part.entry.players.forEach((p) => set.add(p.id));
-      } else if (part?.entry_id) {
-        set.add(`entry:${part.entry_id}`);
+        part.entry.players.forEach((p) => {
+          getPlayerIdentityKeys(p).forEach((k) => set.add(k));
+        });
+      } else {
+        const parsedNames = parseEntryFallbackNames(part?.entry?.team_name || part?.entry?.label);
+        if (parsedNames.length > 0) {
+          parsedNames.forEach((n) => set.add(`name:${n}`));
+        } else if (part?.entry_id) {
+          set.add(`entry:${part.entry_id}`);
+        }
       }
     });
     return set;
@@ -3671,12 +3754,24 @@ export function detectScheduleFlagDetails(
     const map = new Map<string, string>();
     [m.participantA, m.participantB].forEach((part) => {
       if (part?.entry?.players && part.entry.players.length > 0) {
-        part.entry.players.forEach((p) => map.set(p.id, formatPerson(p)));
-      } else if (part?.entry_id) {
-        map.set(
-          `entry:${part.entry_id}`,
-          part.entry?.team_name || part.entry?.label || part.entry?.reference_code || 'Entry'
-        );
+        part.entry.players.forEach((p) => {
+          const display = formatPerson(p);
+          getPlayerIdentityKeys(p).forEach((k) => map.set(k, display));
+        });
+      } else {
+        const rawLabel = part?.entry?.team_name || part?.entry?.label || '';
+        const parsedNames = parseEntryFallbackNames(rawLabel);
+        if (parsedNames.length > 0) {
+          const parts = rawLabel.split(/\s*(?:\/|&|\+|\band\b)\s*/i).map((s) => s.trim());
+          parsedNames.forEach((norm, idx) => {
+            map.set(`name:${norm}`, parts[idx] || norm);
+          });
+        } else if (part?.entry_id) {
+          map.set(
+            `entry:${part.entry_id}`,
+            rawLabel || part.entry?.reference_code || 'Entry'
+          );
+        }
       }
     });
     return map;

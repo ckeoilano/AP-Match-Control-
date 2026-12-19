@@ -695,25 +695,154 @@ export const DrawsAndScheduleTab: React.FC = () => {
     currentPoolId: string
   ) => {
     setOpenMoveMenuId(null);
-    if (newPoolId === currentPoolId) return;
+    if (newPoolId === currentPoolId || movingEntryId) return;
+
+    const sourcePool = pools.find((p) => p.id === currentPoolId);
+    const targetPool = pools.find((p) => p.id === newPoolId);
+    const sourcePoolName = sourcePool?.name ?? 'current pool';
+    const targetPoolName = targetPool?.name ?? 'target pool';
+    const localMovingRow = poolEntries.find((pe) => pe.id === poolEntryId);
+    const movingEntryObj = localMovingRow
+      ? entries.find((e) => e.id === localMovingRow.entry_id)
+      : undefined;
+    const entryLabel = movingEntryObj?.label || 'Entry';
 
     setMovingEntryId(poolEntryId);
-    const nextPos = poolEntries.filter((pe) => pe.pool_id === newPoolId).length + 1;
-    const { error } = await supabase
-      .from('pool_entries')
-      .update({ pool_id: newPoolId, position: nextPos })
-      .eq('id', poolEntryId);
+    setNotice(null);
 
-    setMovingEntryId(null);
-    if (error) {
-      setNotice(`Could not move entry to selected pool: ${error.message}`);
-      return;
-    }
+    try {
+      // Fetch fresh rows for both pools so rapid transfers never collide on stale state.
+      const { data: latestRows, error: fetchErr } = await supabase
+        .from('pool_entries')
+        .select('id, pool_id, entry_id, position')
+        .in('pool_id', [newPoolId, currentPoolId]);
 
-    if (matches.some((m) => m.event_id === eventId)) {
-      setDirtyMatchEventIds((prev) => ({ ...prev, [eventId]: true }));
+      if (fetchErr) {
+        setNotice(`Could not load pools to move ${entryLabel}: ${fetchErr.message}`);
+        return;
+      }
+
+      const rows = (latestRows ?? []) as Array<{
+        id: string;
+        pool_id: string;
+        entry_id: string;
+        position: number;
+      }>;
+      const sourceRows = rows.filter((row) => row.pool_id === currentPoolId);
+      const targetRows = rows.filter((row) => row.pool_id === newPoolId);
+      const movingRow = sourceRows.find((row) => row.id === poolEntryId) ?? localMovingRow;
+
+      if (!movingRow) {
+        setNotice(`${entryLabel} is no longer in ${sourcePoolName}. Refreshing draws.`);
+        await refreshActiveTournament();
+        return;
+      }
+
+      if (targetRows.some((row) => row.entry_id === movingRow.entry_id && row.id !== poolEntryId)) {
+        setNotice(`${entryLabel} is already in ${targetPoolName}.`);
+        return;
+      }
+
+      const maxTargetPos = targetRows.reduce(
+        (max, row) => Math.max(max, Number(row.position) || 0),
+        0
+      );
+      const nextPos = maxTargetPos + 1;
+
+      let { error: updateErr } = await supabase
+        .from('pool_entries')
+        .update({ pool_id: newPoolId, position: nextPos })
+        .eq('id', poolEntryId);
+
+      // Retry once with a fresh higher position if a concurrent update hit a position unique key.
+      if (
+        updateErr &&
+        (updateErr.code === '23505' || /position|unique|duplicate/i.test(updateErr.message)) &&
+        !/entry_id/i.test(updateErr.message)
+      ) {
+        const { data: refreshedTarget } = await supabase
+          .from('pool_entries')
+          .select('position')
+          .eq('pool_id', newPoolId);
+        const refreshedMax = ((refreshedTarget ?? []) as Array<{ position: number }>).reduce(
+          (max, row) => Math.max(max, Number(row.position) || 0),
+          nextPos
+        );
+        const retryResult = await supabase
+          .from('pool_entries')
+          .update({ pool_id: newPoolId, position: refreshedMax + 1 })
+          .eq('id', poolEntryId);
+        updateErr = retryResult.error;
+      }
+
+      if (updateErr) {
+        setNotice(`Could not move ${entryLabel} to ${targetPoolName}: ${updateErr.message}`);
+        return;
+      }
+
+      // Compact remaining source pool positions sequentially (1..N) to eliminate gaps.
+      const remainingSource = sourceRows
+        .filter((row) => row.id !== poolEntryId)
+        .sort(
+          (a, b) => (Number(a.position) || 0) - (Number(b.position) || 0) || a.id.localeCompare(b.id)
+        );
+
+      const seenSourcePositions = new Set<number>();
+      const hasDuplicates = remainingSource.some((row) => {
+        const pos = Number(row.position);
+        if (seenSourcePositions.has(pos)) return true;
+        seenSourcePositions.add(pos);
+        return false;
+      });
+      const needsTempBump =
+        hasDuplicates || remainingSource.some((row, idx) => Number(row.position) < idx + 1);
+
+      if (needsTempBump) {
+        const bumpBase =
+          remainingSource.reduce((max, row) => Math.max(max, Number(row.position) || 0), 0) + 100;
+        for (let i = 0; i < remainingSource.length; i++) {
+          await supabase
+            .from('pool_entries')
+            .update({ position: bumpBase + i + 1 })
+            .eq('id', remainingSource[i].id);
+        }
+        for (let i = 0; i < remainingSource.length; i++) {
+          await supabase
+            .from('pool_entries')
+            .update({ position: i + 1 })
+            .eq('id', remainingSource[i].id);
+        }
+      } else {
+        for (let i = 0; i < remainingSource.length; i++) {
+          const expectedPos = i + 1;
+          if (Number(remainingSource[i].position) !== expectedPos) {
+            await supabase
+              .from('pool_entries')
+              .update({ position: expectedPos })
+              .eq('id', remainingSource[i].id);
+          }
+        }
+      }
+
+      const hasMatches = matches.some((m) => m.event_id === eventId);
+      if (hasMatches) {
+        setDirtyMatchEventIds((prev) => ({ ...prev, [eventId]: true }));
+      }
+      setNotice(
+        `Moved ${entryLabel} from ${sourcePoolName} to ${targetPoolName}.${
+          hasMatches ? ' Click Update Matches to refresh fixtures.' : ''
+        }`
+      );
+      await refreshActiveTournament();
+    } catch (err) {
+      setNotice(
+        `Could not move ${entryLabel} to ${targetPoolName}: ${
+          err instanceof Error ? err.message : 'Unexpected error'
+        }`
+      );
+    } finally {
+      setMovingEntryId(null);
     }
-    await refreshActiveTournament();
   };
 
   const handleVerifyEventDraw = async (eventId: string, label: string) => {
@@ -996,7 +1125,7 @@ export const DrawsAndScheduleTab: React.FC = () => {
               {eventsWithDraws.map((ev) => {
                 const evPools = pools
                   .filter((p) => p.event_id === ev.id)
-                  .sort((a, b) => a.display_order - b.display_order);
+                  .sort((a, b) => a.display_order - b.display_order || a.name.localeCompare(b.name));
                 const evMatches = matches
                   .filter((m) => m.event_id === ev.id)
                   .sort((a, b) => a.match_number - b.match_number);
@@ -1093,7 +1222,7 @@ export const DrawsAndScheduleTab: React.FC = () => {
                         {evPools.map((pool) => {
                           const items = poolEntries
                             .filter((pe) => pe.pool_id === pool.id)
-                            .sort((a, b) => a.position - b.position);
+                            .sort((a, b) => a.position - b.position || a.id.localeCompare(b.id));
                           const rrLegs = getPoolRrLegs(pool.id);
                           return (
                             <div
@@ -1169,7 +1298,7 @@ export const DrawsAndScheduleTab: React.FC = () => {
                                         <div className="relative shrink-0">
                                           <button
                                             type="button"
-                                            disabled={isMoving}
+                                            disabled={Boolean(movingEntryId)}
                                             onClick={() =>
                                               setOpenMoveMenuId((prev) =>
                                                 prev === pe.id ? null : pe.id

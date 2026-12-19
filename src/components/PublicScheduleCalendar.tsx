@@ -917,6 +917,39 @@ export const PublicScheduleCalendar: React.FC<PublicScheduleCalendarProps> = ({
                   </div>
                 );
               })}
+
+              {/* All-Courts Awarding / Ceremony Spanning Banners */}
+              {dayScheduleBlocks
+                .filter((b) => !b.court_id)
+                .map((b) => {
+                  const bStartMs = new Date(b.starts_at).getTime();
+                  const bEndMs = new Date(b.ends_at).getTime();
+                  const topPx = timeToY(bStartMs);
+                  const heightPx = Math.max(28, timeToY(bEndMs) - topPx);
+                  return (
+                    <div
+                      key={b.id}
+                      style={{
+                        top: `${topPx + 1}px`,
+                        height: `${heightPx - 2}px`,
+                        left: '68px',
+                        right: '4px',
+                      }}
+                      className="absolute z-[12] border border-[#127475]/45 border-l-4 border-l-[#127475] bg-[#E4FFE6]/95 px-2.5 py-1 text-[10.5px] font-semibold text-[#127475] flex items-center justify-between gap-2 overflow-hidden"
+                    >
+                      <span className="inline-flex items-center gap-1.5 min-w-0 truncate">
+                        <Award className="h-3.5 w-3.5 shrink-0" />
+                        <span className="truncate">{b.label || b.block_type}</span>
+                        <span className="text-[9.5px] font-bold uppercase tracking-wider border-l border-[#127475]/30 pl-2 shrink-0">
+                          All Courts
+                        </span>
+                      </span>
+                      <span className="font-mono-num text-[9.5px] shrink-0">
+                        {formatDisplayTime(bStartMs)}–{formatDisplayTime(bEndMs)}
+                      </span>
+                    </div>
+                  );
+                })}
             </div>
           </div>
         </div>

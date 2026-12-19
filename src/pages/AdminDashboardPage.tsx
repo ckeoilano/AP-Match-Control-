@@ -59,7 +59,6 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ slug, in
     dbError,
     courts,
     matches,
-    checkIns,
     umpires,
     scheduleVersions,
     activeScheduleVersion,
@@ -679,13 +678,6 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ slug, in
               </button>
               <button
                 type="button"
-                onClick={() => navigate(`${base}/checkin`)}
-                className="inline-flex h-8 items-center rounded-[9px] border border-[#3B3C55] px-3 font-medium hover:border-[#E4FF1A] cursor-pointer"
-              >
-                Check-In
-              </button>
-              <button
-                type="button"
                 onClick={() => signOut()}
                 title={`Signed in as ${profile?.email || user.email} (ID: ${profile?.id || user.id})`}
                 className="inline-flex h-8 items-center gap-1.5 rounded-[9px] border border-[#3B3C55] px-3 font-medium text-[#B1E4E3] hover:border-[#E4FF1A] hover:text-white cursor-pointer"
@@ -723,11 +715,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ slug, in
 
       {/* Live Operational KPI Bento Row */}
       {activeTournament && (
-        <div className="no-print mx-auto max-w-[1180px] px-4 pt-3 grid grid-cols-2 md:grid-cols-5 gap-2.5">
-          <div className="rounded-[18px] bg-[#E4FFE6] px-4 py-3 border border-[#CBE9D3]">
-            <div className="label-caps text-[#127475]">Check-Ins</div>
-            <div className="stat-num text-2xl mt-1">{checkIns.length}</div>
-          </div>
+        <div className="no-print mx-auto max-w-[1180px] px-4 pt-3 grid grid-cols-2 md:grid-cols-4 gap-2.5">
           <div className="rounded-[18px] bg-[#272838] px-4 py-3 text-white">
             <div className="label-caps text-[#B1E4E3]">Ongoing / Courts</div>
             <div className="stat-num text-2xl mt-1 text-[#E4FF1A]">
@@ -1032,14 +1020,14 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ slug, in
                     url: `${shareOrigin}${activeTournamentPathBase}`,
                   },
                   {
+                    key: 'pub-schedule',
+                    label: 'Schedule Only (Players)',
+                    url: `${shareOrigin}${activeTournamentPathBase}/schedule`,
+                  },
+                  {
                     key: 'pub-board',
                     label: 'Live TV Court Board',
                     url: `${shareOrigin}${activeTournamentPathBase}/board`,
-                  },
-                  {
-                    key: 'pub-checkin',
-                    label: 'Registration Booth Check-In',
-                    url: `${shareOrigin}${activeTournamentPathBase}/checkin`,
                   },
                 ].map((item) => (
                   <div

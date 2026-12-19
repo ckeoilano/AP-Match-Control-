@@ -17,13 +17,16 @@ import {
   Copy,
   Download,
   Edit3,
+  Eraser,
   GripHorizontal,
+  GripVertical,
   History,
   ListOrdered,
   Lock,
   Printer,
   RotateCcw,
   Save,
+  Search,
   ShieldCheck,
   SlidersHorizontal,
   Sparkles,
@@ -54,9 +57,12 @@ import {
   scheduleBlocksToAwardingSlots,
   VALIDATED_OVERRIDE_REASON,
   type PrescheduleConfig,
+  type PreschedulePin,
 } from '../../lib/tournamentEngine';
 import { hasMatchProgress, resetTournamentMatchProgress } from '../../lib/resetMatchProgress';
 import { supabase } from '../../lib/supabase';
+import { copyTextToClipboard, getRecommendedShareOrigin } from '../../lib/clipboard';
+import { tournamentBasePath } from '../../lib/routing';
 import { extractUmpireTokenHashes } from '../../lib/umpireLinks';
 import type {
   HydratedMatch,
@@ -148,26 +154,67 @@ function computeOverlapLanes(
   return result;
 }
 
-interface ActivePointerDrag {
-  mode: 'move' | 'resize';
-  item: ScheduleItem;
-  startX: number;
-  startY: number;
-  grabOffsetY: number;
-  initialStartMs: number;
-  initialEndMs: number;
-  initialEndY: number;
-  durationMs: number;
-  activated: boolean;
+const STAGE_SORT_ORDER: Record<string, number> = {
+  'Round Robin': 0,
+  Quarterfinal: 1,
+  Semifinal: 2,
+  Bronze: 3,
+  Gold: 4,
+};
+
+function estimateMatchDurationMinutes(match: HydratedMatch): number {
+  const baseEventMin = match.event?.estimated_match_minutes ?? 25;
+  const evBestOf = match.event?.match_format?.best_of ?? 1;
+  const matchBestOf = match.match_format?.best_of ?? evBestOf;
+  const expectedGamesFor = (bo: number) => (bo >= 5 ? 3 : bo >= 3 ? 2 : 1);
+  let scaledMinutes = baseEventMin;
+  if (matchBestOf > evBestOf) {
+    scaledMinutes = Math.max(
+      baseEventMin,
+      Math.round(baseEventMin * (expectedGamesFor(matchBestOf) / expectedGamesFor(evBestOf)))
+    );
+  } else if (matchBestOf < evBestOf) {
+    scaledMinutes = Math.max(
+      15,
+      Math.round(baseEventMin * (expectedGamesFor(matchBestOf) / expectedGamesFor(evBestOf)))
+    );
+  } else if (matchBestOf > 1 && baseEventMin <= 35) {
+    scaledMinutes = baseEventMin * expectedGamesFor(matchBestOf);
+  }
+  return Math.max(MIN_DURATION_MINUTES, Math.round(scaledMinutes / SNAP_MINUTES) * SNAP_MINUTES);
 }
 
+type ActivePointerDrag =
+  | {
+      mode: 'move' | 'resize';
+      item: ScheduleItem;
+      startX: number;
+      startY: number;
+      grabOffsetY: number;
+      initialStartMs: number;
+      initialEndMs: number;
+      initialEndY: number;
+      durationMs: number;
+      activated: boolean;
+    }
+  | {
+      mode: 'place';
+      match: HydratedMatch;
+      startX: number;
+      startY: number;
+      durationMs: number;
+      activated: boolean;
+    };
+
 interface DragPreviewState {
-  mode: 'move' | 'resize';
+  mode: 'move' | 'resize' | 'place';
   itemId: string;
+  matchId?: string;
   courtId: string;
   startMs: number;
   endMs: number;
   flags: string[];
+  overUnscheduledTray?: boolean;
 }
 
 interface CardContextMenuState {
@@ -177,6 +224,72 @@ interface CardContextMenuState {
   matchNumber: number;
   courtName: string;
   flags: string[];
+}
+
+type ScheduleUndoSnapshot =
+  | {
+      kind: 'clear';
+      tournamentId: string;
+      createdAt: number;
+      createdVersionId: string;
+      previousVersionId: string | null;
+      previousPreschedule: PrescheduleConfig;
+      previousMatchCourts: Array<{ id: string; court_id: string | null }>;
+    }
+  | {
+      kind: 'reset';
+      tournamentId: string;
+      createdAt: number;
+      previousVersionId: string | null;
+      previousPreschedule: PrescheduleConfig;
+      scheduleVersions: Array<Record<string, unknown>>;
+      scheduleItems: Array<Record<string, unknown>>;
+      scheduleBlocks: Array<Record<string, unknown>>;
+      matches: Array<{
+        id: string;
+        status: string;
+        court_id: string | null;
+        actual_start_at: string | null;
+        actual_end_at: string | null;
+        court_released_at: string | null;
+        winner_entry_id: string | null;
+      }>;
+      matchParticipants: Array<{ id: string; entry_id: string | null }>;
+      matchGames: Array<Record<string, unknown>>;
+      matchUmpires: Array<Record<string, unknown>>;
+      standings: Array<Record<string, unknown>>;
+      eventAwards: Array<Record<string, unknown>>;
+      events: Array<{ id: string; status: string }>;
+      umpires: Array<{ id: string; status: string }>;
+    };
+
+function getScheduleUndoStorageKey(tournamentId: string): string {
+  return `arenapro_schedule_undo_${tournamentId}`;
+}
+
+function readScheduleUndoSnapshot(tournamentId: string): ScheduleUndoSnapshot | null {
+  try {
+    const raw = sessionStorage.getItem(getScheduleUndoStorageKey(tournamentId));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as ScheduleUndoSnapshot;
+    if (!parsed || parsed.tournamentId !== tournamentId) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function saveScheduleUndoSnapshot(tournamentId: string, snap: ScheduleUndoSnapshot | null): void {
+  try {
+    const key = getScheduleUndoStorageKey(tournamentId);
+    if (!snap) {
+      sessionStorage.removeItem(key);
+    } else {
+      sessionStorage.setItem(key, JSON.stringify(snap));
+    }
+  } catch {
+    // ignore storage quota errors
+  }
 }
 
 function getScheduleDraftName(sv: ScheduleVersion | null | undefined): string {
@@ -259,13 +372,26 @@ export const CourtScheduleTab: React.FC = () => {
   const [selectedDate, setSelectedDate] = useState<string>('');
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
+  const [confirmClearOpen, setConfirmClearOpen] = useState(false);
   const [confirmResetOpen, setConfirmResetOpen] = useState(false);
+  const [undoSnapshot, setUndoSnapshot] = useState<ScheduleUndoSnapshot | null>(null);
   const [confirmResetMatchId, setConfirmResetMatchId] = useState<string | null>(null);
   const [pendingAutoSchedule, setPendingAutoSchedule] = useState<{
     overrideSettings?: TournamentSettings;
     overridePreschedule?: PrescheduleConfig;
   } | null>(null);
   const [optimisticItems, setOptimisticItems] = useState<Record<string, ScheduleItem>>({});
+  const [optimisticAddedItems, setOptimisticAddedItems] = useState<ScheduleItem[]>([]);
+  const [optimisticRemovedIds, setOptimisticRemovedIds] = useState<string[]>([]);
+  const [unscheduledTrayOpen, setUnscheduledTrayOpen] = useState(true);
+  const [unscheduledSearch, setUnscheduledSearch] = useState('');
+  const [placingMatchId, setPlacingMatchId] = useState<string | null>(null);
+  const [unscheduledGhost, setUnscheduledGhost] = useState<{
+    match: HydratedMatch;
+    x: number;
+    y: number;
+    overGrid: boolean;
+  } | null>(null);
   const [dragPreview, setDragPreview] = useState<DragPreviewState | null>(null);
   const [measuredCardHeights, setMeasuredCardHeights] = useState<Record<string, number>>({});
 
@@ -299,6 +425,7 @@ export const CourtScheduleTab: React.FC = () => {
   const [printModalOpen, setPrintModalOpen] = useState(false);
   const [printBlockedNotice, setPrintBlockedNotice] = useState(false);
   const [printScope, setPrintScope] = useState<'day' | 'all'>('day');
+  const [copiedPlayerLink, setCopiedPlayerLink] = useState(false);
 
   const [awardModal, setAwardModal] = useState<{
     id?: string;
@@ -311,6 +438,7 @@ export const CourtScheduleTab: React.FC = () => {
   } | null>(null);
 
   const gridBodyRef = useRef<HTMLDivElement | null>(null);
+  const unscheduledTrayRef = useRef<HTMLDivElement | null>(null);
   const courtColumnRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const cardContentRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const activeDragRef = useRef<ActivePointerDrag | null>(null);
@@ -341,11 +469,29 @@ export const CourtScheduleTab: React.FC = () => {
     }, 1800);
   }, []);
 
-  // Merge optimistic updates seamlessly over fetched scheduleItems
+  // Merge optimistic updates, additions, and removals seamlessly over fetched scheduleItems
   const effectiveScheduleItems = useMemo(() => {
-    if (Object.keys(optimisticItems).length === 0) return scheduleItems;
-    return scheduleItems.map((it) => optimisticItems[it.id] ?? it);
-  }, [scheduleItems, optimisticItems]);
+    const removedSet = new Set(optimisticRemovedIds);
+    const base = scheduleItems
+      .filter((it) => !removedSet.has(it.id))
+      .map((it) => optimisticItems[it.id] ?? it);
+    if (optimisticAddedItems.length === 0) return base;
+    const seenIds = new Set(base.map((it) => it.id));
+    const seenMatches = new Set(base.map((it) => it.match_id));
+    const extras = optimisticAddedItems.filter(
+      (it) => !removedSet.has(it.id) && !seenIds.has(it.id) && !seenMatches.has(it.match_id)
+    );
+    return extras.length > 0 ? [...base, ...extras] : base;
+  }, [scheduleItems, optimisticItems, optimisticAddedItems, optimisticRemovedIds]);
+
+  const activePrescheduleConfig = useMemo(
+    () =>
+      activeTournament
+        ? readPrescheduleConfig(activeTournament.id, activeScheduleVersion?.generation_settings)
+        : { eventOrder: [], enforceEventOrder: false, matchOrder: [], pinnedMatches: [] },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [activeTournament?.id, activeScheduleVersion?.generation_settings, prescheduleNonce]
+  );
 
   const activeCourts = useMemo(
     () => courts.filter((c) => c.is_active).sort((a, b) => a.display_order - b.display_order),
@@ -366,6 +512,14 @@ export const CourtScheduleTab: React.FC = () => {
     setConfirmResetMatchId(null);
   }, [editingItem?.id]);
 
+  useEffect(() => {
+    if (!activeTournament?.id) {
+      setUndoSnapshot(null);
+      return;
+    }
+    setUndoSnapshot(readScheduleUndoSnapshot(activeTournament.id));
+  }, [activeTournament?.id]);
+
   const poolMap = useMemo(() => new Map(pools.map((p) => [p.id, p])), [pools]);
 
   const toLocalDateKey = (iso: string) => {
@@ -381,12 +535,22 @@ export const CourtScheduleTab: React.FC = () => {
   const scheduleDates = useMemo(() => {
     const dateSet = new Set<string>();
     if (activeTournament?.start_date) dateSet.add(activeTournament.start_date);
+    if (activeTournament?.end_date && activeTournament.end_date !== activeTournament.start_date) {
+      dateSet.add(activeTournament.end_date);
+    }
     effectiveScheduleItems.forEach((it) => {
       const k = toLocalDateKey(it.planned_start_at);
       if (k) dateSet.add(k);
     });
+    activePrescheduleConfig.pinnedMatches.forEach((p) => {
+      if (p.date) dateSet.add(p.date);
+    });
+    scheduleBlocks.forEach((b) => {
+      const k = toLocalDateKey(b.starts_at);
+      if (k) dateSet.add(k);
+    });
     return Array.from(dateSet).sort();
-  }, [activeTournament, effectiveScheduleItems]);
+  }, [activeTournament, effectiveScheduleItems, activePrescheduleConfig.pinnedMatches, scheduleBlocks]);
 
   const activeDate =
     selectedDate && scheduleDates.includes(selectedDate)
@@ -429,6 +593,68 @@ export const CourtScheduleTab: React.FC = () => {
       return true;
     });
   }, [effectiveScheduleItems, matchMap, catFilter, divFilter]);
+
+  const nonCancelledMatches = useMemo(
+    () => matches.filter((m) => m.status !== 'Cancelled'),
+    [matches]
+  );
+
+  const scheduledMatchIds = useMemo(
+    () => new Set(effectiveScheduleItems.map((it) => it.match_id)),
+    [effectiveScheduleItems]
+  );
+
+  const allUnscheduledMatches = useMemo(() => {
+    const orderIdx = new Map<string, number>();
+    activePrescheduleConfig.eventOrder.forEach((id, i) => orderIdx.set(id, i));
+    return nonCancelledMatches
+      .filter((m) => !scheduledMatchIds.has(m.id))
+      .sort((a, b) => {
+        const oa = orderIdx.get(a.event_id) ?? 9999;
+        const ob = orderIdx.get(b.event_id) ?? 9999;
+        if (oa !== ob) return oa - ob;
+        const sa = STAGE_SORT_ORDER[a.stage] ?? 99;
+        const sb = STAGE_SORT_ORDER[b.stage] ?? 99;
+        if (sa !== sb) return sa - sb;
+        if (a.round_number !== b.round_number) return a.round_number - b.round_number;
+        return a.match_number - b.match_number;
+      });
+  }, [nonCancelledMatches, scheduledMatchIds, activePrescheduleConfig.eventOrder]);
+
+  const unscheduledMatches = useMemo(() => {
+    const q = unscheduledSearch.trim().toLowerCase();
+    return allUnscheduledMatches.filter((m) => {
+      if (catFilter !== 'all' && m.event?.category_id !== catFilter) return false;
+      if (divFilter !== 'all' && m.event?.division_id !== divFilter) return false;
+      if (!q) return true;
+      const catName = m.event?.category?.name ?? '';
+      const divName = m.event?.division?.name ?? '';
+      const sA = resolveMatchSide(m.participantA, poolMap, matchMap, true).names.join(' ');
+      const sB = resolveMatchSide(m.participantB, poolMap, matchMap, true).names.join(' ');
+      const hay = `#${m.match_number} ${catName} ${divName} ${m.stage} ${m.pool?.name ?? ''} ${sA} ${sB}`.toLowerCase();
+      return hay.includes(q);
+    });
+  }, [allUnscheduledMatches, catFilter, divFilter, unscheduledSearch, poolMap, matchMap]);
+
+  const placingMatch = useMemo(
+    () => (placingMatchId ? allUnscheduledMatches.find((m) => m.id === placingMatchId) ?? null : null),
+    [placingMatchId, allUnscheduledMatches]
+  );
+
+  useEffect(() => {
+    if (placingMatchId && !placingMatch) {
+      setPlacingMatchId(null);
+    }
+  }, [placingMatchId, placingMatch]);
+
+  useEffect(() => {
+    if (!placingMatchId) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setPlacingMatchId(null);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [placingMatchId]);
 
   const dayScheduleItems = useMemo(() => {
     return filteredScheduleItems.filter((it) => {
@@ -717,6 +943,141 @@ export const CourtScheduleTab: React.FC = () => {
    * across ALL items in the schedule version so resolved conflicts clear everywhere,
    * updates UI optimistically, and persists all changed rows to Supabase.
    */
+  const persistPinUpdate = useCallback(
+    async (
+      matchId: string,
+      pin: PreschedulePin | null,
+      options?: { versionId?: string; baseGenerationSettings?: Record<string, unknown> }
+    ): Promise<PrescheduleConfig | null> => {
+      if (!activeTournament) return null;
+      const current = readPrescheduleConfig(
+        activeTournament.id,
+        options?.baseGenerationSettings ?? activeScheduleVersion?.generation_settings
+      );
+      const filteredPins = current.pinnedMatches.filter((p) => p.matchId !== matchId);
+      const nextPins = pin ? [...filteredPins, pin] : filteredPins;
+      const nextConfig: PrescheduleConfig = {
+        ...current,
+        pinnedMatches: nextPins,
+      };
+      savePrescheduleConfig(activeTournament.id, nextConfig);
+      setPrescheduleNonce((n) => n + 1);
+
+      const targetVersionId = options?.versionId ?? activeScheduleVersion?.id;
+      if (targetVersionId) {
+        const baseGs =
+          options?.baseGenerationSettings ?? activeScheduleVersion?.generation_settings ?? {};
+        await supabase
+          .from('schedule_versions')
+          .update({
+            generation_settings: {
+              ...baseGs,
+              preschedule_event_order: nextConfig.eventOrder,
+              preschedule_enforce_event_order: nextConfig.enforceEventOrder,
+              preschedule_match_order: nextConfig.matchOrder,
+              preschedule_pins: nextPins,
+            },
+          })
+          .eq('id', targetVersionId);
+      }
+      return nextConfig;
+    },
+    [activeTournament, activeScheduleVersion]
+  );
+
+  const ensureDraftVersionForManualPlace = useCallback(async (): Promise<{
+    id: string;
+    generationSettings: Record<string, unknown>;
+    isNew: boolean;
+  } | null> => {
+    if (activeScheduleVersion) {
+      return {
+        id: activeScheduleVersion.id,
+        generationSettings: activeScheduleVersion.generation_settings ?? {},
+        isNew: false,
+      };
+    }
+    if (!activeTournament) return null;
+    const prescheduleCfg = readPrescheduleConfig(activeTournament.id, null);
+    const awardCfg = readAwardingTimeConfig(
+      activeTournament.id,
+      activeTournament.end_date || activeTournament.start_date,
+      null,
+      settings?.awarding_minutes
+    );
+    const baseGs: Record<string, unknown> = {
+      prevent_simultaneous_matches: settings?.prevent_simultaneous_matches ?? true,
+      prevent_three_consecutive_games: settings?.prevent_three_consecutive_games ?? true,
+      max_wait_minutes: settings?.max_wait_minutes ?? DEFAULT_MAX_WAIT_MINUTES,
+      min_rest_minutes: settings?.min_rest_minutes ?? 10,
+      court_transfer_minutes: settings?.court_transfer_minutes ?? 5,
+      awarding_use_specific_time: awardCfg.useSpecificTime,
+      awarding_date: awardCfg.awardingDate,
+      awarding_time: awardCfg.awardingTime,
+      awarding_slots: awardCfg.slots,
+      preschedule_event_order: prescheduleCfg.eventOrder,
+      preschedule_enforce_event_order: prescheduleCfg.enforceEventOrder,
+      preschedule_match_order: prescheduleCfg.matchOrder,
+      preschedule_pins: prescheduleCfg.pinnedMatches,
+      draft_name: 'Manual Draft',
+    };
+
+    const { data: latestSv } = await supabase
+      .from('schedule_versions')
+      .select('version_number')
+      .eq('tournament_id', activeTournament.id)
+      .order('version_number', { ascending: false })
+      .limit(1)
+      .maybeSingle();
+
+    const localMax = scheduleVersions.reduce(
+      (max, sv) => Math.max(max, sv.version_number ?? 0),
+      0
+    );
+    let candidateVer = Math.max(localMax, latestSv?.version_number ?? 0) + 1;
+
+    const existingHandlerTokenHash = scheduleVersions
+      .map((sv) => sv.generation_settings?.handler_token_hash)
+      .find((h): h is string => typeof h === 'string' && h.length > 0);
+    const existingUmpireTokenHashes = extractUmpireTokenHashes(scheduleVersions);
+    const mergedGs: Record<string, unknown> = {
+      ...(existingHandlerTokenHash ? { handler_token_hash: existingHandlerTokenHash } : {}),
+      ...(Object.keys(existingUmpireTokenHashes).length > 0
+        ? { umpire_token_hashes: existingUmpireTokenHashes }
+        : {}),
+      ...baseGs,
+    };
+
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const { data: svRow, error: svErr } = await supabase
+        .from('schedule_versions')
+        .insert({
+          tournament_id: activeTournament.id,
+          version_number: candidateVer,
+          status: 'Draft',
+          generation_settings: mergedGs,
+        })
+        .select('id, version_number')
+        .single();
+
+      if (!svErr && svRow) {
+        return { id: svRow.id, generationSettings: mergedGs, isNew: true };
+      }
+
+      const isDuplicate =
+        svErr?.code === '23505' ||
+        svErr?.message?.includes('duplicate key') ||
+        svErr?.message?.includes('version_number');
+      if (!isDuplicate) {
+        setNotice(`Unable to create draft schedule: ${svErr?.message ?? 'Unknown error'}`);
+        return null;
+      }
+      candidateVer++;
+    }
+    setNotice('Could not allocate a unique schedule version number.');
+    return null;
+  }, [activeScheduleVersion, activeTournament, settings, scheduleVersions]);
+
   const commitScheduleItemChange = useCallback(
     async (
       targetItemId: string,
@@ -800,6 +1161,22 @@ export const CourtScheduleTab: React.FC = () => {
 
       await Promise.all(dbUpdates);
 
+      // Keep Preschedule pins synced when a locked slot is moved/resized, locked, or unlocked
+      if (updates.is_locked === false) {
+        await persistPinUpdate(updatedTarget.match_id, null);
+      } else if (updatedTarget.is_locked) {
+        const startMs = new Date(updatedTarget.planned_start_at).getTime();
+        const endMs = new Date(updatedTarget.planned_end_at).getTime();
+        const durMin = Math.max(MIN_DURATION_MINUTES, Math.round((endMs - startMs) / 60_000));
+        await persistPinUpdate(updatedTarget.match_id, {
+          matchId: updatedTarget.match_id,
+          courtId: updatedTarget.court_id,
+          date: toLocalDateKey(updatedTarget.planned_start_at),
+          startTime: formatTimeHHMM(startMs),
+          durationMin: durMin,
+        });
+      }
+
       if (targetFlags.length > 0) {
         setNotice(`Updated slot with rule warnings: ${targetFlags.join(', ')}`);
       } else {
@@ -815,11 +1192,262 @@ export const CourtScheduleTab: React.FC = () => {
         return next;
       });
     },
-    [activeTournament, settings, effectiveScheduleItems, matches, refreshActiveTournament]
+    [
+      activeTournament,
+      settings,
+      effectiveScheduleItems,
+      matches,
+      refreshActiveTournament,
+      persistPinUpdate,
+    ]
   );
 
-  // Global pointer move/up handlers for smooth drag-and-drop & bottom-edge duration resizing
+  const handlePlaceUnscheduledMatch = useCallback(
+    async (match: HydratedMatch, courtId: string, startMs: number, endMs: number) => {
+      if (!activeTournament || !settings) return;
+      if (effectiveScheduleItems.some((it) => it.match_id === match.id)) return;
+
+      const startIso = new Date(startMs).toISOString();
+      const endIso = new Date(endMs).toISOString();
+      const durMin = Math.max(MIN_DURATION_MINUTES, Math.round((endMs - startMs) / 60_000));
+      const tempId = `temp-manual-${match.id}-${Date.now()}`;
+
+      const tempItem: ScheduleItem = {
+        id: tempId,
+        schedule_version_id: activeScheduleVersion?.id ?? 'pending',
+        match_id: match.id,
+        court_id: courtId,
+        planned_start_at: startIso,
+        planned_end_at: endIso,
+        estimated_start_at: startIso,
+        estimated_end_at: endIso,
+        is_locked: true,
+        rule_flags: [],
+        override_reason: 'Manual placement',
+        overridden_by: profile?.id ?? null,
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      };
+
+      const previewFlags = detectScheduleFlags(
+        tempItem,
+        effectiveScheduleItems,
+        matches,
+        activeTournament,
+        settings
+      );
+      tempItem.rule_flags = previewFlags;
+
+      setOptimisticAddedItems((prev) => [...prev, tempItem]);
+      setPlacingMatchId(null);
+
+      const versionInfo = await ensureDraftVersionForManualPlace();
+      if (!versionInfo) {
+        setOptimisticAddedItems((prev) => prev.filter((it) => it.id !== tempId));
+        return;
+      }
+
+      const baseRow = {
+        tournament_id: activeTournament.id,
+        schedule_version_id: versionInfo.id,
+        match_id: match.id,
+        court_id: courtId,
+        planned_start_at: startIso,
+        planned_end_at: endIso,
+        estimated_start_at: startIso,
+        estimated_end_at: endIso,
+        is_locked: true,
+        rule_flags: previewFlags,
+        override_reason: profile?.id ? 'Manual placement' : null,
+        overridden_by: profile?.id ?? null,
+      };
+
+      let insertRes = await supabase.from('schedule_items').insert(baseRow).select('*').single();
+      if (insertRes.error?.message?.includes('schedule_items_check2')) {
+        const noOverrideRow = { ...baseRow, override_reason: null, overridden_by: null };
+        insertRes = await supabase.from('schedule_items').insert(noOverrideRow).select('*').single();
+        if (insertRes.error?.message?.includes('schedule_items_check2')) {
+          const cleanFlagRow = { ...noOverrideRow, rule_flags: [] as string[] };
+          insertRes = await supabase
+            .from('schedule_items')
+            .insert(cleanFlagRow)
+            .select('*')
+            .single();
+        }
+      }
+
+      if (insertRes.error || !insertRes.data) {
+        setOptimisticAddedItems((prev) => prev.filter((it) => it.id !== tempId));
+        setNotice(`Failed to place match #${match.match_number}: ${insertRes.error?.message ?? 'Unknown error'}`);
+        return;
+      }
+
+      const insertedItem = insertRes.data as ScheduleItem;
+      const nextAllItems = [...effectiveScheduleItems, insertedItem];
+      const recalculated = recalculateAllScheduleFlags(
+        nextAllItems,
+        matches,
+        activeTournament,
+        settings
+      );
+
+      const hasPublishedVersion = scheduleVersions.some((sv) => sv.status === 'Published');
+      const followUps: PromiseLike<unknown>[] = [];
+      for (const entry of recalculated) {
+        if (entry.item.id !== insertedItem.id && entry.changed && !entry.item.id.startsWith('temp-')) {
+          followUps.push(
+            supabase
+              .from('schedule_items')
+              .update({ rule_flags: entry.nextFlags })
+              .eq('id', entry.item.id)
+          );
+        }
+      }
+      if (!hasPublishedVersion) {
+        followUps.push(supabase.from('matches').update({ court_id: courtId }).eq('id', match.id));
+      }
+      await Promise.all(followUps);
+
+      await persistPinUpdate(
+        match.id,
+        {
+          matchId: match.id,
+          courtId,
+          date: toLocalDateKey(startIso),
+          startTime: formatTimeHHMM(startMs),
+          durationMin: durMin,
+        },
+        { versionId: versionInfo.id, baseGenerationSettings: versionInfo.generationSettings }
+      );
+
+      const courtName = courts.find((c) => c.id === courtId)?.name ?? 'court';
+      setNotice(
+        previewFlags.length > 0
+          ? `Placed Match #${match.match_number} on ${courtName} (${formatDisplayTime(startMs)}–${formatDisplayTime(endMs)}) with warning: ${previewFlags.join(', ')}. Pinned for Auto-Schedule.`
+          : `Placed Match #${match.match_number} on ${courtName} (${formatDisplayTime(startMs)}–${formatDisplayTime(endMs)}). Locked & pinned — Auto-Schedule will build around it.`
+      );
+
+      if (versionInfo.isNew) {
+        await selectScheduleVersion(versionInfo.id);
+      } else {
+        await refreshActiveTournament();
+      }
+      setOptimisticAddedItems((prev) => prev.filter((it) => it.id !== tempId));
+    },
+    [
+      activeTournament,
+      settings,
+      effectiveScheduleItems,
+      activeScheduleVersion,
+      profile?.id,
+      matches,
+      scheduleVersions,
+      courts,
+      ensureDraftVersionForManualPlace,
+      persistPinUpdate,
+      selectScheduleVersion,
+      refreshActiveTournament,
+    ]
+  );
+
+  const handleUnscheduleItem = useCallback(
+    async (item: ScheduleItem) => {
+      if (!activeTournament || !settings) return;
+      const m = matchMap.get(item.match_id);
+      setCardContextMenu(null);
+      setEditingItem(null);
+      setOptimisticRemovedIds((prev) => (prev.includes(item.id) ? prev : [...prev, item.id]));
+      setOptimisticAddedItems((prev) => prev.filter((it) => it.id !== item.id));
+
+      const remaining = effectiveScheduleItems.filter((it) => it.id !== item.id);
+      const recalculated = recalculateAllScheduleFlags(
+        remaining,
+        matches,
+        activeTournament,
+        settings
+      );
+
+      const hasPublishedVersion = scheduleVersions.some((sv) => sv.status === 'Published');
+      const ops: PromiseLike<unknown>[] = [
+        supabase.from('schedule_items').delete().eq('id', item.id),
+      ];
+      for (const entry of recalculated) {
+        if (entry.changed && !entry.item.id.startsWith('temp-')) {
+          ops.push(
+            supabase
+              .from('schedule_items')
+              .update({ rule_flags: entry.nextFlags })
+              .eq('id', entry.item.id)
+          );
+        }
+      }
+      if (!hasPublishedVersion) {
+        ops.push(supabase.from('matches').update({ court_id: null }).eq('id', item.match_id));
+      }
+      await Promise.all(ops);
+      await persistPinUpdate(item.match_id, null);
+
+      setNotice(
+        `Returned Match #${m?.match_number ?? ''} to Unscheduled and removed its pin.`
+      );
+      await refreshActiveTournament();
+      setOptimisticRemovedIds((prev) => prev.filter((id) => id !== item.id));
+    },
+    [
+      activeTournament,
+      settings,
+      matchMap,
+      effectiveScheduleItems,
+      matches,
+      scheduleVersions,
+      persistPinUpdate,
+      refreshActiveTournament,
+    ]
+  );
+
+  // Global pointer move/up handlers for smooth drag-and-drop, unscheduled placement & bottom-edge duration resizing
   useEffect(() => {
+    const resolveTargetCourt = (clientX: number, fallbackCourtId: string): string => {
+      let targetCourtId = fallbackCourtId;
+      let bestDist = Infinity;
+      for (const court of activeCourts) {
+        const el = courtColumnRefs.current[court.id];
+        if (!el) continue;
+        const rect = el.getBoundingClientRect();
+        if (clientX >= rect.left && clientX <= rect.right) {
+          return court.id;
+        }
+        const centerDist = Math.abs(clientX - (rect.left + rect.width / 2));
+        if (centerDist < bestDist) {
+          bestDist = centerDist;
+          targetCourtId = court.id;
+        }
+      }
+      return targetCourtId;
+    };
+
+    const isInsideGrid = (clientX: number, clientY: number): boolean => {
+      const rect = gridBodyRef.current?.getBoundingClientRect();
+      if (!rect) return false;
+      return (
+        clientX >= rect.left &&
+        clientX <= rect.right &&
+        clientY >= rect.top - 36 &&
+        clientY <= rect.bottom
+      );
+    };
+
+    const isInsideTray = (clientX: number, clientY: number): boolean => {
+      const rect = unscheduledTrayRef.current?.getBoundingClientRect();
+      if (!rect) return false;
+      return (
+        clientX >= rect.left &&
+        clientX <= rect.right &&
+        clientY >= rect.top &&
+        clientY <= rect.bottom
+      );
+    };
+
     const handlePointerMove = (e: PointerEvent) => {
       const drag = activeDragRef.current;
       if (!drag || !activeTournament || !settings) return;
@@ -831,27 +1459,78 @@ export const CourtScheduleTab: React.FC = () => {
         drag.activated = true;
       }
 
+      if (drag.mode === 'place') {
+        const overGrid = isInsideGrid(e.clientX, e.clientY);
+        setUnscheduledGhost({
+          match: drag.match,
+          x: e.clientX,
+          y: e.clientY,
+          overGrid,
+        });
+
+        if (!overGrid || activeCourts.length === 0) {
+          dragPreviewRef.current = null;
+          setDragPreview(null);
+          return;
+        }
+
+        const targetCourtId = resolveTargetCourt(e.clientX, activeCourts[0].id);
+        const gridRect = gridBodyRef.current?.getBoundingClientRect();
+        let nextStartMs = gridStartMs;
+        if (gridRect) {
+          const relY = e.clientY - gridRect.top - 16;
+          const rawStartMs = yToTime(relY);
+          const rawMin = (rawStartMs - gridStartMs) / 60_000;
+          const snappedMin = Math.round(rawMin / SNAP_MINUTES) * SNAP_MINUTES;
+          const durMin = Math.round(drag.durationMs / 60_000);
+          const clampedMin = Math.max(0, Math.min(Math.max(0, totalGridMinutes - durMin), snappedMin));
+          nextStartMs = gridStartMs + clampedMin * 60_000;
+        }
+        const nextEndMs = nextStartMs + drag.durationMs;
+
+        const candidate: ScheduleItem = {
+          id: `preview-${drag.match.id}`,
+          schedule_version_id: activeScheduleVersion?.id ?? 'preview',
+          match_id: drag.match.id,
+          court_id: targetCourtId,
+          planned_start_at: new Date(nextStartMs).toISOString(),
+          planned_end_at: new Date(nextEndMs).toISOString(),
+          estimated_start_at: new Date(nextStartMs).toISOString(),
+          estimated_end_at: new Date(nextEndMs).toISOString(),
+          is_locked: true,
+          rule_flags: [],
+          override_reason: null,
+          overridden_by: null,
+          created_at: '',
+          updated_at: '',
+        };
+        const flags = detectScheduleFlags(
+          candidate,
+          effectiveScheduleItems,
+          matches,
+          activeTournament,
+          settings
+        );
+
+        const nextPreview: DragPreviewState = {
+          mode: 'place',
+          itemId: candidate.id,
+          matchId: drag.match.id,
+          courtId: targetCourtId,
+          startMs: nextStartMs,
+          endMs: nextEndMs,
+          flags,
+        };
+        dragPreviewRef.current = nextPreview;
+        setDragPreview(nextPreview);
+        return;
+      }
+
       let nextPreview: DragPreviewState | null = null;
 
       if (drag.mode === 'move') {
-        // Resolve court under pointer X
-        let targetCourtId = drag.item.court_id;
-        let bestDist = Infinity;
-        for (const court of activeCourts) {
-          const el = courtColumnRefs.current[court.id];
-          if (!el) continue;
-          const rect = el.getBoundingClientRect();
-          if (e.clientX >= rect.left && e.clientX <= rect.right) {
-            targetCourtId = court.id;
-            bestDist = 0;
-            break;
-          }
-          const centerDist = Math.abs(e.clientX - (rect.left + rect.width / 2));
-          if (centerDist < bestDist) {
-            bestDist = centerDist;
-            targetCourtId = court.id;
-          }
-        }
+        const overTray = isInsideTray(e.clientX, e.clientY);
+        const targetCourtId = resolveTargetCourt(e.clientX, drag.item.court_id);
 
         const gridRect = gridBodyRef.current?.getBoundingClientRect();
         let nextStartMs = drag.initialStartMs;
@@ -872,21 +1551,25 @@ export const CourtScheduleTab: React.FC = () => {
           planned_start_at: new Date(nextStartMs).toISOString(),
           planned_end_at: new Date(nextEndMs).toISOString(),
         };
-        const flags = detectScheduleFlags(
-          candidate,
-          effectiveScheduleItems,
-          matches,
-          activeTournament,
-          settings
-        );
+        const flags = overTray
+          ? []
+          : detectScheduleFlags(
+              candidate,
+              effectiveScheduleItems,
+              matches,
+              activeTournament,
+              settings
+            );
 
         nextPreview = {
           mode: 'move',
           itemId: drag.item.id,
+          matchId: drag.item.match_id,
           courtId: targetCourtId,
           startMs: nextStartMs,
           endMs: nextEndMs,
           flags,
+          overUnscheduledTray: overTray,
         };
       } else {
         // Resize bottom edge to extend or shorten duration in 5-min increments
@@ -932,6 +1615,23 @@ export const CourtScheduleTab: React.FC = () => {
       activeDragRef.current = null;
       dragPreviewRef.current = null;
       setDragPreview(null);
+      setUnscheduledGhost(null);
+
+      if (drag.mode === 'place') {
+        if (!drag.activated) {
+          setPlacingMatchId((prev) => (prev === drag.match.id ? null : drag.match.id));
+          return;
+        }
+        if (preview && preview.mode === 'place') {
+          await handlePlaceUnscheduledMatch(
+            drag.match,
+            preview.courtId,
+            preview.startMs,
+            preview.endMs
+          );
+        }
+        return;
+      }
 
       if (!drag.activated) {
         if (drag.mode === 'move') {
@@ -941,6 +1641,11 @@ export const CourtScheduleTab: React.FC = () => {
       }
 
       if (!preview) return;
+      if (drag.mode === 'move' && preview.overUnscheduledTray) {
+        await handleUnscheduleItem(drag.item);
+        return;
+      }
+
       const changed =
         preview.courtId !== drag.item.court_id ||
         preview.startMs !== drag.initialStartMs ||
@@ -971,6 +1676,7 @@ export const CourtScheduleTab: React.FC = () => {
   }, [
     activeCourts,
     activeTournament,
+    activeScheduleVersion?.id,
     settings,
     gridStartMs,
     gridEndMs,
@@ -979,6 +1685,8 @@ export const CourtScheduleTab: React.FC = () => {
     effectiveScheduleItems,
     matches,
     commitScheduleItemChange,
+    handlePlaceUnscheduledMatch,
+    handleUnscheduleItem,
     openScheduleEdit,
   ]);
 
@@ -1066,6 +1774,36 @@ export const CourtScheduleTab: React.FC = () => {
       durationMs: Math.max(MIN_DURATION_MINUTES * 60_000, endMs - startMs),
       activated: true,
     };
+  };
+
+  const startPointerPlace = (e: React.PointerEvent<HTMLDivElement>, match: HydratedMatch) => {
+    lastPointerTypeRef.current = e.pointerType || 'mouse';
+    if (e.button !== 0 || e.pointerType === 'touch') return;
+    e.preventDefault();
+    const durMin = estimateMatchDurationMinutes(match);
+    activeDragRef.current = {
+      mode: 'place',
+      match,
+      startX: e.clientX,
+      startY: e.clientY,
+      durationMs: durMin * 60_000,
+      activated: false,
+    };
+  };
+
+  const handleCourtSlotClick = (e: React.MouseEvent<HTMLDivElement>, courtId: string) => {
+    if (!placingMatch) return;
+    const gridRect = gridBodyRef.current?.getBoundingClientRect();
+    if (!gridRect) return;
+    const relY = e.clientY - gridRect.top;
+    const rawStartMs = yToTime(relY);
+    const durMin = estimateMatchDurationMinutes(placingMatch);
+    const rawMin = (rawStartMs - gridStartMs) / 60_000;
+    const snappedMin = Math.round(rawMin / SNAP_MINUTES) * SNAP_MINUTES;
+    const clampedMin = Math.max(0, Math.min(Math.max(0, totalGridMinutes - durMin), snappedMin));
+    const startMs = gridStartMs + clampedMin * 60_000;
+    const endMs = startMs + durMin * 60_000;
+    void handlePlaceUnscheduledMatch(placingMatch, courtId, startMs, endMs);
   };
 
   const createDraftScheduleVersion = async (
@@ -1240,15 +1978,6 @@ export const CourtScheduleTab: React.FC = () => {
       `Saved constraints: ${draftPreventSimultaneous ? 'No simultaneous matches' : 'Simultaneous matches allowed'} · ${draftPreventThreeConsecutive ? 'No 3 consecutive games per pair' : '3+ consecutive games per pair allowed'} · Rest ${safeMinRest}m · Transfer +${safeTransfer}m · Max wait ${safeMaxWait}m.`
     );
   };
-
-  const activePrescheduleConfig = useMemo(
-    () =>
-      activeTournament
-        ? readPrescheduleConfig(activeTournament.id, activeScheduleVersion?.generation_settings)
-        : { eventOrder: [], enforceEventOrder: false, matchOrder: [], pinnedMatches: [] },
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [activeTournament?.id, activeScheduleVersion?.generation_settings, prescheduleNonce]
-  );
 
   const handleSavePreschedule = async (
     config: PrescheduleConfig,
@@ -1820,6 +2549,128 @@ export const CourtScheduleTab: React.FC = () => {
     }
   };
 
+  const handleClearScheduleKeepDrafts = async () => {
+    if (!activeTournament) return;
+    setBusy(true);
+    setConfirmClearOpen(false);
+    setCardContextMenu(null);
+    setVersionsMenuOpen(false);
+    setEditingItem(null);
+    setConfirmResetMatchId(null);
+    setPlacingMatchId(null);
+
+    try {
+      const currentCfg = readPrescheduleConfig(
+        activeTournament.id,
+        activeScheduleVersion?.generation_settings
+      );
+      const awardCfg = readAwardingTimeConfig(
+        activeTournament.id,
+        activeTournament.end_date || activeTournament.start_date,
+        activeScheduleVersion?.generation_settings,
+        settings?.awarding_minutes
+      );
+      const nextCfg: PrescheduleConfig = {
+        ...currentCfg,
+        pinnedMatches: [],
+      };
+      const baseGs: Record<string, unknown> = {
+        prevent_simultaneous_matches: settings?.prevent_simultaneous_matches ?? true,
+        prevent_three_consecutive_games: settings?.prevent_three_consecutive_games ?? true,
+        max_wait_minutes: settings?.max_wait_minutes ?? DEFAULT_MAX_WAIT_MINUTES,
+        min_rest_minutes: settings?.min_rest_minutes ?? 10,
+        court_transfer_minutes: settings?.court_transfer_minutes ?? 5,
+        awarding_use_specific_time: awardCfg.useSpecificTime,
+        awarding_date: awardCfg.awardingDate,
+        awarding_time: awardCfg.awardingTime,
+        awarding_slots: awardCfg.slots,
+        preschedule_event_order: nextCfg.eventOrder,
+        preschedule_enforce_event_order: nextCfg.enforceEventOrder,
+        preschedule_match_order: nextCfg.matchOrder,
+        preschedule_pins: [],
+        draft_name: 'Cleared Draft',
+      };
+
+      const { row: svRow, error: svErrMsg } = await createDraftScheduleVersion(baseGs);
+      if (svErrMsg || !svRow) {
+        setNotice(`Unable to clear schedule into a new draft: ${svErrMsg ?? 'Unknown error'}`);
+        return;
+      }
+
+      // Preserve awarding / schedule blocks on the fresh empty draft
+      if (scheduleBlocks.length > 0) {
+        const blockCopies = scheduleBlocks.map(
+          ({ id: _id, created_at: _c, label: _label, ...b }) => ({
+            ...b,
+            schedule_version_id: svRow.id,
+          })
+        );
+        let { error: sbErr } = await supabase
+          .from('schedule_blocks')
+          .insert(blockCopies.map((b) => ({ ...b, tournament_id: activeTournament.id })));
+        if (sbErr?.message?.includes('tournament_id')) {
+          ({ error: sbErr } = await supabase.from('schedule_blocks').insert(blockCopies));
+        }
+        if (sbErr) {
+          console.warn('Could not copy schedule blocks to cleared draft:', sbErr.message);
+        }
+      }
+
+      // Clear local pins so Auto-Schedule starts clean on the new draft (older drafts keep their own pins in DB)
+      savePrescheduleConfig(activeTournament.id, nextCfg);
+      setPrescheduleNonce((n) => n + 1);
+
+      const hasPublishedVersion = scheduleVersions.some((sv) => sv.status === 'Published');
+      if (!hasPublishedVersion && effectiveScheduleItems.length > 0) {
+        const matchIdsToClear = Array.from(new Set(effectiveScheduleItems.map((it) => it.match_id)));
+        for (let i = 0; i < matchIdsToClear.length; i += 80) {
+          const slice = matchIdsToClear.slice(i, i + 80);
+          await supabase.from('matches').update({ court_id: null }).in('id', slice);
+        }
+      }
+
+      await logActivity({
+        tournamentId: activeTournament.id,
+        actorUserId: profile?.id,
+        action: 'SCHEDULE_CLEARED_KEEP_DRAFTS',
+        entityType: 'schedule_versions',
+        entityId: svRow.id,
+        newData: {
+          previousVersionId: activeScheduleVersion?.id ?? null,
+          preservedVersions: scheduleVersions.length,
+          clearedSlots: effectiveScheduleItems.length,
+        },
+      });
+
+      const previousMatchCourts = matches.map((m) => ({
+        id: m.id,
+        court_id: m.court_id ?? null,
+      }));
+      const clearSnap: ScheduleUndoSnapshot = {
+        kind: 'clear',
+        tournamentId: activeTournament.id,
+        createdAt: Date.now(),
+        createdVersionId: svRow.id,
+        previousVersionId: activeScheduleVersion?.id ?? null,
+        previousPreschedule: currentCfg,
+        previousMatchCourts,
+      };
+      setUndoSnapshot(clearSnap);
+      saveScheduleUndoSnapshot(activeTournament.id, clearSnap);
+
+      setOptimisticItems({});
+      setOptimisticAddedItems([]);
+      setOptimisticRemovedIds([]);
+      setUnscheduledTrayOpen(true);
+      setNotice(
+        `Schedule grid cleared into a new draft (v${svRow.version_number}). Your ${scheduleVersions.length} saved draft${scheduleVersions.length === 1 ? '' : 's'} remain untouched in Versions.`
+      );
+      await selectScheduleVersion(svRow.id);
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleResetSchedule = async () => {
     setBusy(true);
     setConfirmResetOpen(false);
@@ -1828,22 +2679,115 @@ export const CourtScheduleTab: React.FC = () => {
     setEditingItem(null);
     setConfirmResetMatchId(null);
     try {
-      const [{ data: dbVersions }, { data: dbMatches }] = await Promise.all([
-        supabase.from('schedule_versions').select('id').eq('tournament_id', activeTournament.id),
-        supabase.from('matches').select('id').eq('tournament_id', activeTournament.id),
+      const previousPreschedule = readPrescheduleConfig(
+        activeTournament.id,
+        activeScheduleVersion?.generation_settings
+      );
+
+      const [
+        { data: dbVersionsFull },
+        { data: dbMatchesFull },
+        { data: dbEventsFull },
+        { data: dbUmpiresFull },
+        { data: dbStandingsFull },
+      ] = await Promise.all([
+        supabase.from('schedule_versions').select('*').eq('tournament_id', activeTournament.id),
+        supabase
+          .from('matches')
+          .select('id, status, court_id, actual_start_at, actual_end_at, court_released_at, winner_entry_id')
+          .eq('tournament_id', activeTournament.id),
+        supabase.from('events').select('id, status').eq('tournament_id', activeTournament.id),
+        supabase.from('umpires').select('id, status').eq('tournament_id', activeTournament.id),
+        supabase.from('standings').select('*').eq('tournament_id', activeTournament.id),
       ]);
+
+      const versionRows = (dbVersionsFull as Array<Record<string, unknown>>) ?? [];
+      const matchRows = (dbMatchesFull as ScheduleUndoSnapshot extends never
+        ? never
+        : Array<{
+            id: string;
+            status: string;
+            court_id: string | null;
+            actual_start_at: string | null;
+            actual_end_at: string | null;
+            court_released_at: string | null;
+            winner_entry_id: string | null;
+          }>) ?? [];
+      const eventRows = (dbEventsFull as Array<{ id: string; status: string }>) ?? [];
+      const umpireRows = (dbUmpiresFull as Array<{ id: string; status: string }>) ?? [];
+      const standingRows = (dbStandingsFull as Array<Record<string, unknown>>) ?? [];
+
       const versionIds = Array.from(
         new Set([
           ...scheduleVersions.map((sv) => sv.id),
-          ...((dbVersions as Array<{ id: string }>) ?? []).map((sv) => sv.id),
+          ...versionRows.map((sv) => String(sv.id ?? '')).filter(Boolean),
         ])
       );
       const allMatchIds = Array.from(
-        new Set([
-          ...matches.map((m) => m.id),
-          ...((dbMatches as Array<{ id: string }>) ?? []).map((m) => m.id),
-        ])
+        new Set([...matches.map((m) => m.id), ...matchRows.map((m) => m.id)])
       );
+      const allEventIds = eventRows.map((e) => e.id);
+
+      const snapshotItems: Array<Record<string, unknown>> = [];
+      const snapshotBlocks: Array<Record<string, unknown>> = [];
+      const snapshotParticipants: Array<{ id: string; entry_id: string | null }> = [];
+      const snapshotGames: Array<Record<string, unknown>> = [];
+      const snapshotUmpires: Array<Record<string, unknown>> = [];
+      const snapshotAwards: Array<Record<string, unknown>> = [];
+
+      for (let i = 0; i < versionIds.length; i += 80) {
+        const slice = versionIds.slice(i, i + 80);
+        const [siRes, sbRes] = await Promise.all([
+          supabase.from('schedule_items').select('*').in('schedule_version_id', slice),
+          supabase.from('schedule_blocks').select('*').in('schedule_version_id', slice),
+        ]);
+        if (siRes.data) snapshotItems.push(...(siRes.data as Array<Record<string, unknown>>));
+        if (sbRes.data) snapshotBlocks.push(...(sbRes.data as Array<Record<string, unknown>>));
+      }
+
+      for (let i = 0; i < allMatchIds.length; i += 80) {
+        const slice = allMatchIds.slice(i, i + 80);
+        const [mpRes, mgRes, muRes] = await Promise.all([
+          supabase.from('match_participants').select('id, entry_id').in('match_id', slice),
+          supabase.from('match_games').select('*').in('match_id', slice),
+          supabase.from('match_umpires').select('*').in('match_id', slice),
+        ]);
+        if (mpRes.data) {
+          snapshotParticipants.push(
+            ...(mpRes.data as Array<{ id: string; entry_id: string | null }>)
+          );
+        }
+        if (mgRes.data) snapshotGames.push(...(mgRes.data as Array<Record<string, unknown>>));
+        if (muRes.data) snapshotUmpires.push(...(muRes.data as Array<Record<string, unknown>>));
+      }
+
+      for (let i = 0; i < allEventIds.length; i += 80) {
+        const slice = allEventIds.slice(i, i + 80);
+        const awRes = await supabase.from('event_awards').select('*').in('event_id', slice);
+        if (awRes.data) snapshotAwards.push(...(awRes.data as Array<Record<string, unknown>>));
+      }
+
+      const resetSnap: ScheduleUndoSnapshot = {
+        kind: 'reset',
+        tournamentId: activeTournament.id,
+        createdAt: Date.now(),
+        previousVersionId: activeScheduleVersion?.id ?? null,
+        previousPreschedule,
+        scheduleVersions: versionRows,
+        scheduleItems: snapshotItems,
+        scheduleBlocks: snapshotBlocks,
+        matches: matchRows,
+        matchParticipants: snapshotParticipants,
+        matchGames: snapshotGames,
+        matchUmpires: snapshotUmpires,
+        standings: standingRows,
+        eventAwards: snapshotAwards,
+        events: eventRows,
+        umpires: umpireRows,
+      };
+      setUndoSnapshot(resetSnap);
+      saveScheduleUndoSnapshot(activeTournament.id, resetSnap);
+
       for (let i = 0; i < versionIds.length; i += 80) {
         const slice = versionIds.slice(i, i + 80);
         await supabase.from('schedule_items').delete().in('schedule_version_id', slice);
@@ -1875,16 +2819,186 @@ export const CourtScheduleTab: React.FC = () => {
       });
 
       setOptimisticItems({});
+      setOptimisticAddedItems([]);
+      setOptimisticRemovedIds([]);
       if (resetRes.error) {
         setNotice(
           `Schedule cleared, but some match progress could not be reset: ${resetRes.error}`
         );
       } else {
         setNotice(
-          `Schedule and game progress cleared (${resetRes.resetMatchCount} match${resetRes.resetMatchCount === 1 ? '' : 'es'} reset to Upcoming). Click Auto-Schedule to generate a fresh timetable.`
+          `Schedule and game progress reset (${resetRes.resetMatchCount} match${resetRes.resetMatchCount === 1 ? '' : 'es'} set to Upcoming). Use Undo Reset to restore everything.`
         );
       }
       await selectScheduleVersion(null);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleUndoScheduleAction = async () => {
+    if (!activeTournament || !undoSnapshot) return;
+    setBusy(true);
+    setCardContextMenu(null);
+    setVersionsMenuOpen(false);
+    setEditingItem(null);
+
+    try {
+      if (undoSnapshot.kind === 'clear') {
+        const { data: createdItems } = await supabase
+          .from('schedule_items')
+          .select('id')
+          .eq('schedule_version_id', undoSnapshot.createdVersionId)
+          .limit(1);
+        if (!createdItems || createdItems.length === 0) {
+          await supabase
+            .from('schedule_blocks')
+            .delete()
+            .eq('schedule_version_id', undoSnapshot.createdVersionId);
+          await supabase
+            .from('schedule_versions')
+            .delete()
+            .eq('id', undoSnapshot.createdVersionId);
+        }
+
+        const hasPublished = scheduleVersions.some((sv) => sv.status === 'Published');
+        if (!hasPublished) {
+          for (const mc of undoSnapshot.previousMatchCourts) {
+            await supabase.from('matches').update({ court_id: mc.court_id }).eq('id', mc.id);
+          }
+        }
+
+        savePrescheduleConfig(activeTournament.id, undoSnapshot.previousPreschedule);
+        setPrescheduleNonce((n) => n + 1);
+        const targetVerId = undoSnapshot.previousVersionId;
+        setUndoSnapshot(null);
+        saveScheduleUndoSnapshot(activeTournament.id, null);
+        setNotice('Clear Schedule undone — restored your previous schedule grid.');
+        await selectScheduleVersion(targetVerId);
+        return;
+      }
+
+      // Restore full Reset snapshot
+      if (undoSnapshot.scheduleVersions.length > 0) {
+        for (let i = 0; i < undoSnapshot.scheduleVersions.length; i += 80) {
+          const slice = undoSnapshot.scheduleVersions.slice(i, i + 80);
+          const { error: svErr } = await supabase
+            .from('schedule_versions')
+            .upsert(slice, { onConflict: 'id' });
+          if (svErr) {
+            setNotice(`Could not restore schedule versions: ${svErr.message}`);
+            return;
+          }
+        }
+      }
+
+      if (undoSnapshot.scheduleItems.length > 0) {
+        for (let i = 0; i < undoSnapshot.scheduleItems.length; i += 80) {
+          const slice = undoSnapshot.scheduleItems.slice(i, i + 80);
+          let { error: siErr } = await supabase
+            .from('schedule_items')
+            .upsert(slice, { onConflict: 'id' });
+          if (siErr?.message?.includes('schedule_items_check2')) {
+            const noOverride = slice.map((r) => ({
+              ...r,
+              override_reason: null,
+              overridden_by: null,
+            }));
+            ({ error: siErr } = await supabase
+              .from('schedule_items')
+              .upsert(noOverride, { onConflict: 'id' }));
+            if (siErr?.message?.includes('schedule_items_check2')) {
+              const cleanFlags = noOverride.map((r) => ({ ...r, rule_flags: [] as string[] }));
+              ({ error: siErr } = await supabase
+                .from('schedule_items')
+                .upsert(cleanFlags, { onConflict: 'id' }));
+            }
+          }
+          if (siErr) {
+            setNotice(`Could not restore scheduled slots: ${siErr.message}`);
+            return;
+          }
+        }
+      }
+
+      if (undoSnapshot.scheduleBlocks.length > 0) {
+        for (let i = 0; i < undoSnapshot.scheduleBlocks.length; i += 80) {
+          const slice = undoSnapshot.scheduleBlocks.slice(i, i + 80);
+          let { error: sbErr } = await supabase
+            .from('schedule_blocks')
+            .upsert(slice, { onConflict: 'id' });
+          if (sbErr?.message?.includes('tournament_id')) {
+            const stripped = slice.map(({ tournament_id: _tid, ...rest }) => rest);
+            ({ error: sbErr } = await supabase
+              .from('schedule_blocks')
+              .upsert(stripped, { onConflict: 'id' }));
+          }
+          if (sbErr) {
+            console.warn('Could not restore awarding blocks:', sbErr.message);
+          }
+        }
+      }
+
+      for (const m of undoSnapshot.matches) {
+        await supabase
+          .from('matches')
+          .update({
+            status: m.status,
+            court_id: m.court_id,
+            actual_start_at: m.actual_start_at,
+            actual_end_at: m.actual_end_at,
+            court_released_at: m.court_released_at,
+            winner_entry_id: m.winner_entry_id,
+          })
+          .eq('id', m.id);
+      }
+
+      for (const mp of undoSnapshot.matchParticipants) {
+        await supabase
+          .from('match_participants')
+          .update({ entry_id: mp.entry_id })
+          .eq('id', mp.id);
+      }
+
+      for (const ev of undoSnapshot.events) {
+        await supabase.from('events').update({ status: ev.status }).eq('id', ev.id);
+      }
+
+      for (const u of undoSnapshot.umpires) {
+        await supabase.from('umpires').update({ status: u.status }).eq('id', u.id);
+      }
+
+      const secondaryTables: Array<{ name: string; rows: Array<Record<string, unknown>> }> = [
+        { name: 'match_games', rows: undoSnapshot.matchGames },
+        { name: 'match_umpires', rows: undoSnapshot.matchUmpires },
+        { name: 'standings', rows: undoSnapshot.standings },
+        { name: 'event_awards', rows: undoSnapshot.eventAwards },
+      ];
+      for (const tbl of secondaryTables) {
+        if (tbl.rows.length === 0) continue;
+        for (let i = 0; i < tbl.rows.length; i += 80) {
+          const { error } = await supabase
+            .from(tbl.name)
+            .upsert(tbl.rows.slice(i, i + 80), { onConflict: 'id' });
+          if (error) {
+            console.warn(`Could not restore ${tbl.name}:`, error.message);
+          }
+        }
+      }
+
+      savePrescheduleConfig(activeTournament.id, undoSnapshot.previousPreschedule);
+      setPrescheduleNonce((n) => n + 1);
+
+      const restoredVersions = undoSnapshot.scheduleVersions.length;
+      const restoredSlots = undoSnapshot.scheduleItems.length;
+      const targetVerId = undoSnapshot.previousVersionId;
+      setUndoSnapshot(null);
+      saveScheduleUndoSnapshot(activeTournament.id, null);
+
+      setNotice(
+        `Reset undone — restored ${restoredVersions} schedule version${restoredVersions === 1 ? '' : 's'}, ${restoredSlots} scheduled slot${restoredSlots === 1 ? '' : 's'}, and match progress.`
+      );
+      await selectScheduleVersion(targetVerId);
     } finally {
       setBusy(false);
     }
@@ -2145,7 +3259,7 @@ export const CourtScheduleTab: React.FC = () => {
       date: awardCfg.awardingDate || activeTournament.end_date || activeTournament.start_date,
       time: awardCfg.awardingTime || '17:00',
       durationMin: settings?.awarding_minutes ?? 15,
-      courtId: activeCourts[0]?.id ?? courts[0]?.id ?? '',
+      courtId: '',
       eventId: '',
     });
   };
@@ -2166,7 +3280,7 @@ export const CourtScheduleTab: React.FC = () => {
       date: localDate,
       time: localTime,
       durationMin: durMin,
-      courtId: block.court_id ?? activeCourts[0]?.id ?? '',
+      courtId: block.court_id ?? '',
       eventId: block.event_id ?? '',
     });
   };
@@ -2289,7 +3403,10 @@ export const CourtScheduleTab: React.FC = () => {
       versionId,
       savedBlockId ? { [savedBlockId]: customLabel } : undefined
     );
-    setNotice(`Awarding saved for ${awardModal.date} at ${awardModal.time}.`);
+    const targetCourtLabel = awardModal.courtId
+      ? (courts.find((c) => c.id === awardModal.courtId)?.name ?? 'selected court')
+      : 'All Courts';
+    setNotice(`Awarding saved for ${awardModal.date} at ${awardModal.time} (${targetCourtLabel}).`);
     setAwardModal(null);
     await refreshActiveTournament();
   };
@@ -2412,24 +3529,178 @@ export const CourtScheduleTab: React.FC = () => {
       ? `v${activeScheduleVersion.version_number} (${activeScheduleVersion.status})`
       : 'Schedule';
 
-    const legendHtml = visibleLegendEvents
+    const eventById = new Map(events.map((ev) => [ev.id, ev]));
+
+    // Export all non-cancelled scheduled items for the selected day/all-days scope
+    // so recipients can filter by any Category and Division offline inside the HTML.
+    const exportDays = printableDates.map((dateStr) => {
+      const itemsForDate = effectiveScheduleItems
+        .filter((it) => {
+          const m = matchMap.get(it.match_id);
+          if (!m || m.status === 'Cancelled') return false;
+          return scheduleDates.length <= 1 || toLocalDateKey(it.planned_start_at) === dateStr;
+        })
+        .sort(
+          (a, b) =>
+            new Date(a.planned_start_at).getTime() - new Date(b.planned_start_at).getTime()
+        );
+
+      const blocksForDate = scheduleBlocks
+        .filter((b) => scheduleDates.length <= 1 || toLocalDateKey(b.starts_at) === dateStr)
+        .sort((a, b) => new Date(a.starts_at).getTime() - new Date(b.starts_at).getTime());
+
+      const slotMap = new Map<number, Map<string, ScheduleItem[]>>();
+      const blockCourtMap = new Map<number, Map<string, ScheduleBlock[]>>();
+      const allCourtBlockMap = new Map<number, ScheduleBlock[]>();
+      const allStartTimes = new Set<number>();
+
+      for (const it of itemsForDate) {
+        const startMs = new Date(it.planned_start_at).getTime();
+        if (!Number.isFinite(startMs)) continue;
+        allStartTimes.add(startMs);
+        if (!slotMap.has(startMs)) slotMap.set(startMs, new Map());
+        const courtMap = slotMap.get(startMs)!;
+        const arr = courtMap.get(it.court_id) ?? [];
+        arr.push(it);
+        courtMap.set(it.court_id, arr);
+      }
+
+      for (const b of blocksForDate) {
+        const bStartMs = new Date(b.starts_at).getTime();
+        if (!Number.isFinite(bStartMs)) continue;
+        allStartTimes.add(bStartMs);
+        if (!b.court_id) {
+          const arr = allCourtBlockMap.get(bStartMs) ?? [];
+          arr.push(b);
+          allCourtBlockMap.set(bStartMs, arr);
+        } else {
+          if (!blockCourtMap.has(bStartMs)) blockCourtMap.set(bStartMs, new Map());
+          const cbMap = blockCourtMap.get(bStartMs)!;
+          const arr = cbMap.get(b.court_id) ?? [];
+          arr.push(b);
+          cbMap.set(b.court_id, arr);
+        }
+      }
+
+      const timeRows = Array.from(allStartTimes)
+        .sort((a, b) => a - b)
+        .map((startMs) => ({
+          startMs,
+          courtMap: slotMap.get(startMs) ?? new Map<string, ScheduleItem[]>(),
+          courtBlocks: blockCourtMap.get(startMs) ?? new Map<string, ScheduleBlock[]>(),
+          allCourtBlocks: allCourtBlockMap.get(startMs) ?? [],
+        }));
+
+      const dateLabel = new Date(`${dateStr}T00:00:00`).toLocaleDateString([], {
+        weekday: 'short',
+        month: 'short',
+        day: 'numeric',
+        year: 'numeric',
+      });
+
+      return {
+        dateStr,
+        dateLabel,
+        itemsCount: itemsForDate.length,
+        itemsForDate,
+        blocks: blocksForDate,
+        timeRows,
+      };
+    });
+
+    // Build Category & Division options from events that appear in the exported schedule
+    const scheduledEventIds = new Set<string>();
+    exportDays.forEach((day) => {
+      day.itemsForDate.forEach((it) => {
+        const m = matchMap.get(it.match_id);
+        if (m) scheduledEventIds.add(m.event_id);
+      });
+    });
+
+    const exportEvents =
+      scheduledEventIds.size > 0
+        ? events.filter((ev) => scheduledEventIds.has(ev.id))
+        : events;
+
+    const categoryMap = new Map<string, { id: string; name: string; order: number }>();
+    const divisionMap = new Map<string, { id: string; name: string; order: number }>();
+    const catDivPairs = new Set<string>();
+
+    exportEvents.forEach((ev) => {
+      const catId = ev.category_id;
+      const catName = ev.category?.name || 'Uncategorized';
+      const catOrder = ev.category?.display_order ?? 999;
+      if (catId && !categoryMap.has(catId)) {
+        categoryMap.set(catId, { id: catId, name: catName, order: catOrder });
+      }
+      const divId = ev.division_id;
+      const divName = ev.division?.name || 'Open';
+      const divOrder = ev.division?.display_order ?? 999;
+      if (divId && !divisionMap.has(divId)) {
+        divisionMap.set(divId, { id: divId, name: divName, order: divOrder });
+      }
+      if (catId && divId) {
+        catDivPairs.add(`${catId}::${divId}`);
+      }
+    });
+
+    const filterCategories = Array.from(categoryMap.values())
+      .sort((a, b) => a.order - b.order || a.name.localeCompare(b.name))
+      .map(({ id, name }) => ({ id, name }));
+    const filterDivisions = Array.from(divisionMap.values())
+      .sort((a, b) => a.order - b.order || a.name.localeCompare(b.name))
+      .map(({ id, name }) => ({ id, name }));
+
+    const initialCat =
+      catFilter !== 'all' && categoryMap.has(catFilter) ? catFilter : 'all';
+    const initialDiv =
+      divFilter !== 'all' && divisionMap.has(divFilter) ? divFilter : 'all';
+
+    const safeJson = (val: unknown) =>
+      JSON.stringify(val)
+        .replace(/</g, '\\u003c')
+        .replace(/>/g, '\\u003e')
+        .replace(/&/g, '\\u0026');
+
+    const legendHtml = exportEvents
       .map((ev) => {
         const label =
           [ev.category?.name, ev.division?.name].filter(Boolean).join(' · ') || ev.label;
         const color = ev.calendar_color || '#0EA5E9';
-        return `<span class="legend-item"><span class="legend-dot" style="background:${escapeHtml(color)}"></span>${escapeHtml(label)}</span>`;
+        return `<span class="legend-item" data-category-id="${escapeHtml(ev.category_id || '')}" data-division-id="${escapeHtml(ev.division_id || '')}"><span class="legend-dot" style="background:${escapeHtml(color)}"></span>${escapeHtml(label)}</span>`;
       })
       .join('');
 
-    const daysHtml = printableDays
+    const categoryOptionsHtml = [
+      `<option value="all">All Categories</option>`,
+      ...filterCategories.map(
+        (c) =>
+          `<option value="${escapeHtml(c.id)}"${c.id === initialCat ? ' selected' : ''}>${escapeHtml(c.name)}</option>`
+      ),
+    ].join('');
+
+    const divisionOptionsHtml = [
+      `<option value="all">All Divisions</option>`,
+      ...filterDivisions.map(
+        (d) =>
+          `<option value="${escapeHtml(d.id)}"${d.id === initialDiv ? ' selected' : ''}>${escapeHtml(d.name)}</option>`
+      ),
+    ].join('');
+
+    const totalMatches = exportDays.reduce((sum, day) => sum + day.itemsCount, 0);
+
+    const daysHtml = exportDays
       .map((day) => {
         const blocksHtml =
           day.blocks.length > 0
             ? `<div class="blocks-row">${day.blocks
-                .map(
-                  (b) =>
-                    `<span class="block-pill"><strong>${escapeHtml(b.label || b.block_type)}</strong> · ${escapeHtml(formatDisplayTime(new Date(b.starts_at).getTime()))}–${escapeHtml(formatDisplayTime(new Date(b.ends_at).getTime()))}</span>`
-                )
+                .map((b) => {
+                  const courtLabel = b.court_id
+                    ? (courts.find((c) => c.id === b.court_id)?.name ?? 'Court')
+                    : 'All Courts';
+                  const blockEvent = b.event_id ? eventById.get(b.event_id) : undefined;
+                  return `<span class="block-pill" data-event-id="${escapeHtml(b.event_id || '')}" data-category-id="${escapeHtml(blockEvent?.category_id || '')}" data-division-id="${escapeHtml(blockEvent?.division_id || '')}"><strong>${escapeHtml(b.label || b.block_type)}</strong> · ${escapeHtml(formatDisplayTime(new Date(b.starts_at).getTime()))}–${escapeHtml(formatDisplayTime(new Date(b.ends_at).getTime()))} · ${escapeHtml(courtLabel)}</span>`;
+                })
                 .join('')}</div>`
             : '';
 
@@ -2437,16 +3708,71 @@ export const CourtScheduleTab: React.FC = () => {
           .map((c) => `<th>${escapeHtml(c.name)}</th>`)
           .join('');
 
+        const emptyFilterRowHtml = `<tr class="filtered-empty-row" style="display:none;"><td colspan="${activeCourts.length + 1}" class="empty-cell">No scheduled matches or awarding blocks match the selected Category / Division filter.</td></tr>`;
+
         const rowsHtml =
           day.timeRows.length === 0
-            ? `<tr><td colspan="${activeCourts.length + 1}" class="empty-cell">No scheduled matches for ${escapeHtml(day.dateLabel)}.</td></tr>`
+            ? `<tr><td colspan="${activeCourts.length + 1}" class="empty-cell">No scheduled matches or awarding blocks for ${escapeHtml(day.dateLabel)}.</td></tr>`
             : day.timeRows
-                .map(({ startMs, courtMap }) => {
+                .map(({ startMs, courtMap, courtBlocks, allCourtBlocks }) => {
+                  const awardSpanningRowsHtml = allCourtBlocks
+                    .map((b) => {
+                      const bStartMs = new Date(b.starts_at).getTime();
+                      const bEndMs = new Date(b.ends_at).getTime();
+                      const blockEvent = b.event_id ? eventById.get(b.event_id) : undefined;
+                      const eventTag = blockEvent
+                        ? [blockEvent.category?.name, blockEvent.division?.name]
+                            .filter(Boolean)
+                            .join(' · ') || blockEvent.label
+                        : '';
+                      return `<tr class="award-row" data-time-row="1" data-award-row="1" data-event-id="${escapeHtml(b.event_id || '')}" data-category-id="${escapeHtml(blockEvent?.category_id || '')}" data-division-id="${escapeHtml(blockEvent?.division_id || '')}">
+                        <td class="time-col award-time-col">${escapeHtml(formatDisplayTime(bStartMs))}</td>
+                        <td colspan="${activeCourts.length}" class="award-banner-cell">
+                          <div class="award-banner">
+                            <span class="award-banner-left">
+                              <span class="award-icon" aria-hidden="true">🏆</span>
+                              <strong>${escapeHtml(b.label || b.block_type)}</strong>
+                              <span class="award-scope">All Courts</span>
+                              ${eventTag ? `<span class="award-event">${escapeHtml(eventTag)}</span>` : ''}
+                            </span>
+                            <span class="award-banner-time">${escapeHtml(formatDisplayTime(bStartMs))}–${escapeHtml(formatDisplayTime(bEndMs))}</span>
+                          </div>
+                        </td>
+                      </tr>`;
+                    })
+                    .join('');
+
+                  const hasMatchesOrCourtBlocks =
+                    courtMap.size > 0 || courtBlocks.size > 0;
+                  if (!hasMatchesOrCourtBlocks) {
+                    return awardSpanningRowsHtml;
+                  }
+
                   const cells = activeCourts
                     .map((court) => {
                       const cellItems = courtMap.get(court.id) ?? [];
-                      if (cellItems.length === 0) return '<td class="cell-empty">—</td>';
-                      return `<td>${cellItems
+                      const cellBlocks = courtBlocks.get(court.id) ?? [];
+                      if (cellItems.length === 0 && cellBlocks.length === 0) {
+                        return '<td class="cell-empty">—</td>';
+                      }
+                      const blockCardsHtml = cellBlocks
+                        .map((b) => {
+                          const bStartMs = new Date(b.starts_at).getTime();
+                          const bEndMs = new Date(b.ends_at).getTime();
+                          const blockEvent = b.event_id ? eventById.get(b.event_id) : undefined;
+                          const eventTag = blockEvent
+                            ? [blockEvent.category?.name, blockEvent.division?.name]
+                                .filter(Boolean)
+                                .join(' · ') || blockEvent.label
+                            : '';
+                          return `<div class="award-card" data-event-id="${escapeHtml(b.event_id || '')}" data-category-id="${escapeHtml(blockEvent?.category_id || '')}" data-division-id="${escapeHtml(blockEvent?.division_id || '')}">
+                            <div class="award-card-time">${escapeHtml(formatDisplayTime(bStartMs))}–${escapeHtml(formatDisplayTime(bEndMs))}</div>
+                            <div class="award-card-title">🏆 ${escapeHtml(b.label || b.block_type)}</div>
+                            ${eventTag ? `<div class="award-card-meta">${escapeHtml(eventTag)}</div>` : ''}
+                          </div>`;
+                        })
+                        .join('');
+                      const cardsHtml = cellItems
                         .map((it) => {
                           const m = matchMap.get(it.match_id);
                           if (!m) return '';
@@ -2475,7 +3801,11 @@ export const CourtScheduleTab: React.FC = () => {
                           const subLabel = [
                             `#${m.match_number}`,
                             m.pool?.name,
-                            playoffMeta ? (isSeriesGame && m.round_number >= 4 ? 'If Needed' : null) : stageLabel,
+                            playoffMeta
+                              ? isSeriesGame && m.round_number >= 4
+                                ? 'If Needed'
+                                : null
+                              : stageLabel,
                           ]
                             .filter(Boolean)
                             .join(' · ');
@@ -2487,7 +3817,9 @@ export const CourtScheduleTab: React.FC = () => {
                           const doneBadgeHtml = isDone
                             ? `<span class="match-done-badge">✓ ${m.status === 'Forfeited' ? 'Forfeited' : 'Final'}</span>`
                             : '';
-                          return `<div class="match-card${isDone ? ' is-done' : ''}" style="background:${escapeHtml(cardColors.backgroundColor)};border-color:${escapeHtml(cardColors.borderColor)};border-left:4px solid ${escapeHtml(cardColors.bandColor)};">
+                          const cardCatId = m.event?.category_id || '';
+                          const cardDivId = m.event?.division_id || '';
+                          return `<div class="match-card${isDone ? ' is-done' : ''}" data-category-id="${escapeHtml(cardCatId)}" data-division-id="${escapeHtml(cardDivId)}" data-event-id="${escapeHtml(m.event_id)}" style="background:${escapeHtml(cardColors.backgroundColor)};border-color:${escapeHtml(cardColors.borderColor)};border-left:4px solid ${escapeHtml(cardColors.bandColor)};">
                             ${stageBannerHtml}
                             <div class="match-top">
                               <div class="match-time-row">
@@ -2501,17 +3833,18 @@ export const CourtScheduleTab: React.FC = () => {
                             <div class="match-side muted">vs ${escapeHtml(sB.names.join(' / '))}</div>
                           </div>`;
                         })
-                        .join('')}</td>`;
+                        .join('');
+                      return `<td data-match-cell="1">${blockCardsHtml}${cardsHtml}</td>`;
                     })
                     .join('');
-                  return `<tr><td class="time-col">${escapeHtml(formatDisplayTime(startMs))}</td>${cells}</tr>`;
+                  return `${awardSpanningRowsHtml}<tr data-time-row="1"><td class="time-col">${escapeHtml(formatDisplayTime(startMs))}</td>${cells}</tr>`;
                 })
-                .join('');
+                .join('') + emptyFilterRowHtml;
 
-        return `<section class="day-section">
+        return `<section class="day-section" data-total-matches="${day.itemsCount}">
           <div class="day-header">
             <h2>${escapeHtml(day.dateLabel)}</h2>
-            <span>${day.itemsCount} match${day.itemsCount === 1 ? '' : 'es'}</span>
+            <span class="day-match-count">${day.itemsCount} match${day.itemsCount === 1 ? '' : 'es'}</span>
           </div>
           ${blocksHtml}
           <table>
@@ -2527,6 +3860,15 @@ export const CourtScheduleTab: React.FC = () => {
       })
       .join('');
 
+    const filterPayload = safeJson({
+      categories: filterCategories,
+      divisions: filterDivisions,
+      pairs: Array.from(catDivPairs),
+      initialCat,
+      initialDiv,
+      totalMatches,
+    });
+
     const html = `<!doctype html>
 <html lang="en">
 <head>
@@ -2536,11 +3878,21 @@ export const CourtScheduleTab: React.FC = () => {
     @page { size: landscape; margin: 10mm; }
     * { box-sizing: border-box; -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important; }
     body { margin: 0; padding: 20px; font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; color: #272838; background: #fff; }
-    .toolbar { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 10px 14px; background: #E4FFE6; border: 1px solid #CBE9D3; border-radius: 10px; margin-bottom: 16px; }
-    .print-btn { background: #272838; color: #E4FF1A; border: none; border-radius: 8px; padding: 8px 16px; font-weight: 700; font-size: 13px; cursor: pointer; }
+    .toolbar { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px 14px; padding: 10px 14px; background: #E4FFE6; border: 1px solid #CBE9D3; border-radius: 10px; margin-bottom: 16px; }
+    .toolbar-filters { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+    .filter-label { font-size: 11px; font-weight: 700; color: #127475; text-transform: uppercase; letter-spacing: 0.05em; }
+    .filter-select { height: 32px; border: 1px solid #CBE9D3; border-radius: 8px; background: #fff; color: #272838; font-size: 12px; font-weight: 600; padding: 0 10px; cursor: pointer; }
+    .filter-select:focus { outline: 2px solid #127475; outline-offset: 1px; }
+    .reset-btn { height: 32px; border: 1px solid #CBE9D3; border-radius: 8px; background: #fff; color: #272838; font-size: 11.5px; font-weight: 600; padding: 0 10px; cursor: pointer; }
+    .reset-btn:hover { border-color: #127475; color: #127475; }
+    .filter-count { font-size: 11.5px; font-weight: 600; color: #565A70; font-variant-numeric: tabular-nums; margin-left: 2px; }
+    .toolbar-actions { display: flex; align-items: center; gap: 10px; }
+    .print-hint { font-size: 11.5px; font-weight: 600; color: #565A70; }
+    .print-btn { background: #272838; color: #E4FF1A; border: none; border-radius: 8px; padding: 8px 16px; font-weight: 700; font-size: 13px; cursor: pointer; white-space: nowrap; }
     .doc-header { display: flex; justify-content: space-between; align-items: flex-end; gap: 16px; border-bottom: 2px solid #272838; padding-bottom: 10px; margin-bottom: 14px; }
     .doc-header h1 { margin: 0; font-size: 20px; letter-spacing: -0.02em; }
     .doc-meta { font-size: 12px; color: #565A70; margin-top: 2px; }
+    .active-filter-line { font-size: 11.5px; font-weight: 700; color: #127475; margin-top: 4px; }
     .legend { display: flex; flex-wrap: wrap; gap: 10px 14px; margin-bottom: 12px; font-size: 11px; }
     .legend-item { display: inline-flex; align-items: center; gap: 5px; font-weight: 600; }
     .legend-dot { width: 9px; height: 9px; border-radius: 999px; display: inline-block; }
@@ -2556,6 +3908,8 @@ export const CourtScheduleTab: React.FC = () => {
     tbody td { vertical-align: top; border: 1px solid #CBE9D3; padding: 5px; font-size: 11px; }
     td.time-col { font-weight: 700; background: #F8FDF9; font-variant-numeric: tabular-nums; white-space: nowrap; }
     td.cell-empty { color: #A9ABC2; text-align: center; }
+    td.cell-filtered-empty { color: #A9ABC2; text-align: center; }
+    td.cell-filtered-empty::after { content: "—"; }
     .empty-cell { text-align: center; color: #565A70; padding: 16px; }
     .match-card { border: 1px solid #CBE9D3; padding: 5px 6px; margin-bottom: 4px; break-inside: avoid; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
     .match-card:last-child { margin-bottom: 0; }
@@ -2570,23 +3924,249 @@ export const CourtScheduleTab: React.FC = () => {
     .match-meta { font-size: 9.5px; color: #565A70; margin: 1px 0 3px; }
     .match-side { font-size: 10.5px; line-height: 1.25; }
     .match-side.muted { color: #565A70; }
+    .award-time-col { background: #E4FFE6; color: #127475; }
+    .award-banner-cell { background: #E4FFE6; padding: 6px 8px; }
+    .award-banner { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 12px; border-left: 4px solid #127475; padding-left: 8px; color: #127475; font-size: 11px; }
+    .award-banner-left { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+    .award-icon { font-size: 12px; line-height: 1; }
+    .award-scope { font-size: 9.5px; font-weight: 800; letter-spacing: 0.06em; text-transform: uppercase; border-left: 1px solid rgba(18, 116, 117, 0.35); padding-left: 6px; }
+    .award-event { font-size: 10px; font-weight: 600; color: #272838; background: #fff; border: 1px solid #CBE9D3; border-radius: 4px; padding: 1px 6px; }
+    .award-banner-time { font-weight: 700; font-size: 10.5px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+    .award-card { background: #E4FFE6; border: 1px solid #CBE9D3; border-left: 4px solid #127475; padding: 5px 6px; margin-bottom: 4px; break-inside: avoid; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+    .award-card:last-child { margin-bottom: 0; }
+    .award-card-time { font-size: 9.5px; font-weight: 700; color: #127475; font-variant-numeric: tabular-nums; }
+    .award-card-title { font-size: 10.5px; font-weight: 700; color: #272838; line-height: 1.25; }
+    .award-card-meta { font-size: 9.5px; font-weight: 600; color: #127475; margin-top: 1px; }
     @media print { .toolbar { display: none !important; } body { padding: 0; } }
   </style>
 </head>
 <body>
   <div class="toolbar">
-    <span style="font-size:12px;font-weight:600;">Ready to print or save as PDF (landscape recommended)</span>
-    <button class="print-btn" onclick="window.print()">Print / Save PDF</button>
+    <div class="toolbar-filters">
+      <span class="filter-label">Filter</span>
+      <select id="filter-category" class="filter-select" aria-label="Filter by category">${categoryOptionsHtml}</select>
+      <select id="filter-division" class="filter-select" aria-label="Filter by division">${divisionOptionsHtml}</select>
+      <button type="button" id="filter-reset" class="reset-btn" style="display:none;">Reset</button>
+      <span id="filter-count" class="filter-count">${totalMatches} match${totalMatches === 1 ? '' : 'es'}</span>
+    </div>
+    <div class="toolbar-actions">
+      <span class="print-hint">Landscape PDF recommended</span>
+      <button type="button" class="print-btn" onclick="window.print()">Print / Save PDF</button>
+    </div>
   </div>
   <div class="doc-header">
     <div>
       <h1>${escapeHtml(activeTournament.name)} — Court Schedule</h1>
       <div class="doc-meta">${escapeHtml(activeTournament.venue_name || activeTournament.venue_address || 'Venue TBA')} · ${escapeHtml(versionText)}</div>
+      <div id="active-filter-summary" class="active-filter-line" style="display:none;"></div>
     </div>
     <div class="doc-meta">Printed ${escapeHtml(new Date().toLocaleDateString())}</div>
   </div>
-  ${legendHtml ? `<div class="legend">${legendHtml}</div>` : ''}
+  ${legendHtml ? `<div class="legend" id="legend-bar">${legendHtml}</div>` : ''}
   ${daysHtml}
+  <script>
+    (function() {
+      var data = ${filterPayload};
+      var catSel = document.getElementById('filter-category');
+      var divSel = document.getElementById('filter-division');
+      var resetBtn = document.getElementById('filter-reset');
+      var countEl = document.getElementById('filter-count');
+      var summaryEl = document.getElementById('active-filter-summary');
+      var legendBar = document.getElementById('legend-bar');
+
+      function getCatName(id) {
+        for (var i = 0; i < data.categories.length; i++) {
+          if (data.categories[i].id === id) return data.categories[i].name;
+        }
+        return '';
+      }
+
+      function getDivName(id) {
+        for (var i = 0; i < data.divisions.length; i++) {
+          if (data.divisions[i].id === id) return data.divisions[i].name;
+        }
+        return '';
+      }
+
+      function rebuildDivisionOptions(catId, preferredDivId) {
+        if (!divSel) return 'all';
+        var allowed = {};
+        var restrict = catId !== 'all' && data.pairs.length > 0;
+        if (restrict) {
+          for (var i = 0; i < data.pairs.length; i++) {
+            var parts = data.pairs[i].split('::');
+            if (parts[0] === catId) allowed[parts[1]] = true;
+          }
+        }
+        while (divSel.firstChild) divSel.removeChild(divSel.firstChild);
+        var allOpt = document.createElement('option');
+        allOpt.value = 'all';
+        allOpt.textContent = 'All Divisions';
+        divSel.appendChild(allOpt);
+
+        var hasPreferred = preferredDivId === 'all';
+        for (var j = 0; j < data.divisions.length; j++) {
+          var div = data.divisions[j];
+          if (restrict && !allowed[div.id]) continue;
+          var opt = document.createElement('option');
+          opt.value = div.id;
+          opt.textContent = div.name;
+          divSel.appendChild(opt);
+          if (div.id === preferredDivId) hasPreferred = true;
+        }
+        var nextDiv = hasPreferred ? preferredDivId : 'all';
+        divSel.value = nextDiv;
+        return nextDiv;
+      }
+
+      function applyFilters() {
+        var catId = catSel ? catSel.value : 'all';
+        var divId = divSel ? divSel.value : 'all';
+        var isFiltered = catId !== 'all' || divId !== 'all';
+
+        // Legend items
+        var legendItems = document.querySelectorAll('.legend-item');
+        var visibleLegendCount = 0;
+        for (var l = 0; l < legendItems.length; l++) {
+          var li = legendItems[l];
+          var lCat = li.getAttribute('data-category-id') || '';
+          var lDiv = li.getAttribute('data-division-id') || '';
+          var lShow = (catId === 'all' || lCat === catId) && (divId === 'all' || lDiv === divId);
+          li.style.display = lShow ? '' : 'none';
+          if (lShow) visibleLegendCount++;
+        }
+        if (legendBar) {
+          legendBar.style.display = visibleLegendCount > 0 ? '' : 'none';
+        }
+
+        // Awarding / schedule block pills (always show tournament-wide blocks)
+        var blockPills = document.querySelectorAll('.block-pill');
+        for (var b = 0; b < blockPills.length; b++) {
+          var bp = blockPills[b];
+          var bEv = bp.getAttribute('data-event-id') || '';
+          if (!bEv) {
+            bp.style.display = '';
+            continue;
+          }
+          var bCat = bp.getAttribute('data-category-id') || '';
+          var bDiv = bp.getAttribute('data-division-id') || '';
+          var bShow = (catId === 'all' || bCat === catId) && (divId === 'all' || bDiv === divId);
+          bp.style.display = bShow ? '' : 'none';
+        }
+
+        // Days, rows, cells, match cards, and awarding blocks
+        var totalVisible = 0;
+        var sections = document.querySelectorAll('.day-section');
+        for (var s = 0; s < sections.length; s++) {
+          var section = sections[s];
+          var dayVisible = 0;
+          var dayAwardsVisible = 0;
+          var rows = section.querySelectorAll('tr[data-time-row="1"]');
+          for (var r = 0; r < rows.length; r++) {
+            var row = rows[r];
+            if (row.getAttribute('data-award-row') === '1') {
+              var rEv = row.getAttribute('data-event-id') || '';
+              var rCat = row.getAttribute('data-category-id') || '';
+              var rDiv = row.getAttribute('data-division-id') || '';
+              var rShow = !rEv || ((catId === 'all' || rCat === catId) && (divId === 'all' || rDiv === divId));
+              row.style.display = rShow ? '' : 'none';
+              if (rShow) dayAwardsVisible++;
+              continue;
+            }
+            var rowVisible = 0;
+            var cells = row.querySelectorAll('td[data-match-cell="1"]');
+            for (var c = 0; c < cells.length; c++) {
+              var cell = cells[c];
+              var cellVisible = 0;
+              var awardCards = cell.querySelectorAll('.award-card');
+              for (var a = 0; a < awardCards.length; a++) {
+                var ac = awardCards[a];
+                var aEv = ac.getAttribute('data-event-id') || '';
+                var aCat = ac.getAttribute('data-category-id') || '';
+                var aDiv = ac.getAttribute('data-division-id') || '';
+                var aShow = !aEv || ((catId === 'all' || aCat === catId) && (divId === 'all' || aDiv === divId));
+                ac.style.display = aShow ? '' : 'none';
+                if (aShow) {
+                  cellVisible++;
+                  rowVisible++;
+                  dayAwardsVisible++;
+                }
+              }
+              var cards = cell.querySelectorAll('.match-card');
+              for (var k = 0; k < cards.length; k++) {
+                var card = cards[k];
+                var mCat = card.getAttribute('data-category-id') || '';
+                var mDiv = card.getAttribute('data-division-id') || '';
+                var show = (catId === 'all' || mCat === catId) && (divId === 'all' || mDiv === divId);
+                card.style.display = show ? '' : 'none';
+                if (show) {
+                  cellVisible++;
+                  rowVisible++;
+                  dayVisible++;
+                  totalVisible++;
+                }
+              }
+              if (cellVisible === 0) {
+                cell.classList.add('cell-filtered-empty');
+              } else {
+                cell.classList.remove('cell-filtered-empty');
+              }
+            }
+            row.style.display = rowVisible > 0 ? '' : 'none';
+          }
+
+          var emptyRow = section.querySelector('.filtered-empty-row');
+          if (emptyRow) {
+            emptyRow.style.display = rows.length > 0 && dayVisible === 0 && dayAwardsVisible === 0 ? '' : 'none';
+          }
+          var dayCountEl = section.querySelector('.day-match-count');
+          if (dayCountEl) {
+            dayCountEl.textContent = dayVisible + ' match' + (dayVisible === 1 ? '' : 'es');
+          }
+        }
+
+        if (resetBtn) resetBtn.style.display = isFiltered ? '' : 'none';
+        if (countEl) {
+          countEl.textContent = isFiltered
+            ? 'Showing ' + totalVisible + ' of ' + data.totalMatches + ' matches'
+            : data.totalMatches + ' match' + (data.totalMatches === 1 ? '' : 'es');
+        }
+        if (summaryEl) {
+          if (isFiltered) {
+            var parts = [];
+            if (catId !== 'all') parts.push(getCatName(catId));
+            if (divId !== 'all') parts.push(getDivName(divId));
+            summaryEl.textContent = 'Filtered: ' + parts.join(' · ');
+            summaryEl.style.display = '';
+          } else {
+            summaryEl.textContent = '';
+            summaryEl.style.display = 'none';
+          }
+        }
+      }
+
+      if (catSel) {
+        catSel.addEventListener('change', function() {
+          rebuildDivisionOptions(catSel.value, divSel ? divSel.value : 'all');
+          applyFilters();
+        });
+      }
+      if (divSel) {
+        divSel.addEventListener('change', applyFilters);
+      }
+      if (resetBtn) {
+        resetBtn.addEventListener('click', function() {
+          if (catSel) catSel.value = 'all';
+          rebuildDivisionOptions('all', 'all');
+          applyFilters();
+        });
+      }
+
+      rebuildDivisionOptions(data.initialCat || 'all', data.initialDiv || 'all');
+      if (catSel) catSel.value = data.initialCat || 'all';
+      applyFilters();
+    })();
+  </script>
 </body>
 </html>`;
 
@@ -2602,8 +4182,14 @@ export const CourtScheduleTab: React.FC = () => {
   }, [
     activeTournament,
     activeScheduleVersion,
-    visibleLegendEvents,
-    printableDays,
+    events,
+    printableDates,
+    effectiveScheduleItems,
+    scheduleDates.length,
+    scheduleBlocks,
+    courts,
+    catFilter,
+    divFilter,
     activeCourts,
     matchMap,
     seriesEventIds,
@@ -2617,13 +4203,26 @@ export const CourtScheduleTab: React.FC = () => {
       {notice && (
         <div className="no-print rounded-[14px] bg-[#127475] px-4 py-2 text-xs font-semibold text-white flex justify-between items-center gap-3">
           <span>{notice}</span>
-          <button
-            type="button"
-            onClick={() => setNotice(null)}
-            className="text-xs underline cursor-pointer shrink-0"
-          >
-            Dismiss
-          </button>
+          <div className="flex items-center gap-3 shrink-0">
+            {undoSnapshot && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void handleUndoScheduleAction()}
+                className="inline-flex h-7 items-center gap-1 rounded-[8px] bg-[#E4FF1A] px-2.5 text-[11px] font-bold text-[#272838] cursor-pointer disabled:opacity-50"
+              >
+                <Undo2 className="h-3 w-3" />
+                {undoSnapshot.kind === 'clear' ? 'Undo Clear' : 'Undo Reset'}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setNotice(null)}
+              className="text-xs underline cursor-pointer shrink-0"
+            >
+              Dismiss
+            </button>
+          </div>
         </div>
       )}
 
@@ -2962,6 +4561,64 @@ export const CourtScheduleTab: React.FC = () => {
               <Printer className="h-3.5 w-3.5" />
               Print
             </button>
+            <button
+              type="button"
+              onClick={async () => {
+                if (!activeTournament) return;
+                const { origin } = getRecommendedShareOrigin();
+                const url = `${origin}${tournamentBasePath(activeTournament.slug)}/schedule`;
+                const ok = await copyTextToClipboard(url);
+                if (ok) {
+                  setCopiedPlayerLink(true);
+                  setNotice(`Copied player schedule link: ${url}`);
+                  window.setTimeout(() => setCopiedPlayerLink(false), 2500);
+                } else {
+                  setNotice(`Player schedule link: ${url}`);
+                }
+              }}
+              title="Copy shareable schedule-only link for players"
+              className="inline-flex h-9 items-center gap-1.5 rounded-[10px] border border-[#CBE9D3] bg-white px-3 text-xs font-semibold text-[#272838] hover:border-[#127475] whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              {copiedPlayerLink ? (
+                <>
+                  <Check className="h-3.5 w-3.5 text-[#127475]" />
+                  Copied
+                </>
+              ) : (
+                <>
+                  <Copy className="h-3.5 w-3.5 text-[#127475]" />
+                  Player Link
+                </>
+              )}
+            </button>
+            {undoSnapshot && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void handleUndoScheduleAction()}
+                title={
+                  undoSnapshot.kind === 'clear'
+                    ? 'Restore the schedule from before Clear Schedule'
+                    : 'Restore all schedules and match progress from before Reset'
+                }
+                className="inline-flex h-9 items-center gap-1.5 rounded-[10px] bg-[#E4FF1A] px-3 text-xs font-semibold text-[#272838] hover:opacity-90 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+              >
+                <Undo2 className="h-3.5 w-3.5" />
+                {undoSnapshot.kind === 'clear' ? 'Undo Clear' : 'Undo Reset'}
+              </button>
+            )}
+            {effectiveScheduleItems.length > 0 && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => setConfirmClearOpen(true)}
+                title="Clear the current grid into a fresh empty draft while keeping all saved drafts and match progress"
+                className="inline-flex h-9 items-center gap-1.5 rounded-[10px] border border-[#CBE9D3] bg-white px-3 text-xs font-semibold text-[#272838] hover:border-[#127475] hover:text-[#127475] whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+              >
+                <Eraser className="h-3.5 w-3.5 text-[#127475]" />
+                Clear Schedule
+              </button>
+            )}
             {(scheduleVersions.length > 0 ||
               effectiveScheduleItems.length > 0 ||
               scheduleBlocks.length > 0 ||
@@ -2970,6 +4627,7 @@ export const CourtScheduleTab: React.FC = () => {
                 type="button"
                 disabled={busy}
                 onClick={() => setConfirmResetOpen(true)}
+                title="Delete all schedule versions (including drafts) and reset all game progress"
                 className="inline-flex h-9 items-center gap-1.5 rounded-[10px] border border-[#FCA5A5] bg-white px-3 text-xs font-semibold text-[#B91C1C] hover:bg-[#FEF2F2] whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
               >
                 <RotateCcw className="h-3.5 w-3.5" />
@@ -3102,44 +4760,240 @@ export const CourtScheduleTab: React.FC = () => {
             {scheduleBlocks
               .slice()
               .sort((a, b) => new Date(a.starts_at).getTime() - new Date(b.starts_at).getTime())
-              .map((b) => (
-                <button
-                  key={b.id}
-                  type="button"
-                  onClick={() => openEditAwardModal(b)}
-                  className="inline-flex items-center gap-2 rounded-[9px] bg-[#E4FFE6]/80 px-2.5 py-1 border border-[#CBE9D3] text-[11px] font-semibold text-[#272838] hover:border-[#127475] cursor-pointer"
-                >
-                  <Award className="h-3.5 w-3.5 text-[#127475]" />
-                  <span>{b.label || b.block_type}</span>
-                  <span className="font-mono-num text-[#127475]">
-                    {new Date(b.starts_at).toLocaleDateString([], {
-                      month: 'short',
-                      day: 'numeric',
-                    })}{' '}
-                    ·{' '}
-                    {new Date(b.starts_at).toLocaleTimeString([], {
-                      hour: '2-digit',
-                      minute: '2-digit',
-                    })}
-                    –
-                    {new Date(b.ends_at).toLocaleTimeString([], {
-                      hour: '2-digit',
-                      minute: '2-digit',
-                    })}
-                  </span>
-                  <Edit3 className="h-3 w-3 text-[#565A70]" />
-                </button>
-              ))}
+              .map((b) => {
+                const courtLabel = b.court_id
+                  ? (courts.find((c) => c.id === b.court_id)?.name ?? 'Court')
+                  : 'All Courts';
+                return (
+                  <button
+                    key={b.id}
+                    type="button"
+                    onClick={() => openEditAwardModal(b)}
+                    className="inline-flex items-center gap-2 rounded-[9px] bg-[#E4FFE6]/80 px-2.5 py-1 border border-[#CBE9D3] text-[11px] font-semibold text-[#272838] hover:border-[#127475] cursor-pointer"
+                  >
+                    <Award className="h-3.5 w-3.5 text-[#127475]" />
+                    <span>{b.label || b.block_type}</span>
+                    <span className="font-mono-num text-[#127475]">
+                      {new Date(b.starts_at).toLocaleDateString([], {
+                        month: 'short',
+                        day: 'numeric',
+                      })}{' '}
+                      ·{' '}
+                      {new Date(b.starts_at).toLocaleTimeString([], {
+                        hour: '2-digit',
+                        minute: '2-digit',
+                      })}
+                      –
+                      {new Date(b.ends_at).toLocaleTimeString([], {
+                        hour: '2-digit',
+                        minute: '2-digit',
+                      })}
+                    </span>
+                    <span className="text-[10px] font-semibold text-[#127475] border-l border-[#CBE9D3] pl-2">
+                      {courtLabel}
+                    </span>
+                    <Edit3 className="h-3 w-3 text-[#565A70]" />
+                  </button>
+                );
+              })}
           </div>
         )}
 
+        {/* Unscheduled Matches Tray — Drag & Drop directly onto the calendar before or after Auto-Schedule */}
+        {activeCourts.length > 0 &&
+          nonCancelledMatches.length > 0 &&
+          (allUnscheduledMatches.length > 0 || dragPreview?.mode === 'move') && (
+            <div
+              ref={unscheduledTrayRef}
+              className={`no-print rounded-[14px] border transition-colors ${
+                dragPreview?.mode === 'move'
+                  ? dragPreview.overUnscheduledTray
+                    ? 'border-dashed border-2 border-[#127475] bg-[#E4FFE6] p-3'
+                    : 'border-dashed border-[#127475]/60 bg-[#F8FDF9] p-3'
+                  : 'border-[#CBE9D3] bg-[#F8FDF9] overflow-hidden'
+              }`}
+            >
+              {dragPreview?.mode === 'move' ? (
+                <div className="flex items-center justify-center gap-2 py-2 text-xs font-semibold text-[#127475]">
+                  <Undo2 className="h-4 w-4" />
+                  <span>
+                    {dragPreview.overUnscheduledTray
+                      ? 'Release to return this match to Unscheduled'
+                      : 'Drag a scheduled match here to unschedule it'}
+                  </span>
+                </div>
+              ) : (
+                <>
+                  <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 border-b border-[#CBE9D3]/70 bg-white/80">
+                    <button
+                      type="button"
+                      onClick={() => setUnscheduledTrayOpen((v) => !v)}
+                      className="inline-flex items-center gap-2 text-left cursor-pointer"
+                    >
+                      <ChevronDown
+                        className={`h-3.5 w-3.5 text-[#565A70] transition-transform ${
+                          unscheduledTrayOpen ? 'rotate-0' : '-rotate-90'
+                        }`}
+                      />
+                      <span className="text-xs font-bold text-[#272838]">
+                        Unscheduled Matches
+                      </span>
+                      <span className="inline-flex items-center rounded-full bg-[#272838] px-2 py-0.5 font-mono-num text-[10px] font-bold text-[#E4FF1A]">
+                        {unscheduledMatches.length}
+                        {unscheduledMatches.length !== allUnscheduledMatches.length
+                          ? ` / ${allUnscheduledMatches.length}`
+                          : ''}
+                      </span>
+                      <span className="hidden sm:inline text-[11px] text-[#565A70]">
+                        {effectiveScheduleItems.length === 0
+                          ? 'Drag matches onto court slots to build manually — Auto-Schedule keeps them pinned.'
+                          : 'Drag remaining matches onto the grid or click Auto-Schedule.'}
+                      </span>
+                    </button>
+
+                    <div className="flex items-center gap-2">
+                      {allUnscheduledMatches.length > 6 && unscheduledTrayOpen && (
+                        <div className="relative">
+                          <Search className="pointer-events-none absolute left-2 top-1/2 -translate-y-1/2 h-3 w-3 text-[#565A70]" />
+                          <input
+                            type="text"
+                            value={unscheduledSearch}
+                            onChange={(e) => setUnscheduledSearch(e.target.value)}
+                            placeholder="Search match or player..."
+                            className="h-7 w-44 rounded-[8px] border border-[#CBE9D3] bg-white pl-7 pr-2 text-[11px] text-[#272838] placeholder:text-[#565A70]/70 focus:outline-none focus:border-[#127475]"
+                          />
+                        </div>
+                      )}
+                      {placingMatch && (
+                        <button
+                          type="button"
+                          onClick={() => setPlacingMatchId(null)}
+                          className="inline-flex h-7 items-center gap-1 rounded-[8px] bg-[#272838] px-2.5 text-[11px] font-semibold text-[#E4FF1A] cursor-pointer"
+                        >
+                          <X className="h-3 w-3" />
+                          Cancel place #{placingMatch.match_number}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {placingMatch && (
+                    <div className="px-3 py-1.5 bg-[#272838] text-[#E4FF1A] text-[11px] font-semibold flex items-center justify-between gap-2">
+                      <span>
+                        Click any court &amp; time slot on the calendar below to place Match #
+                        {placingMatch.match_number} ({estimateMatchDurationMinutes(placingMatch)}m)
+                      </span>
+                      <span className="text-[10px] text-[#B1E4E3]">Esc to cancel</span>
+                    </div>
+                  )}
+
+                  {unscheduledTrayOpen && (
+                    <div className="p-2.5 max-h-[210px] overflow-y-auto">
+                      {unscheduledMatches.length === 0 ? (
+                        <div className="py-3 text-center text-[11px] text-[#565A70]">
+                          No unscheduled matches match the current filter.
+                        </div>
+                      ) : (
+                        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-1.5">
+                          {unscheduledMatches.map((m) => {
+                            const durMin = estimateMatchDurationMinutes(m);
+                            const eventColor = m.event?.calendar_color || '#0EA5E9';
+                            const cardColors = getEventSurfaceColors(eventColor, false, false);
+                            const catDivLabel =
+                              [m.event?.category?.name, m.event?.division?.name]
+                                .filter(Boolean)
+                                .join(' · ') ||
+                              m.event?.label ||
+                              'Event';
+                            const sA = resolveMatchSide(m.participantA, poolMap, matchMap, true);
+                            const sB = resolveMatchSide(m.participantB, poolMap, matchMap, true);
+                            const isSelected = placingMatchId === m.id;
+                            const isDraggingThis =
+                              unscheduledGhost?.match.id === m.id;
+                            const stageLabel = [
+                              m.pool?.name,
+                              m.stage === 'Round Robin' ? 'RR' : m.stage,
+                            ]
+                              .filter(Boolean)
+                              .join(' · ');
+
+                            return (
+                              <div
+                                key={m.id}
+                                onPointerDown={(e) => startPointerPlace(e, m)}
+                                onClick={(e) => {
+                                  if (e.detail === 0 || lastPointerTypeRef.current === 'touch') {
+                                    setPlacingMatchId((prev) => (prev === m.id ? null : m.id));
+                                  }
+                                }}
+                                style={{
+                                  backgroundColor: cardColors.backgroundColor,
+                                  borderColor: isSelected ? '#272838' : cardColors.borderColor,
+                                }}
+                                className={`relative border pl-2.5 pr-2 py-1.5 cursor-grab active:cursor-grabbing select-none touch-none transition-all ${
+                                  isSelected
+                                    ? 'ring-2 ring-[#272838] shadow-sm'
+                                    : isDraggingThis
+                                      ? 'opacity-40'
+                                      : 'hover:shadow-sm'
+                                }`}
+                                title={`Drag onto a court slot, or click to select & tap a slot (Match #${m.match_number}, ~${durMin}m)`}
+                              >
+                                <div
+                                  className="absolute left-0 top-0 bottom-0 w-[4px]"
+                                  style={{ backgroundColor: cardColors.bandColor }}
+                                />
+                                <div className="flex items-start justify-between gap-1.5">
+                                  <div className="min-w-0 flex-1">
+                                    <div className="flex items-center gap-1 text-[9.5px] font-mono-num leading-tight">
+                                      <span
+                                        className="font-bold"
+                                        style={{ color: cardColors.accentTextColor }}
+                                      >
+                                        #{m.match_number}
+                                      </span>
+                                      {stageLabel && (
+                                        <span className="text-[#464C5E] truncate">
+                                          · {stageLabel}
+                                        </span>
+                                      )}
+                                      <span
+                                        className="ml-auto font-semibold shrink-0"
+                                        style={{ color: cardColors.accentTextColor }}
+                                      >
+                                        {durMin}m
+                                      </span>
+                                    </div>
+                                    <div className="text-[10.5px] font-bold text-[#272838] truncate leading-tight mt-0.5">
+                                      {catDivLabel}
+                                    </div>
+                                    <div className="text-[9.5px] text-[#464C5E] truncate leading-tight mt-0.5">
+                                      {sA.names.join(' / ')} vs {sB.names.join(' / ')}
+                                    </div>
+                                  </div>
+                                  <GripVertical className="h-3.5 w-3.5 text-[#565A70]/60 shrink-0 mt-0.5" />
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+          )}
+
         {/* Google-Calendar-Style Proportional Court × Time Grid */}
-        {activeCourts.length === 0 || effectiveScheduleItems.length === 0 ? (
+        {activeCourts.length === 0 || nonCancelledMatches.length === 0 ? (
           <div className="rounded-[14px] bg-[#E4FFE6]/55 p-6 text-center text-xs text-[#565A70] border border-[#CBE9D3]">
-            Generate pools and matches in <strong>Draws &amp; Lineups</strong>, then click{' '}
-            <strong>Auto-Schedule</strong>.
+            Generate pools and matches in <strong>Draws &amp; Lineups</strong>, then drag matches
+            onto courts or click <strong>Auto-Schedule</strong>.
           </div>
-        ) : filteredScheduleItems.length === 0 ? (
+        ) : effectiveScheduleItems.length > 0 &&
+          filteredScheduleItems.length === 0 &&
+          unscheduledMatches.length === 0 ? (
           <div className="rounded-[14px] bg-[#F8FDF9] p-6 text-center text-xs text-[#565A70] border border-[#CBE9D3] space-y-2">
             <p>No scheduled matches match the selected Category / Division filter.</p>
             <button
@@ -3235,7 +5089,10 @@ export const CourtScheduleTab: React.FC = () => {
                       ref={(el) => {
                         courtColumnRefs.current[court.id] = el;
                       }}
-                      className="relative border-l border-[#CBE9D3]/80 bg-white"
+                      onClick={(e) => handleCourtSlotClick(e, court.id)}
+                      className={`relative border-l border-[#CBE9D3]/80 bg-white ${
+                        placingMatch ? 'cursor-crosshair hover:bg-[#E4FFE6]/20' : ''
+                      }`}
                     >
                       {/* Horizontal 30-min & 15-min Grid Lines */}
                       {timeTicks.map((tickMs, idx) => {
@@ -3273,8 +5130,10 @@ export const CourtScheduleTab: React.FC = () => {
                         />
                       ))}
 
-                      {/* Ghost Drop Preview when moving across courts/times */}
-                      {dragPreview?.mode === 'move' && dragPreview.courtId === court.id && (
+                      {/* Ghost Drop Preview when moving across courts/times or placing an unscheduled match */}
+                      {(dragPreview?.mode === 'move' || dragPreview?.mode === 'place') &&
+                        !dragPreview.overUnscheduledTray &&
+                        dragPreview.courtId === court.id && (
                         <div
                           style={{
                             top: `${timeToY(dragPreview.startMs)}px`,
@@ -3283,16 +5142,35 @@ export const CourtScheduleTab: React.FC = () => {
                               timeToY(dragPreview.endMs) - timeToY(dragPreview.startMs)
                             )}px`,
                           }}
-                          className={`absolute inset-x-1 z-10 rounded-none border-2 border-dashed pointer-events-none px-2 py-1 flex flex-col justify-between ${
+                          className={`absolute inset-x-1 z-30 rounded-none border-2 border-dashed pointer-events-none px-2 py-1 flex flex-col justify-between ${
                             dragPreview.flags.length > 0
-                              ? 'border-amber-500 bg-amber-100/60 text-amber-900'
-                              : 'border-[#127475] bg-[#B1E4E3]/45 text-[#272838]'
+                              ? 'border-amber-500 bg-amber-100/75 text-amber-900'
+                              : 'border-[#127475] bg-[#B1E4E3]/55 text-[#272838]'
                           }`}
                         >
-                          <span className="font-mono-num text-[10px] font-bold">
-                            {formatDisplayTime(dragPreview.startMs)} –{' '}
-                            {formatDisplayTime(dragPreview.endMs)}
-                          </span>
+                          <div className="flex items-center justify-between gap-1">
+                            <span className="font-mono-num text-[10px] font-bold">
+                              {formatDisplayTime(dragPreview.startMs)} –{' '}
+                              {formatDisplayTime(dragPreview.endMs)}
+                            </span>
+                            {dragPreview.mode === 'place' && (
+                              <span className="text-[9px] font-bold uppercase tracking-wider text-[#127475]">
+                                Pin
+                              </span>
+                            )}
+                          </div>
+                          {dragPreview.mode === 'place' && dragPreview.matchId && (() => {
+                            const pm = matchMap.get(dragPreview.matchId);
+                            if (!pm) return null;
+                            return (
+                              <span className="text-[10px] font-bold truncate">
+                                #{pm.match_number} ·{' '}
+                                {[pm.event?.category?.name, pm.event?.division?.name]
+                                  .filter(Boolean)
+                                  .join(' · ') || pm.event?.label}
+                              </span>
+                            );
+                          })()}
                           {dragPreview.flags.length > 0 && (
                             <span className="text-[9.5px] font-semibold truncate">
                               {dragPreview.flags.join(', ')}
@@ -3600,6 +5478,48 @@ export const CourtScheduleTab: React.FC = () => {
                     </div>
                   );
                 })}
+                {/* All-Courts Awarding / Ceremony Spanning Banners */}
+                {dayScheduleBlocks
+                  .filter((b) => !b.court_id)
+                  .map((b) => {
+                    const bStartMs = new Date(b.starts_at).getTime();
+                    const bEndMs = new Date(b.ends_at).getTime();
+                    const topPx = timeToY(bStartMs);
+                    const heightPx = Math.max(32, timeToY(bEndMs) - topPx);
+                    return (
+                      <button
+                        key={b.id}
+                        type="button"
+                        onClick={() => openEditAwardModal(b)}
+                        style={{
+                          top: `${topPx + 1}px`,
+                          height: `${heightPx - 2}px`,
+                          left: '76px',
+                          right: '4px',
+                        }}
+                        className="absolute z-[12] rounded-none border border-[#127475]/45 border-l-4 border-l-[#127475] bg-[#E4FFE6]/95 px-3 py-1 text-left text-[11px] font-semibold text-[#127475] hover:border-[#127475] cursor-pointer flex items-center justify-between gap-2 overflow-hidden shadow-xs"
+                      >
+                        <span className="inline-flex items-center gap-1.5 min-w-0 truncate">
+                          <Award className="h-3.5 w-3.5 shrink-0" />
+                          <span className="truncate">{b.label || b.block_type}</span>
+                          <span className="text-[10px] font-bold uppercase tracking-wider border-l border-[#127475]/30 pl-2 shrink-0">
+                            All Courts
+                          </span>
+                        </span>
+                        <span className="font-mono-num text-[10px] shrink-0">
+                          {formatDisplayTime(bStartMs)}–{formatDisplayTime(bEndMs)}
+                        </span>
+                      </button>
+                    );
+                  })}
+                {dayScheduleItems.length === 0 && !dragPreview && (
+                  <div className="pointer-events-none absolute inset-x-0 top-14 flex justify-center z-[4] px-4">
+                    <div className="rounded-[12px] border border-dashed border-[#CBE9D3] bg-white/90 px-4 py-2.5 text-center text-xs text-[#565A70] shadow-xs">
+                      Drag an unscheduled match from above onto any court &amp; time slot, or click{' '}
+                      <strong>Auto-Schedule</strong>.
+                    </div>
+                  </div>
+                )}
               </div>
             </div>
           </div>
@@ -3784,40 +5704,49 @@ export const CourtScheduleTab: React.FC = () => {
               const canResetMatch = Boolean(editMatch && hasMatchProgress(editMatch));
               return (
                 <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
-                  {canResetMatch && editMatch ? (
-                    confirmResetMatchId === editMatch.id ? (
-                      <div className="inline-flex items-center gap-1.5">
-                        <span className="text-[11px] font-semibold text-[#B91C1C]">Reset?</span>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void handleUnscheduleItem(editingItem)}
+                      className="inline-flex h-9 items-center gap-1.5 rounded-[10px] border border-[#CBE9D3] px-3 text-xs font-semibold text-[#565A70] hover:border-[#127475] hover:text-[#127475] cursor-pointer disabled:opacity-50"
+                    >
+                      <Undo2 className="h-3.5 w-3.5" />
+                      Unschedule
+                    </button>
+                    {canResetMatch && editMatch ? (
+                      confirmResetMatchId === editMatch.id ? (
+                        <div className="inline-flex items-center gap-1.5">
+                          <span className="text-[11px] font-semibold text-[#B91C1C]">Reset?</span>
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => void handleResetSingleMatch(editMatch)}
+                            className="h-8 rounded-[8px] bg-[#B91C1C] px-2.5 text-[11px] font-semibold text-white hover:bg-[#991B1B] cursor-pointer disabled:opacity-50"
+                          >
+                            Yes
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmResetMatchId(null)}
+                            className="h-8 rounded-[8px] border border-[#CBE9D3] px-2.5 text-[11px] font-semibold text-[#272838] cursor-pointer"
+                          >
+                            No
+                          </button>
+                        </div>
+                      ) : (
                         <button
                           type="button"
                           disabled={busy}
-                          onClick={() => void handleResetSingleMatch(editMatch)}
-                          className="h-8 rounded-[8px] bg-[#B91C1C] px-2.5 text-[11px] font-semibold text-white hover:bg-[#991B1B] cursor-pointer disabled:opacity-50"
+                          onClick={() => setConfirmResetMatchId(editMatch.id)}
+                          className="inline-flex h-9 items-center gap-1.5 rounded-[10px] border border-[#FCA5A5] px-3 text-xs font-semibold text-[#B91C1C] hover:bg-[#FEF2F2] cursor-pointer disabled:opacity-50"
                         >
-                          Yes
+                          <RotateCcw className="h-3.5 w-3.5" />
+                          Reset game progress
                         </button>
-                        <button
-                          type="button"
-                          onClick={() => setConfirmResetMatchId(null)}
-                          className="h-8 rounded-[8px] border border-[#CBE9D3] px-2.5 text-[11px] font-semibold text-[#272838] cursor-pointer"
-                        >
-                          No
-                        </button>
-                      </div>
-                    ) : (
-                      <button
-                        type="button"
-                        disabled={busy}
-                        onClick={() => setConfirmResetMatchId(editMatch.id)}
-                        className="inline-flex h-9 items-center gap-1.5 rounded-[10px] border border-[#FCA5A5] px-3 text-xs font-semibold text-[#B91C1C] hover:bg-[#FEF2F2] cursor-pointer disabled:opacity-50"
-                      >
-                        <RotateCcw className="h-3.5 w-3.5" />
-                        Reset game progress
-                      </button>
-                    )
-                  ) : (
-                    <span />
-                  )}
+                      )
+                    ) : null}
+                  </div>
                   <div className="flex justify-end gap-2">
                     <button
                       type="button"
@@ -3907,7 +5836,7 @@ export const CourtScheduleTab: React.FC = () => {
                     onChange={(e) => setAwardModal({ ...awardModal, courtId: e.target.value })}
                     className="h-9 w-full rounded-[10px] border border-[#CBE9D3] px-3 bg-white"
                   >
-                    <option value="">Main Podium</option>
+                    <option value="">All Courts</option>
                     {courts.map((c) => (
                       <option key={c.id} value={c.id}>
                         {c.name}
@@ -3964,6 +5893,42 @@ export const CourtScheduleTab: React.FC = () => {
           </form>
         </div>
       )}
+      {/* Clear Schedule (Keep Drafts) Confirmation Modal */}
+      {confirmClearOpen && (
+        <div className="no-print fixed inset-0 z-50 flex items-center justify-center bg-[#1B1C28]/75 p-4 backdrop-blur-sm">
+          <div className="w-full max-w-sm rounded-[20px] bg-white p-5 space-y-4 border border-[#CBE9D3]">
+            <div className="space-y-1.5">
+              <h3 className="font-display text-xl font-semibold tracking-[-0.02em] text-[#272838]">
+                Clear schedule grid?
+              </h3>
+              <p className="text-xs text-[#565A70] leading-relaxed">
+                This starts a fresh empty grid with all matches returned to{' '}
+                <strong>Unscheduled Matches</strong> so you can drag them manually or run{' '}
+                <strong>Auto-Schedule</strong> again. All saved drafts (including the current
+                version), awarding blocks, draws, and match progress stay safe.
+              </p>
+            </div>
+            <div className="flex justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setConfirmClearOpen(false)}
+                className="h-9 rounded-[10px] border border-[#CBE9D3] px-4 text-xs font-semibold cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void handleClearScheduleKeepDrafts()}
+                className="h-9 rounded-[10px] bg-[#272838] px-4 text-xs font-semibold text-[#E4FF1A] hover:opacity-90 cursor-pointer disabled:opacity-50"
+              >
+                Clear &amp; Keep Drafts
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Reset Schedule Confirmation Modal */}
       {confirmResetOpen && (
         <div className="no-print fixed inset-0 z-50 flex items-center justify-center bg-[#1B1C28]/75 p-4 backdrop-blur-sm">
@@ -4261,16 +6226,21 @@ export const CourtScheduleTab: React.FC = () => {
               </div>
               {day.blocks.length > 0 && (
                 <div className="flex flex-wrap gap-1.5 text-[10px]">
-                  {day.blocks.map((b) => (
-                    <span
-                      key={b.id}
-                      className="rounded border border-[#CBE9D3] bg-[#E4FFE6] px-2 py-0.5 font-semibold"
-                    >
-                      {b.label || b.block_type} ·{' '}
-                      {formatDisplayTime(new Date(b.starts_at).getTime())}–
-                      {formatDisplayTime(new Date(b.ends_at).getTime())}
-                    </span>
-                  ))}
+                  {day.blocks.map((b) => {
+                    const courtLabel = b.court_id
+                      ? (courts.find((c) => c.id === b.court_id)?.name ?? 'Court')
+                      : 'All Courts';
+                    return (
+                      <span
+                        key={b.id}
+                        className="rounded border border-[#CBE9D3] bg-[#E4FFE6] px-2 py-0.5 font-semibold"
+                      >
+                        {b.label || b.block_type} ·{' '}
+                        {formatDisplayTime(new Date(b.starts_at).getTime())}–
+                        {formatDisplayTime(new Date(b.ends_at).getTime())} · {courtLabel}
+                      </span>
+                    );
+                  })}
                 </div>
               )}
               <table className="w-full border-collapse table-fixed text-[10.5px]">
@@ -4800,6 +6770,18 @@ export const CourtScheduleTab: React.FC = () => {
                   </>
                 )}
               </button>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setCardContextMenu(null);
+                  void handleUnscheduleItem(liveItem);
+                }}
+                className="w-full flex items-center gap-2 rounded-[9px] px-2.5 py-2 text-left text-xs font-medium text-[#565A70] hover:bg-[#F8FDF9] hover:text-[#127475] cursor-pointer transition-colors"
+              >
+                <Undo2 className="h-3.5 w-3.5 shrink-0" />
+                <span>Unschedule match</span>
+              </button>
               {canResetMatch && liveMatch && (
                 <div className="mt-1 border-t border-[#E4FFE6] pt-1">
                   {confirmResetMatchId === liveMatch.id ? (
@@ -4962,6 +6944,41 @@ export const CourtScheduleTab: React.FC = () => {
           onSyncFlags={handleSyncAllFlags}
         />
       )}
+      {unscheduledGhost && !unscheduledGhost.overGrid && (() => {
+        const gm = unscheduledGhost.match;
+        const durMin = estimateMatchDurationMinutes(gm);
+        const cardColors = getEventSurfaceColors(gm.event?.calendar_color || '#0EA5E9', false, false);
+        const catDivLabel =
+          [gm.event?.category?.name, gm.event?.division?.name].filter(Boolean).join(' · ') ||
+          gm.event?.label ||
+          'Event';
+        return (
+          <div
+            style={{
+              left: `${unscheduledGhost.x + 12}px`,
+              top: `${unscheduledGhost.y + 10}px`,
+              backgroundColor: cardColors.backgroundColor,
+              borderColor: '#272838',
+            }}
+            className="no-print pointer-events-none fixed z-[70] w-[210px] border pl-2.5 pr-2 py-1.5 shadow-xl opacity-95"
+          >
+            <div
+              className="absolute left-0 top-0 bottom-0 w-[4px]"
+              style={{ backgroundColor: cardColors.bandColor }}
+            />
+            <div className="flex items-center justify-between gap-1 text-[9.5px] font-mono-num">
+              <span className="font-bold" style={{ color: cardColors.accentTextColor }}>
+                #{gm.match_number}
+              </span>
+              <span className="font-semibold" style={{ color: cardColors.accentTextColor }}>
+                {durMin}m
+              </span>
+            </div>
+            <div className="text-[10.5px] font-bold text-[#272838] truncate">{catDivLabel}</div>
+            <div className="text-[9.5px] text-[#464C5E] truncate">Drop on any court slot</div>
+          </div>
+        );
+      })()}
     </div>
   );
 };

@@ -8,6 +8,7 @@ import { CheckInPage } from './pages/CheckInPage';
 import { HandlerConsolePage } from './pages/HandlerConsolePage';
 import { LiveBoardPage } from './pages/LiveBoardPage';
 import { PortalHomePage } from './pages/PortalHomePage';
+import { PublicSchedulePage } from './pages/PublicSchedulePage';
 import { TournamentPublicPage } from './pages/TournamentPublicPage';
 import { UmpireScoringPage } from './pages/UmpireScoringPage';
 
@@ -29,6 +30,8 @@ function RouterView() {
       return <AdminDashboardPage initialTab={route.tab} />;
     case 'tournament-public':
       return <TournamentPublicPage slug={route.slug} initialSection={route.section} />;
+    case 'tournament-schedule':
+      return <PublicSchedulePage slug={route.slug} />;
     case 'tournament-board':
       return <LiveBoardPage slug={route.slug} />;
     case 'tournament-checkin':

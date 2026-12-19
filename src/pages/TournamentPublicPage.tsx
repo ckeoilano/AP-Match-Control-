@@ -3,8 +3,6 @@ import {
   Award,
   Calendar,
   CheckCircle2,
-  ClipboardCheck,
-  ExternalLink,
   History,
   LayoutList,
   MapPin,
@@ -18,7 +16,7 @@ import { Navbar } from '../components/Navbar';
 import { SignaturePadModal } from '../components/SignaturePadModal';
 import { PublicScheduleCalendar } from '../components/PublicScheduleCalendar';
 import { useTournament } from '../contexts/TournamentContext';
-import { buildTournamentSubdomainUrl, navigate, tournamentBasePath } from '../lib/routing';
+import { navigate, tournamentBasePath } from '../lib/routing';
 import { evaluateBestOf5SeriesMatches } from '../lib/tournamentEngine';
 import { supabase } from '../lib/supabase';
 import type { HydratedEntry, HydratedMatch } from '../types/database';
@@ -297,23 +295,6 @@ export const TournamentPublicPage: React.FC<TournamentPublicPageProps> = ({
                 <Tv className="h-4 w-4" />
                 TV Live Board
               </button>
-              <button
-                type="button"
-                onClick={() => navigate(`${base}/checkin`)}
-                className="inline-flex h-10 items-center gap-2 rounded-full bg-[#1B1C28] px-4 text-xs font-semibold text-white border border-[#3B3C55] cursor-pointer"
-              >
-                <ClipboardCheck className="h-4 w-4 text-[#E4FF1A]" />
-                Booth Check-In
-              </button>
-              <a
-                href={buildTournamentSubdomainUrl(activeTournament.subdomain)}
-                target="_blank"
-                rel="noreferrer"
-                className="inline-flex h-10 items-center gap-2 rounded-full border border-[#3B3C55] px-4 text-xs font-medium text-[#B1E4E3] hover:text-white"
-              >
-                <ExternalLink className="h-3.5 w-3.5" />
-                Subdomain
-              </a>
             </div>
           </div>
         </div>
@@ -686,7 +667,9 @@ export const TournamentPublicPage: React.FC<TournamentPublicPageProps> = ({
                     .slice()
                     .sort((a, b) => new Date(a.starts_at).getTime() - new Date(b.starts_at).getTime())
                     .map((b) => {
-                      const courtName = courts.find((c) => c.id === b.court_id)?.name;
+                      const courtName = b.court_id
+                        ? courts.find((c) => c.id === b.court_id)?.name
+                        : 'All Courts';
                       return (
                         <div
                           key={b.id}
@@ -1111,7 +1094,9 @@ export const TournamentPublicPage: React.FC<TournamentPublicPageProps> = ({
                   .slice()
                   .sort((a, b) => new Date(a.starts_at).getTime() - new Date(b.starts_at).getTime())
                   .map((b) => {
-                    const courtName = courts.find((c) => c.id === b.court_id)?.name;
+                    const courtName = b.court_id
+                      ? courts.find((c) => c.id === b.court_id)?.name
+                      : 'All Courts';
                     return (
                       <div
                         key={b.id}

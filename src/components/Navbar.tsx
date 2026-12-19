@@ -25,7 +25,6 @@ export const Navbar: React.FC<NavbarProps> = ({ tournament, dark: _dark = false,
           { label: 'Schedule', href: `${base || '/'}`, section: 'schedule' },
           { label: 'Live Board', href: `${base}/board`, section: 'board' },
           { label: 'Standings', href: `${base || '/'}#standings`, section: 'standings' },
-          { label: 'Check-In', href: `${base}/checkin`, section: 'checkin' },
         ]
     : [
         { label: 'Tournaments', href: '/#tournaments', section: 'tournaments' },
