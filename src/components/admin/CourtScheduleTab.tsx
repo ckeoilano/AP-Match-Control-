@@ -4568,12 +4568,19 @@ export const CourtScheduleTab: React.FC = () => {
                 const { origin } = getRecommendedShareOrigin();
                 const url = `${origin}${tournamentBasePath(activeTournament.slug)}/schedule`;
                 const ok = await copyTextToClipboard(url);
+                const publishedVersion = scheduleVersions.find((sv) => sv.status === 'Published');
+                const draftWarning =
+                  publishedVersion &&
+                  activeScheduleVersion &&
+                  activeScheduleVersion.id !== publishedVersion.id
+                    ? ` (Shows Published v${publishedVersion.version_number} — click Publish to update players to v${activeScheduleVersion.version_number}.)`
+                    : '';
                 if (ok) {
                   setCopiedPlayerLink(true);
-                  setNotice(`Copied player schedule link: ${url}`);
+                  setNotice(`Copied player schedule link: ${url}${draftWarning}`);
                   window.setTimeout(() => setCopiedPlayerLink(false), 2500);
                 } else {
-                  setNotice(`Player schedule link: ${url}`);
+                  setNotice(`Player schedule link: ${url}${draftWarning}`);
                 }
               }}
               title="Copy shareable schedule-only link for players"

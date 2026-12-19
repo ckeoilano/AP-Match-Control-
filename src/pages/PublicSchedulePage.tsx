@@ -88,7 +88,11 @@ export const PublicSchedulePage: React.FC<PublicSchedulePageProps> = ({ slug }) 
       if (catFilter !== 'all' && m.event?.category_id !== catFilter) return false;
       if (divFilter !== 'all' && m.event?.division_id !== divFilter) return false;
       if (ageFilter !== 'all' && m.event?.age_bracket_id !== ageFilter) return false;
-      if (courtFilter !== 'all' && m.court_id !== courtFilter) return false;
+      if (courtFilter !== 'all') {
+        const si = m.schedule_item ?? scheduleItemByMatchId.get(m.id);
+        const resolvedCourtId = si?.court_id ?? m.court_id;
+        if (resolvedCourtId !== courtFilter) return false;
+      }
       if (statusFilter !== 'all') {
         if (statusFilter === 'Upcoming') {
           if (m.status !== 'Upcoming' && m.status !== 'Called' && m.status !== 'Delayed') {
@@ -120,6 +124,7 @@ export const PublicSchedulePage: React.FC<PublicSchedulePageProps> = ({ slug }) 
     });
   }, [
     matches,
+    scheduleItemByMatchId,
     eventFilter,
     catFilter,
     divFilter,
@@ -131,7 +136,7 @@ export const PublicSchedulePage: React.FC<PublicSchedulePageProps> = ({ slug }) 
 
   const getMatchStartIso = (m: HydratedMatch) => {
     const si = m.schedule_item ?? scheduleItemByMatchId.get(m.id);
-    return si?.estimated_start_at || si?.planned_start_at || null;
+    return si?.planned_start_at || si?.estimated_start_at || null;
   };
 
   const sortedListMatches = useMemo(() => {
@@ -497,8 +502,8 @@ export const PublicSchedulePage: React.FC<PublicSchedulePageProps> = ({ slug }) 
                   const sA = resolveMatchSide(m.participantA, poolMap, matchMap, true);
                   const sB = resolveMatchSide(m.participantB, poolMap, matchMap, true);
                   const si = m.schedule_item ?? scheduleItemByMatchId.get(m.id);
-                  const startIso = si?.estimated_start_at || si?.planned_start_at || null;
-                  const resolvedCourtId = m.court_id ?? si?.court_id ?? null;
+                  const startIso = si?.planned_start_at || si?.estimated_start_at || null;
+                  const resolvedCourtId = si?.court_id ?? m.court_id ?? null;
                   const courtName = resolvedCourtId
                     ? (courtMap.get(resolvedCourtId)?.name ?? 'TBD')
                     : 'TBD';

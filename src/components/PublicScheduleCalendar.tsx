@@ -177,20 +177,24 @@ export const PublicScheduleCalendar: React.FC<PublicScheduleCalendarProps> = ({
   const scheduleDates = useMemo(() => {
     const dateSet = new Set<string>();
     filteredScheduleItems.forEach((it) => {
-      const k = toLocalDateKey(it.estimated_start_at || it.planned_start_at);
+      const k = toLocalDateKey(it.planned_start_at || it.estimated_start_at);
       if (k) dateSet.add(k);
     });
     if (dateSet.size === 0) {
       scheduleItems.forEach((it) => {
-        const k = toLocalDateKey(it.estimated_start_at || it.planned_start_at);
+        const k = toLocalDateKey(it.planned_start_at || it.estimated_start_at);
         if (k) dateSet.add(k);
       });
     }
+    scheduleBlocks.forEach((b) => {
+      const k = toLocalDateKey(b.starts_at);
+      if (k) dateSet.add(k);
+    });
     if (dateSet.size === 0 && tournament.start_date) {
       dateSet.add(tournament.start_date);
     }
     return Array.from(dateSet).sort();
-  }, [filteredScheduleItems, scheduleItems, tournament.start_date]);
+  }, [filteredScheduleItems, scheduleItems, scheduleBlocks, tournament.start_date]);
 
   const activeDate =
     selectedDate && scheduleDates.includes(selectedDate)
@@ -200,7 +204,7 @@ export const PublicScheduleCalendar: React.FC<PublicScheduleCalendarProps> = ({
   const dayScheduleItems = useMemo(() => {
     return filteredScheduleItems.filter((it) => {
       if (scheduleDates.length <= 1) return true;
-      return toLocalDateKey(it.estimated_start_at || it.planned_start_at) === activeDate;
+      return toLocalDateKey(it.planned_start_at || it.estimated_start_at) === activeDate;
     });
   }, [filteredScheduleItems, scheduleDates.length, activeDate]);
 
@@ -217,8 +221,8 @@ export const PublicScheduleCalendar: React.FC<PublicScheduleCalendarProps> = ({
     for (const it of dayScheduleItems) {
       const m = matchMap.get(it.match_id);
       if (!m || m.stage === 'Round Robin') continue;
-      const startMs = new Date(it.estimated_start_at || it.planned_start_at).getTime();
-      const rawEnd = new Date(it.estimated_end_at || it.planned_end_at).getTime();
+      const startMs = new Date(it.planned_start_at || it.estimated_start_at).getTime();
+      const rawEnd = new Date(it.planned_end_at || it.estimated_end_at).getTime();
       const endMs =
         Number.isFinite(rawEnd) && rawEnd > startMs
           ? rawEnd
@@ -238,7 +242,7 @@ export const PublicScheduleCalendar: React.FC<PublicScheduleCalendarProps> = ({
     for (const it of filteredScheduleItems) {
       const m = matchMap.get(it.match_id);
       if (!m || m.stage === 'Round Robin') continue;
-      const key = toLocalDateKey(it.estimated_start_at || it.planned_start_at);
+      const key = toLocalDateKey(it.planned_start_at || it.estimated_start_at);
       if (!key) continue;
       const prev = map.get(key) ?? { hasSf: false, hasFinal: false };
       if (m.stage === 'Semifinal') prev.hasSf = true;
@@ -263,8 +267,8 @@ export const PublicScheduleCalendar: React.FC<PublicScheduleCalendarProps> = ({
   }, [activeCourts, courtFilter, hasActiveFilters, dayScheduleItems]);
 
   const getItemTimes = (it: ScheduleItem) => {
-    const startMs = new Date(it.estimated_start_at || it.planned_start_at).getTime();
-    const rawEnd = new Date(it.estimated_end_at || it.planned_end_at).getTime();
+    const startMs = new Date(it.planned_start_at || it.estimated_start_at).getTime();
+    const rawEnd = new Date(it.planned_end_at || it.estimated_end_at).getTime();
     const endMs =
       Number.isFinite(rawEnd) && rawEnd > startMs
         ? rawEnd

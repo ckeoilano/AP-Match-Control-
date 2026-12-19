@@ -536,8 +536,10 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       preferredVersionId !== undefined
         ? preferredVersionId
         : selectedScheduleVersionIdRef.current;
+    const publishedSv = svRows.find((sv) => sv.status === 'Published');
     const activeSv =
       (desiredVersionId ? svRows.find((sv) => sv.id === desiredVersionId) : undefined) ??
+      publishedSv ??
       svRows[0];
     if (desiredVersionId && !svRows.some((sv) => sv.id === desiredVersionId)) {
       selectedScheduleVersionIdRef.current = null;
@@ -2108,7 +2110,7 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       const matched = scheduleVersions.find((sv) => sv.id === selectedScheduleVersionId);
       if (matched) return matched;
     }
-    return scheduleVersions[0] ?? null;
+    return scheduleVersions.find((sv) => sv.status === 'Published') ?? scheduleVersions[0] ?? null;
   }, [scheduleVersions, selectedScheduleVersionId]);
 
   const matches = useMemo<HydratedMatch[]>(() => {
