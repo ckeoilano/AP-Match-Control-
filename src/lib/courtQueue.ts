@@ -15,6 +15,27 @@ const ACTIVE_STATUS_PRIORITY: Record<string, number> = {
   'Pending Signature': 3,
 };
 
+function getMatchActivityMs(match: HydratedMatch): number {
+  const iso =
+    match.actual_start_at ??
+    match.active_call?.called_at ??
+    match.updated_at ??
+    match.schedule_item?.estimated_start_at ??
+    match.schedule_item?.planned_start_at;
+  if (!iso) return 0;
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) ? ms : 0;
+}
+
+function getActiveRank(match: HydratedMatch): number {
+  const hasUmpire = Boolean(match.active_umpire);
+  if (match.status === 'In Progress') return hasUmpire ? 0 : 2;
+  if (match.status === 'Called') return hasUmpire ? 1 : 3;
+  if (match.status === 'Disputed') return 4;
+  if (match.status === 'Pending Signature') return 5;
+  return ACTIVE_STATUS_PRIORITY[match.status] ?? 99;
+}
+
 function getMatchChronoMs(match: HydratedMatch): number {
   const iso =
     match.schedule_item?.estimated_start_at ??
@@ -38,17 +59,15 @@ export function getCourtMatchQueue(
   const activeCandidates = courtMatches
     .filter((m) => {
       if (!(m.status in ACTIVE_STATUS_PRIORITY)) return false;
-      if (m.status === 'Pending Signature' && m.court_released_at) return false;
+      if (m.court_released_at) return false;
       return true;
     })
     .sort((a, b) => {
-      const pDiff =
-        (ACTIVE_STATUS_PRIORITY[a.status] ?? 99) -
-        (ACTIVE_STATUS_PRIORITY[b.status] ?? 99);
-      if (pDiff !== 0) return pDiff;
-      const tDiff = getMatchChronoMs(a) - getMatchChronoMs(b);
-      if (tDiff !== 0) return tDiff;
-      return a.match_number - b.match_number;
+      const rankDiff = getActiveRank(a) - getActiveRank(b);
+      if (rankDiff !== 0) return rankDiff;
+      const actDiff = getMatchActivityMs(b) - getMatchActivityMs(a);
+      if (actDiff !== 0) return actDiff;
+      return b.match_number - a.match_number;
     });
 
   const queuedMatches = courtMatches

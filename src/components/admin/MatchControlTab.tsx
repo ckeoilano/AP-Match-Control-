@@ -23,6 +23,7 @@ import { useAuth } from '../../contexts/AuthContext';
 import { useTournament } from '../../contexts/TournamentContext';
 import { copyTextToClipboard, getRecommendedShareOrigin } from '../../lib/clipboard';
 import { getCourtMatchQueue } from '../../lib/courtQueue';
+import { formatStageTag, persistPlayoffAdvancement } from '../../lib/playoffAdvancement';
 import { hasMatchProgress, resetTournamentMatchProgress } from '../../lib/resetMatchProgress';
 import { clearUnneededBestOf5ScheduleMatches } from '../../lib/seriesCleanup';
 import { supabase } from '../../lib/supabase';
@@ -163,8 +164,9 @@ export const MatchControlTab: React.FC = () => {
 
       const categoryName = match.event?.category?.name ?? '';
       const divisionName = match.event?.division?.name ?? '';
+      const stageTag = formatStageTag(match.stage);
       const eventLabel =
-        [categoryName, divisionName].filter(Boolean).join(' · ') ||
+        [categoryName, divisionName, stageTag].filter(Boolean).join(' · ') ||
         match.event?.label ||
         'Tournament Match';
 
@@ -176,7 +178,7 @@ export const MatchControlTab: React.FC = () => {
         courtName,
         courtNumberLabel,
         categoryName: categoryName || eventLabel,
-        divisionName: divisionName || match.stage,
+        divisionName: [divisionName, stageTag].filter(Boolean).join(' · ') || match.stage,
         eventLabel,
         eventColor: match.event?.calendar_color || '#E4FF1A',
         sideANames: sA.names,
@@ -195,11 +197,18 @@ export const MatchControlTab: React.FC = () => {
         callNumber: nextCallNum,
       });
 
+      publishLiveScorePatch({
+        matchId: match.id,
+        matchStatus: 'Called',
+        courtId,
+        courtReleasedAt: null,
+      });
+
       const matchRes = await syncWithBackup({
         kind: 'match_patch',
         tournamentId: activeTournament.id,
         matchId: match.id,
-        patch: { status: 'Called', court_id: courtId },
+        patch: { status: 'Called', court_id: courtId, court_released_at: null },
       });
 
       await logActivity({
@@ -383,6 +392,15 @@ export const MatchControlTab: React.FC = () => {
       if (updates.status === 'In Progress' && !targetMatch?.actual_start_at) {
         patch.actual_start_at = nowIso;
       }
+      if (['Upcoming', 'Delayed', 'Called', 'In Progress'].includes(updates.status)) {
+        if (targetMatch?.court_released_at) patch.court_released_at = null;
+        if (
+          targetMatch?.status &&
+          ['Completed', 'Cancelled', 'Forfeited'].includes(targetMatch.status)
+        ) {
+          patch.actual_end_at = null;
+        }
+      }
       if (isFinalStatus) {
         if (!targetMatch?.actual_end_at) patch.actual_end_at = nowIso;
         if (!targetMatch?.court_released_at) patch.court_released_at = nowIso;
@@ -424,7 +442,9 @@ export const MatchControlTab: React.FC = () => {
       matchStatus: updates.status ?? targetMatch?.status,
       courtId:
         updates.court_id !== undefined
-          ? updates.court_id || undefined
+          ? updates.court_id
+            ? updates.court_id
+            : null
           : targetMatch?.court_id ?? undefined,
       actualStartAt: patch.actual_start_at ?? undefined,
       ...(patch.actual_end_at !== undefined ? { actualEndAt: patch.actual_end_at } : {}),
@@ -518,7 +538,30 @@ export const MatchControlTab: React.FC = () => {
       updates.status &&
       ['Completed', 'Pending Signature', 'Forfeited'].includes(updates.status)
     ) {
-      await clearUnneededBestOf5ScheduleMatches(targetMatch.event_id);
+      const finalWinnerId =
+        patch.winner_entry_id !== undefined
+          ? patch.winner_entry_id
+          : (targetMatch.winner_entry_id ?? null);
+      const aId = targetMatch.participantA?.entry_id ?? null;
+      const bId = targetMatch.participantB?.entry_id ?? null;
+      const finalLoserId =
+        finalWinnerId && aId && finalWinnerId === aId
+          ? bId
+          : finalWinnerId && bId && finalWinnerId === bId
+            ? aId
+            : null;
+      await Promise.all([
+        persistPlayoffAdvancement({
+          tournamentId: activeTournament.id,
+          matchId: targetMatch.id,
+          eventId: targetMatch.event_id,
+          matchStage: targetMatch.stage,
+          winnerEntryId: finalWinnerId,
+          loserEntryId: finalLoserId,
+          allMatches: matches,
+        }),
+        clearUnneededBestOf5ScheduleMatches(targetMatch.event_id),
+      ]);
     }
 
     await logActivity({
@@ -965,7 +1008,7 @@ export const MatchControlTab: React.FC = () => {
 
       const upsertSide = async (side: 'A' | 'B', entryId: string | null) => {
         const existing = side === 'A' ? targetMatch.participantA : targetMatch.participantB;
-        if (existing?.id) {
+        if (existing?.id && !existing.id.startsWith('auto-')) {
           // Preserve source_type/source_pool_id/source_rank/source_match_id so clearing back to Auto works anytime
           const { error } = await supabase
             .from('match_participants')
@@ -974,10 +1017,14 @@ export const MatchControlTab: React.FC = () => {
           if (error) throw new Error(error.message);
         } else {
           const { error } = await supabase.from('match_participants').insert({
+            tournament_id: activeTournament.id,
             match_id: targetMatch.id,
             side,
             entry_id: entryId,
-            source_type: 'Direct Entry',
+            source_type: existing?.source_type ?? 'Direct Entry',
+            ...(existing?.source_pool_id ? { source_pool_id: existing.source_pool_id } : {}),
+            ...(existing?.source_rank != null ? { source_rank: existing.source_rank } : {}),
+            ...(existing?.source_match_id ? { source_match_id: existing.source_match_id } : {}),
           });
           if (error) throw new Error(error.message);
         }
@@ -1175,8 +1222,11 @@ export const MatchControlTab: React.FC = () => {
                 const latestGame = m && m.games.length > 0 ? m.games[m.games.length - 1] : null;
                 const isLive = m?.status === 'In Progress';
                 const isCalled = m?.status === 'Called';
+                const stageTag = m ? formatStageTag(m.stage) : null;
                 const catDiv = m
-                  ? [m.event?.category?.name, m.event?.division?.name].filter(Boolean).join(' · ') ||
+                  ? [m.event?.category?.name, m.event?.division?.name, stageTag]
+                      .filter(Boolean)
+                      .join(' · ') ||
                     m.event?.label ||
                     'Match'
                   : '';
@@ -1358,6 +1408,7 @@ export const MatchControlTab: React.FC = () => {
                                     #{nextM.match_number}
                                   </span>{' '}
                                   {nextM.event?.division?.name || nextM.event?.label}
+                                  {formatStageTag(nextM.stage) ? ` · ${formatStageTag(nextM.stage)}` : ''}
                                 </span>
                               ) : (
                                 <span className="truncate">
@@ -2235,6 +2286,76 @@ export const MatchControlTab: React.FC = () => {
                           </optgroup>
                         )}
                       </select>
+                      {(() => {
+                        if (
+                          !part ||
+                          (part.source_type !== 'Winner of Match' &&
+                            part.source_type !== 'Loser of Match') ||
+                          !part.source_match_id ||
+                          value
+                        ) {
+                          return null;
+                        }
+                        const src = matchMap.get(part.source_match_id);
+                        if (!src) return null;
+                        const srcScore =
+                          src.games.length > 0
+                            ? src.games.map((g) => `${g.score_a}–${g.score_b}`).join(', ')
+                            : 'no score';
+                        const srcAId = src.participantA?.entry_id ?? null;
+                        const srcBId = src.participantB?.entry_id ?? null;
+                        let gA = 0;
+                        let gB = 0;
+                        let pA = 0;
+                        let pB = 0;
+                        for (const g of src.games) {
+                          pA += g.score_a;
+                          pB += g.score_b;
+                          if (g.score_a > g.score_b) gA += 1;
+                          else if (g.score_b > g.score_a) gB += 1;
+                        }
+                        const leadWinnerId =
+                          src.winner_entry_id ??
+                          (srcAId && srcBId
+                            ? gA > gB
+                              ? srcAId
+                              : gB > gA
+                                ? srcBId
+                                : pA > pB
+                                  ? srcAId
+                                  : pB > pA
+                                    ? srcBId
+                                    : null
+                            : null);
+                        const leadLoserId =
+                          leadWinnerId && srcAId && leadWinnerId === srcAId
+                            ? srcBId
+                            : leadWinnerId && srcBId && leadWinnerId === srcBId
+                              ? srcAId
+                              : null;
+                        const suggestedId =
+                          part.source_type === 'Winner of Match' ? leadWinnerId : leadLoserId;
+                        const suggestedEntry = suggestedId
+                          ? entries.find((ent) => ent.id === suggestedId)
+                          : undefined;
+                        return (
+                          <div className="flex flex-wrap items-center justify-between gap-2 rounded-[8px] border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-[10.5px] text-amber-900">
+                            <span>
+                              #{src.match_number} is <strong>{src.status}</strong> ({srcScore})
+                              {!srcAId || !srcBId ? ' · missing player(s)' : ''}
+                            </span>
+                            {suggestedEntry && (
+                              <button
+                                type="button"
+                                onClick={() => setValue(suggestedEntry.id)}
+                                className="rounded-full bg-[#127475] px-2.5 py-0.5 text-[10px] font-semibold text-white hover:bg-[#0f5e5f] cursor-pointer"
+                              >
+                                Use {formatEntryOptionLabel(suggestedEntry)}
+                              </button>
+                            )}
+                          </div>
+                        );
+                      })()}
                       {value === CUSTOM_ENTRY_VALUE && (
                         <input
                           type="text"

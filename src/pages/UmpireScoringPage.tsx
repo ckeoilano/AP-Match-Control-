@@ -18,9 +18,10 @@ import {
   X,
 } from 'lucide-react';
 import { Navbar } from '../components/Navbar';
-import { EntryPlayers, MatchupCard } from '../components/MatchupDisplay';
+import { EntryPlayers, MatchupCard, resolveMatchSide } from '../components/MatchupDisplay';
 import { useTournament } from '../contexts/TournamentContext';
 import { getCourtMatchQueue } from '../lib/courtQueue';
+import { formatStageTag, persistPlayoffAdvancement } from '../lib/playoffAdvancement';
 import { navigate, tournamentBasePath } from '../lib/routing';
 import {
   hasPendingGameOutboxItem,
@@ -274,13 +275,7 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
   const activeMatch = useMemo(() => {
     if (activeMatchId) return matches.find((m) => m.id === activeMatchId) ?? null;
     if (!selectedCourtId) return null;
-    return (
-      matches.find(
-        (m) =>
-          (m.court_id === selectedCourtId || m.schedule_item?.court_id === selectedCourtId) &&
-          ['In Progress', 'Called', 'Pending Signature'].includes(m.status)
-      ) ?? null
-    );
+    return getCourtMatchQueue(selectedCourtId, matches).activeMatch;
   }, [matches, activeMatchId, selectedCourtId]);
 
   // Keep selectedCourtId aligned if Match Control moves the active match to another court
@@ -500,12 +495,18 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
     (!currentGame || (currentGame.score_a === 0 && currentGame.score_b === 0));
 
   const getSideLabel = (side: 'A' | 'B'): string => {
-    const entry = side === 'A' ? activeMatch?.participantA?.entry : activeMatch?.participantB?.entry;
+    const part = side === 'A' ? activeMatch?.participantA : activeMatch?.participantB;
+    const entry = part?.entry;
     if (entry?.team_name?.trim()) return entry.team_name.trim();
     const names = (entry?.players ?? [])
       .map((p) => p.display_name || `${p.first_name} ${p.last_name}`.trim())
       .filter(Boolean);
-    return names.length > 0 ? names.join(' / ') : `Side ${side}`;
+    if (names.length > 0) return names.join(' / ');
+    if (part) {
+      const resolved = resolveMatchSide(part, poolLookup, matchLookup);
+      if (resolved.names.length > 0) return resolved.names.join(' / ');
+    }
+    return `Side ${side}`;
   };
 
   const handleSelectFirstServe = (side: 'A' | 'B') => {
@@ -979,6 +980,7 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
       matchStatus: 'In Progress',
       ...(effectiveCourtId ? { courtId: effectiveCourtId } : {}),
       actualStartAt: startIso,
+      courtReleasedAt: null,
     });
 
     if (activeUmpire && (!activeMatch.active_umpire || activeMatch.active_umpire.id !== activeUmpire.id)) {
@@ -1010,6 +1012,7 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
         status: 'In Progress',
         ...(effectiveCourtId ? { court_id: effectiveCourtId } : {}),
         actual_start_at: startIso,
+        court_released_at: null,
       },
     });
 
@@ -1590,6 +1593,23 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
       let seriesWinsA = 0;
       let seriesWinsB = 0;
       if (matchUpdateRes.ok) {
+        const aId = activeMatch.participantA?.entry_id ?? null;
+        const bId = activeMatch.participantB?.entry_id ?? null;
+        const loserEntryId =
+          winnerEntryId && aId && winnerEntryId === aId
+            ? bId
+            : winnerEntryId && bId && winnerEntryId === bId
+              ? aId
+              : null;
+        await persistPlayoffAdvancement({
+          tournamentId: activeMatch.tournament_id,
+          matchId: activeMatch.id,
+          eventId: activeMatch.event_id,
+          matchStage: activeMatch.stage,
+          winnerEntryId: winnerEntryId ?? null,
+          loserEntryId,
+          allMatches: matches,
+        });
         try {
           const cleanup = await clearUnneededBestOf5ScheduleMatches(activeMatch.event_id);
           clearedMatchNumbers = cleanup.clearedMatchNumbers;
@@ -1766,6 +1786,26 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
           : {}),
       },
     });
+
+    if (shouldAutoComplete) {
+      const aId = activeMatch.participantA?.entry_id ?? null;
+      const bId = activeMatch.participantB?.entry_id ?? null;
+      const loserEntryId =
+        autoWinnerId && aId && autoWinnerId === aId
+          ? bId
+          : autoWinnerId && bId && autoWinnerId === bId
+            ? aId
+            : null;
+      await persistPlayoffAdvancement({
+        tournamentId: activeTournament.id,
+        matchId: activeMatch.id,
+        eventId: activeMatch.event_id,
+        matchStage: activeMatch.stage,
+        winnerEntryId: autoWinnerId ?? null,
+        loserEntryId,
+        allMatches: matches,
+      });
+    }
 
     if (activeUmpire) {
       publishMatchUmpirePatch({
@@ -2209,6 +2249,7 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
                           <div className="mt-2.5 space-y-1.5 text-sm">
                             <div className="label-caps text-[#E4FF1A]">
                               Match #{nextMatch.match_number} · {nextMatch.event?.label}
+                              {formatStageTag(nextMatch.stage) ? ` · ${formatStageTag(nextMatch.stage)}` : ''}
                             </div>
                             {(() => {
                               const seriesEval = seriesByEventId.get(nextMatch.event_id);
@@ -2268,6 +2309,7 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
                 <div className="label-caps text-[#E4FF1A]">
                   {courts.find((c) => c.id === selectedCourtId)?.name ?? 'Court'} · Match #
                   {activeMatch.match_number} · {activeMatch.event?.label}
+                  {formatStageTag(activeMatch.stage) ? ` · ${formatStageTag(activeMatch.stage)}` : ''}
                 </div>
                 <div className="text-xs text-[#A9ABC2] mt-1">
                   {scoringType} to {targetScore} (Win by {winBy}) · Best of {bestOf} · Status:{' '}
@@ -2681,6 +2723,14 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
                 const deltaB = isSideA ? 0 : -1;
                 const playersSwapped = isSideA ? playerSwappedA : playerSwappedB;
                 const rawPlayers = entry?.players ?? [];
+                const fallbackNames =
+                  rawPlayers.length === 0
+                    ? resolveMatchSide(
+                        isSideA ? activeMatch.participantA : activeMatch.participantB,
+                        poolLookup,
+                        matchLookup
+                      ).names
+                    : [];
                 const orderedNames =
                   rawPlayers.length >= 2
                     ? playersSwapped
@@ -2692,9 +2742,9 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
                           rawPlayers[0].display_name || `${rawPlayers[0].first_name} ${rawPlayers[0].last_name}`.trim(),
                           rawPlayers[1].display_name || `${rawPlayers[1].first_name} ${rawPlayers[1].last_name}`.trim(),
                         ]
-                    : rawPlayers.map(
-                        (p) => p.display_name || `${p.first_name} ${p.last_name}`.trim()
-                      );
+                    : rawPlayers.length === 1
+                      ? [rawPlayers[0].display_name || `${rawPlayers[0].first_name} ${rawPlayers[0].last_name}`.trim()]
+                      : fallbackNames;
                 // Even score serves from Right (Deuce) court, odd score from Left (Ad) court
                 const activeServerBox: 'right' | 'left' = scoreValue % 2 === 0 ? 'right' : 'left';
 
@@ -2873,19 +2923,27 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
                   <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#A9ABC2]">
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="font-mono-num text-white">Match #{match.match_number}</span>
-                      <EntryPlayers
-                        entry={match.participantA?.entry}
-                        fallback="Side A"
-                        layout="inline"
-                        tone="dark"
-                      />
-                      <span className="text-[#565A70]">•</span>
-                      <EntryPlayers
-                        entry={match.participantB?.entry}
-                        fallback="Side B"
-                        layout="inline"
-                        tone="dark"
-                      />
+                      {(() => {
+                        const dA = resolveMatchSide(match.participantA, poolLookup, matchLookup);
+                        const dB = resolveMatchSide(match.participantB, poolLookup, matchLookup);
+                        return (
+                          <>
+                            <EntryPlayers
+                              names={dA.names}
+                              isPlaceholder={dA.isPlaceholder}
+                              layout="inline"
+                              tone="dark"
+                            />
+                            <span className="text-[#565A70]">•</span>
+                            <EntryPlayers
+                              names={dB.names}
+                              isPlaceholder={dB.isPlaceholder}
+                              layout="inline"
+                              tone="dark"
+                            />
+                          </>
+                        );
+                      })()}
                     </div>
                     <span className="font-semibold text-amber-300">{challenge.status}</span>
                   </div>
@@ -2948,6 +3006,7 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
                 {[
                   liveNextMatch.event?.category?.name,
                   liveNextMatch.event?.division?.name,
+                  formatStageTag(liveNextMatch.stage),
                 ]
                   .filter(Boolean)
                   .join(' · ') || liveNextMatch.event?.label}

@@ -140,6 +140,9 @@ export const LiveBoardPage: React.FC<LiveBoardPageProps> = ({ slug }) => {
   );
 
   useEffect(() => {
+    initialCallsSeededRef.current = false;
+    seenCallKeysRef.current.clear();
+    setCallQueue([]);
     loadTournamentBySlug(slug);
   }, [slug, loadTournamentBySlug]);
 
@@ -797,12 +800,12 @@ export const LiveBoardPage: React.FC<LiveBoardPageProps> = ({ slug }) => {
                           >
                             {categoryDivisionLabel}
                           </span>
-                          {liveMatch.games.length > 1 && !cardScale.isTightCard && (
+                          {sortedGames.length > 1 && !cardScale.isTightCard && (
                             <span
                               style={{ fontSize: Math.max(9, cardScale.catFont - 2) }}
                               className="font-mono-num leading-none text-[#E4FF1A] border-l border-[#2A2D42] pl-2 shrink-0"
                             >
-                              {liveMatch.games
+                              {sortedGames
                                 .map((g) => `G${g.game_number} ${g.score_a}-${g.score_b}`)
                                 .join(' · ')}
                             </span>

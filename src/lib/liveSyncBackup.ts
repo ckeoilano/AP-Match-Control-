@@ -328,10 +328,23 @@ export async function executeLiveSyncOutboxItem(
 
     switch (item.kind) {
       case 'match_patch': {
-        const { error } = await supabase
+        let { error } = await supabase
           .from('matches')
           .update(item.patch)
           .eq('id', item.matchId);
+        if (
+          error &&
+          (error.code === '42703' || error.code === 'PGRST204') &&
+          'court_released_at' in item.patch
+        ) {
+          const { court_released_at: _omit, ...fallbackPatch } = item.patch;
+          if (Object.keys(fallbackPatch).length === 0) return null;
+          const retryRes = await supabase
+            .from('matches')
+            .update(fallbackPatch)
+            .eq('id', item.matchId);
+          error = retryRes.error;
+        }
         return error ? error.message : null;
       }
 
