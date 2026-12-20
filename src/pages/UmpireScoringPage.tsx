@@ -946,7 +946,19 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
     if (effectiveCourtId && effectiveCourtId !== selectedCourtId) {
       setSelectedCourtId(effectiveCourtId);
     }
-    const startIso = activeMatch.actual_start_at ?? new Date().toISOString();
+    const prevStartMs = activeMatch.actual_start_at
+      ? Date.parse(activeMatch.actual_start_at)
+      : 0;
+    const prevReleasedMs = activeMatch.court_released_at
+      ? Date.parse(activeMatch.court_released_at)
+      : 0;
+    const shouldResetStartIso =
+      !activeMatch.actual_start_at ||
+      (prevReleasedMs > 0 && prevStartMs <= prevReleasedMs) ||
+      Boolean(activeMatch.actual_end_at);
+    const startIso = shouldResetStartIso
+      ? new Date().toISOString()
+      : activeMatch.actual_start_at!;
     const targetGameNum = currentGame?.game_number ?? activeGameNumber ?? 1;
     const overrideExistingZeroGame =
       Boolean(currentGame) &&
@@ -981,6 +993,8 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
       ...(effectiveCourtId ? { courtId: effectiveCourtId } : {}),
       actualStartAt: startIso,
       courtReleasedAt: null,
+      actualEndAt: null,
+      winnerEntryId: null,
     });
 
     if (activeUmpire && (!activeMatch.active_umpire || activeMatch.active_umpire.id !== activeUmpire.id)) {
@@ -1013,6 +1027,8 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
         ...(effectiveCourtId ? { court_id: effectiveCourtId } : {}),
         actual_start_at: startIso,
         court_released_at: null,
+        actual_end_at: null,
+        winner_entry_id: null,
       },
     });
 

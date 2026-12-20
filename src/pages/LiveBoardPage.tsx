@@ -1,7 +1,8 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowLeft, Radio, X } from 'lucide-react';
+import { ArrowLeft, Radio, RefreshCw, X } from 'lucide-react';
 import { useTournament, type LiveCallAlertPayload } from '../contexts/TournamentContext';
 import { getCourtMatchQueue } from '../lib/courtQueue';
+import { formatStageTag } from '../lib/playoffAdvancement';
 import { navigate, tournamentBasePath } from '../lib/routing';
 import { resolveMatchSide } from '../components/MatchupDisplay';
 
@@ -108,11 +109,23 @@ export const LiveBoardPage: React.FC<LiveBoardPageProps> = ({ slug }) => {
     pausedMatchTimers,
     resetSequence,
     loadTournamentBySlug,
+    refreshActiveTournament,
   } = useTournament();
 
   const [callQueue, setCallQueue] = useState<LiveCallAlertPayload[]>([]);
+  const [manualRefreshing, setManualRefreshing] = useState(false);
   const seenCallKeysRef = useRef<Set<string>>(new Set());
   const initialCallsSeededRef = useRef<boolean>(false);
+
+  const handleManualRefresh = async () => {
+    if (manualRefreshing) return;
+    setManualRefreshing(true);
+    try {
+      await refreshActiveTournament();
+    } finally {
+      window.setTimeout(() => setManualRefreshing(false), 350);
+    }
+  };
 
   const [viewport, setViewport] = useState<{ width: number; height: number }>(() => ({
     width: typeof window !== 'undefined' ? window.innerWidth : 1920,
@@ -205,8 +218,9 @@ export const LiveBoardPage: React.FC<LiveBoardPageProps> = ({ slug }) => {
       const sB = resolveMatchSide(m.participantB, poolMap, matchMap);
       const categoryName = m.event?.category?.name ?? '';
       const divisionName = m.event?.division?.name ?? '';
+      const stageTag = formatStageTag(m.stage);
       const eventLabel =
-        [categoryName, divisionName].filter(Boolean).join(' · ') ||
+        [categoryName, divisionName, stageTag].filter(Boolean).join(' · ') ||
         m.event?.label ||
         'Tournament Match';
 
@@ -218,7 +232,7 @@ export const LiveBoardPage: React.FC<LiveBoardPageProps> = ({ slug }) => {
         courtName,
         courtNumberLabel,
         categoryName: categoryName || eventLabel,
-        divisionName: divisionName || m.stage,
+        divisionName: [divisionName, stageTag].filter(Boolean).join(' · ') || m.stage,
         eventLabel,
         eventColor: m.event?.calendar_color || '#E4FF1A',
         sideANames: sA.names,
@@ -278,15 +292,19 @@ export const LiveBoardPage: React.FC<LiveBoardPageProps> = ({ slug }) => {
       const ms = Date.parse(iso);
       return Number.isFinite(ms) ? ms : Number.MAX_SAFE_INTEGER;
     };
-    return matches
+    const nextIdsOnCourts = new Set(
+      courtBoards.map((b) => b.nextMatch?.id).filter((id): id is string => Boolean(id))
+    );
+    const allUpcoming = matches
       .filter((m) => m.status === 'Upcoming' || m.status === 'Delayed')
       .sort((a, b) => {
         const tDiff = chronoMs(a) - chronoMs(b);
         if (tDiff !== 0) return tDiff;
         return a.match_number - b.match_number;
-      })
-      .slice(0, maxOnDeckItems);
-  }, [matches, maxOnDeckItems]);
+      });
+    const beyondCourtNext = allUpcoming.filter((m) => !nextIdsOnCourts.has(m.id));
+    return (beyondCourtNext.length > 0 ? beyondCourtNext : allUpcoming).slice(0, maxOnDeckItems);
+  }, [matches, courtBoards, maxOnDeckItems]);
 
   const showFooter = upcomingQueue.length > 0 && viewport.height >= 340;
   const headerH = clampPx(viewport.height * 0.075, 44, 72);
@@ -374,7 +392,16 @@ export const LiveBoardPage: React.FC<LiveBoardPageProps> = ({ slug }) => {
           </div>
         </div>
 
-        <div className="flex items-center gap-2.5 sm:gap-5 shrink-0">
+        <div className="flex items-center gap-2 sm:gap-4 shrink-0">
+          <button
+            type="button"
+            onClick={handleManualRefresh}
+            aria-label="Refresh live board"
+            title="Refresh live board"
+            className="inline-flex h-8 w-8 sm:h-9 sm:w-9 shrink-0 items-center justify-center rounded-full border border-[#B1E4E3]/35 bg-[#0F5F60]/60 text-[#E4FFE6] hover:text-white hover:border-[#E4FF1A]/60 transition-colors cursor-pointer"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 sm:h-4 sm:w-4 ${manualRefreshing ? 'animate-spin' : ''}`} />
+          </button>
           <div className="inline-flex items-center gap-1.5 text-[10px] sm:text-xs md:text-sm font-semibold uppercase tracking-[0.14em] text-[#B1E4E3]">
             <Radio className={`h-3.5 w-3.5 sm:h-4 sm:w-4 ${realtimeConnected ? 'text-[#E4FF1A]' : 'text-amber-400'}`} />
             <span className="hidden sm:inline">{realtimeConnected ? 'Live Sync' : 'Backup Sync'}</span>
@@ -565,26 +592,23 @@ export const LiveBoardPage: React.FC<LiveBoardPageProps> = ({ slug }) => {
               const nextSideB = nextMatch
                 ? resolveMatchSide(nextMatch.participantB, poolMap, matchMap)
                 : null;
-              const stageTag =
-                liveMatch && liveMatch.stage !== 'Round Robin'
-                  ? liveMatch.stage === 'Gold'
-                    ? 'Gold Final'
-                    : liveMatch.stage
-                  : null;
+              const stageTag = liveMatch ? formatStageTag(liveMatch.stage) : null;
               const categoryDivisionLabel = liveMatch
-                ? [liveMatch.event?.category?.name, liveMatch.event?.division?.name, stageTag]
+                ? `#${liveMatch.match_number} · ` +
+                  ([liveMatch.event?.category?.name, liveMatch.event?.division?.name, stageTag]
                     .filter(Boolean)
                     .join(' · ') ||
-                  liveMatch.event?.label ||
-                  liveMatch.stage
+                    liveMatch.event?.label ||
+                    liveMatch.stage)
                 : '';
+              const nextStageTag = nextMatch ? formatStageTag(nextMatch.stage) : null;
 
               return (
                 <div
                   key={court.id}
                   style={{ borderRadius: cardScale.radius }}
                   className={`h-full w-full min-h-0 min-w-0 bg-[#090B12] overflow-hidden flex flex-col justify-between shadow-[0_22px_50px_-16px_rgba(0,0,0,0.88),inset_0_1px_0_rgba(255,255,255,0.08)] transition-all ${
-                    isCourtPaused
+                    isCourtPaused || liveMatch?.status === 'Disputed'
                       ? 'border-2 border-amber-400'
                       : isCourtCalled
                         ? 'border-2 border-[#E4FF1A] animate-court-pulse'
@@ -849,7 +873,8 @@ export const LiveBoardPage: React.FC<LiveBoardPageProps> = ({ slug }) => {
                     {nextMatch && nextSideA && nextSideB ? (
                       <div className="min-w-0 w-full flex items-center justify-center truncate">
                         <span className="font-sport tracking-[0.08em] text-[#E4FF1A] border-r border-[#2E3248] pr-2 mr-2 shrink-0 leading-none">
-                          NEXT
+                          NEXT #{nextMatch.match_number}
+                          {nextStageTag ? ` · ${nextStageTag.toUpperCase()}` : ''}
                         </span>
                         <span className="font-semibold text-white truncate leading-none">
                           {nextSideA.names
@@ -909,7 +934,8 @@ export const LiveBoardPage: React.FC<LiveBoardPageProps> = ({ slug }) => {
                     </span>
                   </div>
                   <span className="font-sport text-xs sm:text-sm tracking-[0.05em] text-[#E4FF1A] border-l border-[#2A2D42] pl-2 shrink-0 leading-none whitespace-nowrap">
-                    {m.court?.name ?? 'QUEUE'}
+                    #{m.match_number} · {m.court?.name ?? 'QUEUE'}
+                    {formatStageTag(m.stage) ? ` · ${formatStageTag(m.stage)}` : ''}
                   </span>
                 </div>
               );

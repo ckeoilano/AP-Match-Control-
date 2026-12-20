@@ -15,16 +15,33 @@ const ACTIVE_STATUS_PRIORITY: Record<string, number> = {
   'Pending Signature': 3,
 };
 
-function getMatchActivityMs(match: HydratedMatch): number {
-  const iso =
-    match.actual_start_at ??
-    match.active_call?.called_at ??
-    match.updated_at ??
-    match.schedule_item?.estimated_start_at ??
-    match.schedule_item?.planned_start_at;
+function parseIsoMs(iso?: string | null): number {
   if (!iso) return 0;
   const ms = Date.parse(iso);
   return Number.isFinite(ms) ? ms : 0;
+}
+
+function getMatchActivityMs(match: HydratedMatch): number {
+  const startMs = parseIsoMs(match.actual_start_at);
+  const callMs = parseIsoMs(match.active_call?.called_at);
+  const liveActivityMs = Math.max(startMs, callMs);
+  if (liveActivityMs > 0) return liveActivityMs;
+  const updatedMs = parseIsoMs(match.updated_at);
+  if (updatedMs > 0) return updatedMs;
+  return parseIsoMs(
+    match.schedule_item?.estimated_start_at ?? match.schedule_item?.planned_start_at
+  );
+}
+
+function isStaleReleasedMatch(match: HydratedMatch): boolean {
+  if (!match.court_released_at) return false;
+  if (match.status === 'Pending Signature') return true;
+  if (match.active_umpire) return false;
+  const releasedMs = parseIsoMs(match.court_released_at);
+  const callMs = parseIsoMs(match.active_call?.called_at);
+  const startMs = parseIsoMs(match.actual_start_at);
+  if (callMs > releasedMs || startMs > releasedMs) return false;
+  return true;
 }
 
 function getActiveRank(match: HydratedMatch): number {
@@ -59,7 +76,7 @@ export function getCourtMatchQueue(
   const activeCandidates = courtMatches
     .filter((m) => {
       if (!(m.status in ACTIVE_STATUS_PRIORITY)) return false;
-      if (m.court_released_at) return false;
+      if (isStaleReleasedMatch(m)) return false;
       return true;
     })
     .sort((a, b) => {

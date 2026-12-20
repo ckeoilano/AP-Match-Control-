@@ -202,13 +202,21 @@ export const MatchControlTab: React.FC = () => {
         matchStatus: 'Called',
         courtId,
         courtReleasedAt: null,
+        actualEndAt: null,
+        winnerEntryId: null,
       });
 
       const matchRes = await syncWithBackup({
         kind: 'match_patch',
         tournamentId: activeTournament.id,
         matchId: match.id,
-        patch: { status: 'Called', court_id: courtId, court_released_at: null },
+        patch: {
+          status: 'Called',
+          court_id: courtId,
+          court_released_at: null,
+          actual_end_at: null,
+          winner_entry_id: null,
+        },
       });
 
       await logActivity({
@@ -389,17 +397,19 @@ export const MatchControlTab: React.FC = () => {
     }
     if (updates.status !== undefined) {
       patch.status = updates.status;
-      if (updates.status === 'In Progress' && !targetMatch?.actual_start_at) {
-        patch.actual_start_at = nowIso;
+      if (updates.status === 'In Progress') {
+        const startMs = targetMatch?.actual_start_at ? Date.parse(targetMatch.actual_start_at) : 0;
+        const releasedMs = targetMatch?.court_released_at
+          ? Date.parse(targetMatch.court_released_at)
+          : 0;
+        if (!targetMatch?.actual_start_at || (releasedMs > 0 && startMs <= releasedMs)) {
+          patch.actual_start_at = nowIso;
+        }
       }
       if (['Upcoming', 'Delayed', 'Called', 'In Progress'].includes(updates.status)) {
         if (targetMatch?.court_released_at) patch.court_released_at = null;
-        if (
-          targetMatch?.status &&
-          ['Completed', 'Cancelled', 'Forfeited'].includes(targetMatch.status)
-        ) {
-          patch.actual_end_at = null;
-        }
+        if (targetMatch?.actual_end_at) patch.actual_end_at = null;
+        if (targetMatch?.winner_entry_id) patch.winner_entry_id = null;
       }
       if (isFinalStatus) {
         if (!targetMatch?.actual_end_at) patch.actual_end_at = nowIso;

@@ -1150,7 +1150,7 @@ export const CourtScheduleTab: React.FC = () => {
         }
       }
 
-      if (updates.court_id && updates.court_id !== existing.court_id) {
+      if (updates.court_id) {
         dbUpdates.push(
           supabase
             .from('matches')

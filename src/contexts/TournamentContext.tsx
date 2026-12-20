@@ -2203,7 +2203,7 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       if (offlineQueueCount > 0) {
         void flushOfflineQueue();
       }
-      if (Date.now() - lastLiveFetchAtRef.current > 12_000) {
+      if (Date.now() - lastLiveFetchAtRef.current > 6_000) {
         void fetchLiveTournamentDelta(activeTournamentId);
       }
     };
@@ -2221,12 +2221,12 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
 
     let pollId: number | null = null;
     if (isSupabaseConfigured) {
-      const intervalMs = realtimeConnected ? 15_000 : 5_000;
+      const intervalMs = realtimeConnected ? 8_000 : 5_000;
       pollId = window.setInterval(() => {
         if (document.visibilityState !== 'visible') return;
         const now = Date.now();
         if (realtimeConnected) {
-          if (now - lastLiveFetchAtRef.current > 12_000) {
+          if (now - lastLiveFetchAtRef.current > 6_000) {
             void fetchLiveTournamentDelta(activeTournamentId);
           }
         } else {
