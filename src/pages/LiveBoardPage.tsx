@@ -23,7 +23,8 @@ function formatInitialLastName(rawName: string, isPlaceholder = false): string {
     trimmed === 'TBD' ||
     trimmed === 'BYE' ||
     trimmed.includes('#') ||
-    /^(Winner|Loser|Pool|Seed)\b/i.test(trimmed)
+    /^(Winner|Loser|Pool|Seed)\b/i.test(trimmed) ||
+    /\b(team|club|squad|duo|pair|pickleball|court)\b/i.test(trimmed)
   ) {
     return trimmed;
   }
@@ -104,13 +105,14 @@ export const LiveBoardPage: React.FC<LiveBoardPageProps> = ({ slug }) => {
     playerCalls,
     realtimeConnected,
     latestCallAlert,
+    pausedMatchTimers,
     resetSequence,
     loadTournamentBySlug,
   } = useTournament();
 
   const [callQueue, setCallQueue] = useState<LiveCallAlertPayload[]>([]);
   const seenCallKeysRef = useRef<Set<string>>(new Set());
-  const mountedAtRef = useRef<number>(Date.now());
+  const initialCallsSeededRef = useRef<boolean>(false);
 
   const [viewport, setViewport] = useState<{ width: number; height: number }>(() => ({
     width: typeof window !== 'undefined' ? window.innerWidth : 1920,
@@ -174,14 +176,23 @@ export const LiveBoardPage: React.FC<LiveBoardPageProps> = ({ slug }) => {
   }, [resetSequence]);
 
   useEffect(() => {
+    // Seed pre-existing unacknowledged calls once on initial load so clock skew never drops new calls
+    if (!initialCallsSeededRef.current) {
+      if (playerCalls.length > 0 || matches.length > 0) {
+        for (const c of playerCalls) {
+          seenCallKeysRef.current.add(`${c.match_id}:${c.call_number}`);
+        }
+        initialCallsSeededRef.current = true;
+      }
+      return;
+    }
+
     const matchMap = new Map(matches.map((m) => [m.id, m]));
     const courtMap = new Map(courts.map((c) => [c.id, c]));
     const poolMap = new Map(pools.map((p) => [p.id, p]));
 
     for (const c of playerCalls) {
       if (c.acknowledged_at) continue;
-      const calledMs = new Date(c.called_at).getTime();
-      if (!Number.isFinite(calledMs) || calledMs < mountedAtRef.current - 5000) continue;
       const m = matchMap.get(c.match_id);
       if (!m) continue;
       const court = courtMap.get(c.court_id);
@@ -255,8 +266,22 @@ export const LiveBoardPage: React.FC<LiveBoardPageProps> = ({ slug }) => {
             : 5;
 
   const upcomingQueue = useMemo(() => {
+    const chronoMs = (m: (typeof matches)[number]) => {
+      const iso =
+        m.schedule_item?.estimated_start_at ??
+        m.schedule_item?.planned_start_at ??
+        m.actual_start_at;
+      if (!iso) return Number.MAX_SAFE_INTEGER;
+      const ms = Date.parse(iso);
+      return Number.isFinite(ms) ? ms : Number.MAX_SAFE_INTEGER;
+    };
     return matches
-      .filter((m) => m.status === 'Upcoming' || m.status === 'Called')
+      .filter((m) => m.status === 'Upcoming' || m.status === 'Delayed')
+      .sort((a, b) => {
+        const tDiff = chronoMs(a) - chronoMs(b);
+        if (tDiff !== 0) return tDiff;
+        return a.match_number - b.match_number;
+      })
       .slice(0, maxOnDeckItems);
   }, [matches, maxOnDeckItems]);
 
@@ -504,24 +529,32 @@ export const LiveBoardPage: React.FC<LiveBoardPageProps> = ({ slug }) => {
             className="grid flex-1 min-h-0 w-full h-full"
           >
             {courtBoards.map(({ court, courtNumberLabel, liveMatch, nextMatch }) => {
-              const currentGame = liveMatch?.games[liveMatch.games.length - 1] ?? null;
+              const sortedGames = liveMatch
+                ? [...liveMatch.games].sort((a, b) => a.game_number - b.game_number)
+                : [];
+              const currentGame = sortedGames[sortedGames.length - 1] ?? null;
               const isCourtCalled = liveMatch?.status === 'Called';
               const isCourtLive = liveMatch?.status === 'In Progress';
+              const isCourtPaused = Boolean(
+                isCourtLive && liveMatch && pausedMatchTimers[liveMatch.id]
+              );
               const sideA = liveMatch
                 ? resolveMatchSide(liveMatch.participantA, poolMap, matchMap)
                 : null;
               const sideB = liveMatch
                 ? resolveMatchSide(liveMatch.participantB, poolMap, matchMap)
                 : null;
-              const statusLabel = isCourtLive
-                ? 'LIVE'
-                : isCourtCalled
-                  ? 'CALLED'
-                  : liveMatch?.status === 'Disputed'
-                    ? 'DISPUTED'
-                    : liveMatch
-                      ? 'SIGNING'
-                      : 'OPEN';
+              const statusLabel = isCourtPaused
+                ? 'PAUSED'
+                : isCourtLive
+                  ? 'LIVE'
+                  : isCourtCalled
+                    ? 'CALLED'
+                    : liveMatch?.status === 'Disputed'
+                      ? 'DISPUTED'
+                      : liveMatch
+                        ? 'SIGNING'
+                        : 'OPEN';
 
               const nextSideA = nextMatch
                 ? resolveMatchSide(nextMatch.participantA, poolMap, matchMap)
@@ -529,8 +562,14 @@ export const LiveBoardPage: React.FC<LiveBoardPageProps> = ({ slug }) => {
               const nextSideB = nextMatch
                 ? resolveMatchSide(nextMatch.participantB, poolMap, matchMap)
                 : null;
+              const stageTag =
+                liveMatch && liveMatch.stage !== 'Round Robin'
+                  ? liveMatch.stage === 'Gold'
+                    ? 'Gold Final'
+                    : liveMatch.stage
+                  : null;
               const categoryDivisionLabel = liveMatch
-                ? [liveMatch.event?.category?.name, liveMatch.event?.division?.name]
+                ? [liveMatch.event?.category?.name, liveMatch.event?.division?.name, stageTag]
                     .filter(Boolean)
                     .join(' · ') ||
                   liveMatch.event?.label ||
@@ -542,11 +581,13 @@ export const LiveBoardPage: React.FC<LiveBoardPageProps> = ({ slug }) => {
                   key={court.id}
                   style={{ borderRadius: cardScale.radius }}
                   className={`h-full w-full min-h-0 min-w-0 bg-[#090B12] overflow-hidden flex flex-col justify-between shadow-[0_22px_50px_-16px_rgba(0,0,0,0.88),inset_0_1px_0_rgba(255,255,255,0.08)] transition-all ${
-                    isCourtCalled
-                      ? 'border-2 border-[#E4FF1A] animate-court-pulse'
-                      : isCourtLive
-                        ? 'border border-[#127475]'
-                        : 'border border-[#2A2D42]'
+                    isCourtPaused
+                      ? 'border-2 border-amber-400'
+                      : isCourtCalled
+                        ? 'border-2 border-[#E4FF1A] animate-court-pulse'
+                        : isCourtLive
+                          ? 'border border-[#127475]'
+                          : 'border border-[#2A2D42]'
                   }`}
                 >
                   {/* Partition 1: Recessed Court Header */}
@@ -563,7 +604,15 @@ export const LiveBoardPage: React.FC<LiveBoardPageProps> = ({ slug }) => {
                       className="font-sport leading-none tracking-[0.04em] text-white whitespace-nowrap shrink-0"
                     >
                       COURT{' '}
-                      <span className={isCourtLive || isCourtCalled ? 'text-[#E4FF1A]' : 'text-[#B1E4E3]'}>
+                      <span
+                        className={
+                          isCourtPaused
+                            ? 'text-amber-300'
+                            : isCourtLive || isCourtCalled
+                              ? 'text-[#E4FF1A]'
+                              : 'text-[#B1E4E3]'
+                        }
+                      >
                         {courtNumberLabel}
                       </span>
                     </span>
@@ -579,14 +628,16 @@ export const LiveBoardPage: React.FC<LiveBoardPageProps> = ({ slug }) => {
                       <span
                         style={{ fontSize: cardScale.statusFont }}
                         className={`inline-flex items-center gap-1 font-sport leading-none tracking-[0.12em] shrink-0 ${
-                          isCourtLive || isCourtCalled
-                            ? 'text-[#E4FF1A]'
-                            : liveMatch
-                              ? 'text-[#B1E4E3]'
-                              : 'text-[#8B8FA8]'
+                          isCourtPaused
+                            ? 'text-amber-300'
+                            : isCourtLive || isCourtCalled
+                              ? 'text-[#E4FF1A]'
+                              : liveMatch
+                                ? 'text-[#B1E4E3]'
+                                : 'text-[#8B8FA8]'
                         }`}
                       >
-                        {isCourtLive && (
+                        {isCourtLive && !isCourtPaused && (
                           <Radio
                             style={{ width: cardScale.statusFont, height: cardScale.statusFont }}
                             className="text-[#E4FF1A] shrink-0"

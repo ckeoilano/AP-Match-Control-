@@ -2198,20 +2198,16 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
 
     let pollId: number | null = null;
     if (isSupabaseConfigured) {
-      const intervalMs = realtimeConnected ? 45_000 : 8_000;
+      const intervalMs = realtimeConnected ? 15_000 : 5_000;
       pollId = window.setInterval(() => {
         if (document.visibilityState !== 'visible') return;
         const now = Date.now();
         if (realtimeConnected) {
-          const latestSignal = Math.max(
-            lastLiveFetchAtRef.current,
-            lastBroadcastAppliedAtRef.current
-          );
-          if (now - latestSignal > 25_000) {
+          if (now - lastLiveFetchAtRef.current > 12_000) {
             void fetchLiveTournamentDelta(activeTournamentId);
           }
         } else {
-          if (now - lastFullFetchAtRef.current > 90_000) {
+          if (now - lastFullFetchAtRef.current > 60_000) {
             void refreshActiveTournament();
           } else {
             void fetchLiveTournamentDelta(activeTournamentId);
