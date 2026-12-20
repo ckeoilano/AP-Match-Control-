@@ -30,6 +30,7 @@ import {
   ShieldCheck,
   SlidersHorizontal,
   Sparkles,
+  StopCircle,
   Trash2,
   Undo2,
   Unlock,
@@ -60,6 +61,8 @@ import {
   type PreschedulePin,
 } from '../../lib/tournamentEngine';
 import { hasMatchProgress, resetTournamentMatchProgress } from '../../lib/resetMatchProgress';
+import { persistPlayoffAdvancement } from '../../lib/playoffAdvancement';
+import { clearUnneededBestOf5ScheduleMatches } from '../../lib/seriesCleanup';
 import { supabase } from '../../lib/supabase';
 import { copyTextToClipboard, getRecommendedShareOrigin } from '../../lib/clipboard';
 import { tournamentBasePath } from '../../lib/routing';
@@ -346,7 +349,7 @@ function computeItemsOutputSignature(
 }
 
 export const CourtScheduleTab: React.FC = () => {
-  const { profile } = useAuth();
+  const { profile, isSuperAdmin } = useAuth();
   const {
     activeTournament,
     settings,
@@ -363,6 +366,10 @@ export const CourtScheduleTab: React.FC = () => {
     scheduleBlocks,
     refreshActiveTournament,
     selectScheduleVersion,
+    publishLiveScorePatch,
+    publishUmpirePatch,
+    publishMatchUmpirePatch,
+    syncWithBackup,
     notifyTournamentReset,
     logActivity,
   } = useTournament();
@@ -376,6 +383,16 @@ export const CourtScheduleTab: React.FC = () => {
   const [confirmResetOpen, setConfirmResetOpen] = useState(false);
   const [undoSnapshot, setUndoSnapshot] = useState<ScheduleUndoSnapshot | null>(null);
   const [confirmResetMatchId, setConfirmResetMatchId] = useState<string | null>(null);
+  const [endMatchModal, setEndMatchModal] = useState<{
+    match: HydratedMatch;
+    gameNumber: number;
+    scoreA: string;
+    scoreB: string;
+    winnerSide: 'A' | 'B' | '';
+    status: 'Completed' | 'Forfeited';
+    servingSide: 'A' | 'B';
+    serverNumber: 1 | 2;
+  } | null>(null);
   const [pendingAutoSchedule, setPendingAutoSchedule] = useState<{
     overrideSettings?: TournamentSettings;
     overridePreschedule?: PrescheduleConfig;
@@ -3036,6 +3053,233 @@ export const CourtScheduleTab: React.FC = () => {
     }
   };
 
+  const inferWinnerSideFromScores = (
+    match: HydratedMatch,
+    editedGameNumber: number,
+    editedScoreA: number,
+    editedScoreB: number
+  ): 'A' | 'B' | '' => {
+    const games = match.games.slice().sort((a, b) => a.game_number - b.game_number);
+    let winsA = 0;
+    let winsB = 0;
+    let ptsA = 0;
+    let ptsB = 0;
+    let replacedEdited = false;
+
+    for (const g of games) {
+      const sa = g.game_number === editedGameNumber ? editedScoreA : g.score_a;
+      const sb = g.game_number === editedGameNumber ? editedScoreB : g.score_b;
+      if (g.game_number === editedGameNumber) replacedEdited = true;
+      ptsA += sa;
+      ptsB += sb;
+      if (sa > sb) winsA += 1;
+      else if (sb > sa) winsB += 1;
+    }
+    if (!replacedEdited && (editedScoreA > 0 || editedScoreB > 0)) {
+      ptsA += editedScoreA;
+      ptsB += editedScoreB;
+      if (editedScoreA > editedScoreB) winsA += 1;
+      else if (editedScoreB > editedScoreA) winsB += 1;
+    }
+    if (winsA > winsB) return 'A';
+    if (winsB > winsA) return 'B';
+    if (ptsA > ptsB) return 'A';
+    if (ptsB > ptsA) return 'B';
+    return '';
+  };
+
+  const openEndMatchModal = (match: HydratedMatch) => {
+    if (!isSuperAdmin) return;
+    if (['Completed', 'Cancelled', 'Forfeited'].includes(match.status)) return;
+    const sortedGames = match.games.slice().sort((a, b) => a.game_number - b.game_number);
+    const latestGame = sortedGames[sortedGames.length - 1] ?? null;
+    const gameNumber = latestGame?.game_number ?? 1;
+    const scoreA = latestGame?.score_a ?? 0;
+    const scoreB = latestGame?.score_b ?? 0;
+
+    let winnerSide: 'A' | 'B' | '' = '';
+    if (match.winner_entry_id && match.winner_entry_id === match.participantA?.entry_id) {
+      winnerSide = 'A';
+    } else if (match.winner_entry_id && match.winner_entry_id === match.participantB?.entry_id) {
+      winnerSide = 'B';
+    } else {
+      winnerSide = inferWinnerSideFromScores(match, gameNumber, scoreA, scoreB);
+    }
+
+    setCardContextMenu(null);
+    setConfirmResetMatchId(null);
+    setEditingItem(null);
+    setEndMatchModal({
+      match,
+      gameNumber,
+      scoreA: String(scoreA),
+      scoreB: String(scoreB),
+      winnerSide,
+      status: 'Completed',
+      servingSide: latestGame?.serving_side ?? 'A',
+      serverNumber: latestGame?.server_number ?? 2,
+    });
+  };
+
+  const handleConfirmEndMatch = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!isSuperAdmin || !endMatchModal || !activeTournament) return;
+
+    const { match, gameNumber, status, servingSide, serverNumber } = endMatchModal;
+    const parsedA = Math.max(0, Math.floor(Number(endMatchModal.scoreA) || 0));
+    const parsedB = Math.max(0, Math.floor(Number(endMatchModal.scoreB) || 0));
+    const sA = resolveMatchSide(match.participantA, poolMap, matchMap, true);
+    const sB = resolveMatchSide(match.participantB, poolMap, matchMap, true);
+    const entryA = sA.entryId ?? null;
+    const entryB = sB.entryId ?? null;
+    const winnerEntryId =
+      endMatchModal.winnerSide === 'A'
+        ? entryA
+        : endMatchModal.winnerSide === 'B'
+          ? entryB
+          : null;
+    const loserEntryId =
+      winnerEntryId && entryA && winnerEntryId === entryA
+        ? entryB
+        : winnerEntryId && entryB && winnerEntryId === entryB
+          ? entryA
+          : null;
+
+    const nowIso = new Date().toISOString();
+    const hasExistingGame = match.games.some((g) => g.game_number === gameNumber);
+    const shouldPersistGame = hasExistingGame || parsedA > 0 || parsedB > 0;
+
+    setBusy(true);
+    try {
+      const patch = {
+        status,
+        actual_start_at: match.actual_start_at || nowIso,
+        actual_end_at: nowIso,
+        court_released_at: nowIso,
+        winner_entry_id: winnerEntryId,
+      };
+
+      publishLiveScorePatch({
+        matchId: match.id,
+        matchStatus: status,
+        actualStartAt: patch.actual_start_at,
+        actualEndAt: nowIso,
+        courtReleasedAt: nowIso,
+        winnerEntryId,
+        timerPaused: false,
+        timerPausedAt: null,
+        timerFrozenMs: null,
+        timerPauseReason: null,
+      });
+
+      if (shouldPersistGame) {
+        publishLiveScorePatch({
+          matchId: match.id,
+          gameNumber,
+          scoreA: parsedA,
+          scoreB: parsedB,
+          servingSide,
+          serverNumber,
+          isFinal: true,
+        });
+        await syncWithBackup({
+          kind: 'match_game_upsert',
+          tournamentId: activeTournament.id,
+          matchId: match.id,
+          gameNumber,
+          scoreA: parsedA,
+          scoreB: parsedB,
+          servingSide,
+          serverNumber,
+          isFinal: true,
+        });
+      }
+
+      const patchRes = await syncWithBackup({
+        kind: 'match_patch',
+        tournamentId: activeTournament.id,
+        matchId: match.id,
+        patch,
+      });
+
+      if (match.active_umpire) {
+        publishMatchUmpirePatch({
+          tournamentId: activeTournament.id,
+          matchId: match.id,
+          umpireId: match.active_umpire.id,
+          action: 'release',
+          at: nowIso,
+        });
+        publishUmpirePatch({
+          umpireId: match.active_umpire.id,
+          status: 'Available',
+        });
+        await syncWithBackup({
+          kind: 'match_umpire_release',
+          tournamentId: activeTournament.id,
+          matchId: match.id,
+          umpireId: match.active_umpire.id,
+          releasedAt: nowIso,
+          setUmpireAvailable: true,
+        });
+      }
+
+      const [advancedCount, seriesRes] = await Promise.all([
+        persistPlayoffAdvancement({
+          tournamentId: activeTournament.id,
+          matchId: match.id,
+          eventId: match.event_id,
+          matchStage: match.stage,
+          winnerEntryId,
+          loserEntryId,
+          allMatches: matches,
+        }),
+        clearUnneededBestOf5ScheduleMatches(match.event_id),
+      ]);
+
+      await logActivity({
+        tournamentId: activeTournament.id,
+        actorUserId: profile?.id,
+        action: 'SUPER_ADMIN_END_MATCH',
+        entityType: 'matches',
+        entityId: match.id,
+        newData: {
+          matchNumber: match.match_number,
+          status,
+          gameNumber,
+          scoreA: parsedA,
+          scoreB: parsedB,
+          winnerEntryId,
+        },
+      });
+
+      setEndMatchModal(null);
+      await refreshActiveTournament();
+
+      const winnerSummary =
+        endMatchModal.winnerSide === 'A'
+          ? ` Winner: ${sA.names.join(' / ')}.`
+          : endMatchModal.winnerSide === 'B'
+            ? ` Winner: ${sB.names.join(' / ')}.`
+            : '';
+      const advSummary =
+        advancedCount > 0 ? ` Advanced ${advancedCount} bracket slot${advancedCount === 1 ? '' : 's'}.` : '';
+      const seriesSummary =
+        seriesRes.clearedMatchNumbers.length > 0
+          ? ` Cleared unneeded series match${seriesRes.clearedMatchNumbers.length === 1 ? '' : 'es'} #${seriesRes.clearedMatchNumbers.join(', #')}.`
+          : '';
+      const backupSuffix = patchRes.ok
+        ? ''
+        : ` Sync queued locally (${patchRes.error ?? 'retrying automatically'}).`;
+
+      setNotice(
+        `Match #${match.match_number} ended as ${status}${shouldPersistGame ? ` (${parsedA}–${parsedB})` : ''}.${winnerSummary}${advSummary}${seriesSummary}${backupSuffix}`
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
+
   // Sync Start/End/Duration inputs in Edit Modal
   const handleEditStartChange = (newStart: string) => {
     setEditStartTime(newStart);
@@ -3150,7 +3394,10 @@ export const CourtScheduleTab: React.FC = () => {
     e.stopPropagation();
     const menuWidth = 236;
     const hasProgress = hasMatchProgress(match);
-    const menuHeight = (flags.length > 0 ? 228 : 168) + (hasProgress ? 46 : 0);
+    const canEndMatch =
+      isSuperAdmin && !['Completed', 'Cancelled', 'Forfeited'].includes(match.status);
+    const menuHeight =
+      (flags.length > 0 ? 228 : 168) + (hasProgress ? 46 : 0) + (canEndMatch ? 44 : 0);
     const x = Math.max(8, Math.min(e.clientX, window.innerWidth - menuWidth - 8));
     const y = Math.max(8, Math.min(e.clientY, window.innerHeight - menuHeight - 8));
     const courtName = courts.find((c) => c.id === item.court_id)?.name ?? 'Court';
@@ -5709,6 +5956,11 @@ export const CourtScheduleTab: React.FC = () => {
             {(() => {
               const editMatch = matchMap.get(editingItem.match_id);
               const canResetMatch = Boolean(editMatch && hasMatchProgress(editMatch));
+              const canEndMatch = Boolean(
+                isSuperAdmin &&
+                  editMatch &&
+                  !['Completed', 'Cancelled', 'Forfeited'].includes(editMatch.status)
+              );
               return (
                 <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
                   <div className="flex flex-wrap items-center gap-2">
@@ -5721,6 +5973,17 @@ export const CourtScheduleTab: React.FC = () => {
                       <Undo2 className="h-3.5 w-3.5" />
                       Unschedule
                     </button>
+                    {canEndMatch && editMatch && (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => openEndMatchModal(editMatch)}
+                        className="inline-flex h-9 items-center gap-1.5 rounded-[10px] bg-[#272838] px-3 text-xs font-semibold text-[#E4FF1A] hover:brightness-110 cursor-pointer disabled:opacity-50"
+                      >
+                        <StopCircle className="h-3.5 w-3.5" />
+                        End match
+                      </button>
+                    )}
                     {canResetMatch && editMatch ? (
                       confirmResetMatchId === editMatch.id ? (
                         <div className="inline-flex items-center gap-1.5">
@@ -6789,6 +7052,20 @@ export const CourtScheduleTab: React.FC = () => {
                 <Undo2 className="h-3.5 w-3.5 shrink-0" />
                 <span>Unschedule match</span>
               </button>
+              {isSuperAdmin &&
+                liveMatch &&
+                !['Completed', 'Cancelled', 'Forfeited'].includes(liveMatch.status) && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={busy}
+                    onClick={() => openEndMatchModal(liveMatch)}
+                    className="w-full flex items-center gap-2 rounded-[9px] px-2.5 py-2 text-left text-xs font-semibold text-[#127475] hover:bg-[#E4FFE6] cursor-pointer transition-colors disabled:opacity-50"
+                  >
+                    <StopCircle className="h-3.5 w-3.5 shrink-0" />
+                    <span>End match</span>
+                  </button>
+                )}
               {canResetMatch && liveMatch && (
                 <div className="mt-1 border-t border-[#E4FFE6] pt-1">
                   {confirmResetMatchId === liveMatch.id ? (
@@ -6832,6 +7109,235 @@ export const CourtScheduleTab: React.FC = () => {
           </div>
         );
       })()}
+
+      {endMatchModal &&
+        isSuperAdmin &&
+        (() => {
+          const m = endMatchModal.match;
+          const sA = resolveMatchSide(m.participantA, poolMap, matchMap, true);
+          const sB = resolveMatchSide(m.participantB, poolMap, matchMap, true);
+          const courtName = courts.find((c) => c.id === m.court_id)?.name ?? 'Unassigned Court';
+          const catDivLabel =
+            [m.event?.category?.name, m.event?.division?.name].filter(Boolean).join(' · ') ||
+            m.event?.label ||
+            'Event';
+          const priorGames = m.games
+            .filter((g) => g.game_number !== endMatchModal.gameNumber)
+            .sort((a, b) => a.game_number - b.game_number);
+          const bestOf = m.match_format?.best_of ?? m.event?.match_format?.best_of ?? 1;
+
+          return (
+            <div className="no-print fixed inset-0 z-50 flex items-center justify-center bg-[#1B1C28]/75 p-4 backdrop-blur-sm">
+              <form
+                onSubmit={handleConfirmEndMatch}
+                className="w-full max-w-md rounded-[20px] bg-white p-5 space-y-4 border border-[#CBE9D3] shadow-2xl"
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div className="space-y-0.5">
+                    <h3 className="font-display text-xl font-semibold tracking-[-0.02em] text-[#272838]">
+                      End match #{m.match_number}
+                    </h3>
+                    <div className="text-[11px] font-medium text-[#565A70]">
+                      {courtName} · {catDivLabel} · {m.status}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    aria-label="Close"
+                    onClick={() => setEndMatchModal(null)}
+                    className="inline-flex h-8 w-8 items-center justify-center rounded-[8px] border border-[#CBE9D3] text-[#565A70] hover:text-[#272838] cursor-pointer"
+                  >
+                    <X className="h-4 w-4" />
+                  </button>
+                </div>
+
+                {priorGames.length > 0 && (
+                  <div className="text-[11px] font-mono-num text-[#127475] bg-[#F8FDF9] border border-[#CBE9D3] rounded-[10px] px-3 py-2">
+                    Earlier games:{' '}
+                    {priorGames
+                      .map((g) => `G${g.game_number} ${g.score_a}–${g.score_b}`)
+                      .join(' · ')}
+                  </div>
+                )}
+
+                <div className="space-y-2.5 text-xs">
+                  <div className="font-semibold text-[#565A70]">
+                    {bestOf > 1 ? `Game ${endMatchModal.gameNumber} final score` : 'Final score'}
+                  </div>
+                  <div className="grid grid-cols-[1fr_auto_1fr] items-end gap-2.5">
+                    <div>
+                      <label className="block text-[11px] font-semibold text-[#272838] mb-1 truncate">
+                        {sA.names.join(' / ')}
+                      </label>
+                      <input
+                        type="number"
+                        min={0}
+                        step={1}
+                        value={endMatchModal.scoreA}
+                        onChange={(e) => {
+                          const nextVal = e.target.value;
+                          const nextA = Math.max(0, Math.floor(Number(nextVal) || 0));
+                          const curB = Math.max(0, Math.floor(Number(endMatchModal.scoreB) || 0));
+                          const inferred = inferWinnerSideFromScores(
+                            m,
+                            endMatchModal.gameNumber,
+                            nextA,
+                            curB
+                          );
+                          setEndMatchModal({
+                            ...endMatchModal,
+                            scoreA: nextVal,
+                            winnerSide:
+                              endMatchModal.status === 'Completed'
+                                ? inferred
+                                : endMatchModal.winnerSide,
+                          });
+                        }}
+                        className="h-10 w-full rounded-[10px] border border-[#CBE9D3] px-3 text-center font-mono-num text-base font-bold text-[#272838]"
+                      />
+                    </div>
+                    <span className="pb-2.5 font-mono-num text-sm font-bold text-[#565A70]">–</span>
+                    <div>
+                      <label className="block text-[11px] font-semibold text-[#272838] mb-1 truncate">
+                        {sB.names.join(' / ')}
+                      </label>
+                      <input
+                        type="number"
+                        min={0}
+                        step={1}
+                        value={endMatchModal.scoreB}
+                        onChange={(e) => {
+                          const nextVal = e.target.value;
+                          const curA = Math.max(0, Math.floor(Number(endMatchModal.scoreA) || 0));
+                          const nextB = Math.max(0, Math.floor(Number(nextVal) || 0));
+                          const inferred = inferWinnerSideFromScores(
+                            m,
+                            endMatchModal.gameNumber,
+                            curA,
+                            nextB
+                          );
+                          setEndMatchModal({
+                            ...endMatchModal,
+                            scoreB: nextVal,
+                            winnerSide:
+                              endMatchModal.status === 'Completed'
+                                ? inferred
+                                : endMatchModal.winnerSide,
+                          });
+                        }}
+                        className="h-10 w-full rounded-[10px] border border-[#CBE9D3] px-3 text-center font-mono-num text-base font-bold text-[#272838]"
+                      />
+                    </div>
+                  </div>
+                </div>
+
+                <div className="space-y-1.5 text-xs">
+                  <div className="font-semibold text-[#565A70]">Winner</div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      disabled={!sA.entryId}
+                      onClick={() =>
+                        setEndMatchModal({
+                          ...endMatchModal,
+                          winnerSide: endMatchModal.winnerSide === 'A' ? '' : 'A',
+                        })
+                      }
+                      className={`min-h-[40px] rounded-[10px] border px-2.5 py-2 text-left text-[11px] font-semibold transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
+                        endMatchModal.winnerSide === 'A'
+                          ? 'border-[#127475] bg-[#E4FFE6] text-[#0B4F50]'
+                          : 'border-[#CBE9D3] bg-white text-[#272838] hover:bg-[#F8FDF9]'
+                      }`}
+                    >
+                      <EntryPlayers
+                        names={sA.names}
+                        isPlaceholder={sA.isPlaceholder}
+                        layout="inline"
+                        tone="light"
+                      />
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!sB.entryId}
+                      onClick={() =>
+                        setEndMatchModal({
+                          ...endMatchModal,
+                          winnerSide: endMatchModal.winnerSide === 'B' ? '' : 'B',
+                        })
+                      }
+                      className={`min-h-[40px] rounded-[10px] border px-2.5 py-2 text-left text-[11px] font-semibold transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
+                        endMatchModal.winnerSide === 'B'
+                          ? 'border-[#127475] bg-[#E4FFE6] text-[#0B4F50]'
+                          : 'border-[#CBE9D3] bg-white text-[#272838] hover:bg-[#F8FDF9]'
+                      }`}
+                    >
+                      <EntryPlayers
+                        names={sB.names}
+                        isPlaceholder={sB.isPlaceholder}
+                        layout="inline"
+                        tone="light"
+                      />
+                    </button>
+                  </div>
+                  {(!sA.entryId || !sB.entryId) && (
+                    <div className="text-[11px] text-[#565A70]">
+                      Sides without an assigned entry cannot be marked as winner yet.
+                    </div>
+                  )}
+                </div>
+
+                <div className="space-y-1.5 text-xs">
+                  <div className="font-semibold text-[#565A70]">Final status</div>
+                  <div className="grid grid-cols-2 gap-1.5 rounded-[10px] bg-[#F4F7FB] p-1 border border-[#CBE9D3]">
+                    {(['Completed', 'Forfeited'] as const).map((st) => (
+                      <button
+                        key={st}
+                        type="button"
+                        onClick={() => setEndMatchModal({ ...endMatchModal, status: st })}
+                        className={`h-8 rounded-[8px] text-xs font-semibold cursor-pointer transition-colors ${
+                          endMatchModal.status === st
+                            ? 'bg-[#272838] text-[#E4FF1A]'
+                            : 'text-[#565A70] hover:text-[#272838]'
+                        }`}
+                      >
+                        {st}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {m.active_umpire && (
+                  <div className="text-[11px] text-[#565A70]">
+                    Ending this match releases{' '}
+                    <span className="font-semibold text-[#272838]">
+                      {m.active_umpire.display_name}
+                    </span>{' '}
+                    back to Available and updates live boards and brackets.
+                  </div>
+                )}
+
+                <div className="flex justify-end gap-2 pt-1">
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => setEndMatchModal(null)}
+                    className="h-9 rounded-[10px] border border-[#CBE9D3] px-4 text-xs font-semibold text-[#272838] cursor-pointer disabled:opacity-50"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={busy}
+                    className="inline-flex h-9 items-center gap-1.5 rounded-[10px] bg-[#272838] px-4 text-xs font-semibold text-[#E4FF1A] hover:brightness-110 cursor-pointer disabled:opacity-50"
+                  >
+                    <StopCircle className="h-3.5 w-3.5" />
+                    {busy ? 'Ending…' : 'Confirm End Match'}
+                  </button>
+                </div>
+              </form>
+            </div>
+          );
+        })()}
 
       {saveDraftModalOpen && (
         <div className="no-print fixed inset-0 z-50 flex items-center justify-center bg-[#1B1C28]/75 p-4 backdrop-blur-sm">
