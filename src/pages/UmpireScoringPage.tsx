@@ -10,6 +10,8 @@ import {
   Edit2,
   Gavel,
   Lock,
+  Play,
+  Undo2,
   Wifi,
   WifiOff,
   X,
@@ -48,6 +50,20 @@ function formatElapsedMs(ms: number): string {
     return `${hrs}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
   }
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
+interface RallySnapshot {
+  matchId: string;
+  gameNumber: number;
+  scoreA: number;
+  scoreB: number;
+  servingSide: 'A' | 'B';
+  serverNumber: 1 | 2;
+  sidesSwapped: boolean;
+  playerSwappedA: boolean;
+  playerSwappedB: boolean;
+  courtChangeAlertVisible: boolean;
+  label: string;
 }
 
 export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
@@ -95,6 +111,9 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
   const [acceptingCallMatchId, setAcceptingCallMatchId] = useState<string | null>(null);
   const [dismissedCallMatchIds, setDismissedCallMatchIds] = useState<string[]>([]);
   const [sidesSwapped, setSidesSwapped] = useState(false);
+  const [playerSwappedA, setPlayerSwappedA] = useState(false);
+  const [playerSwappedB, setPlayerSwappedB] = useState(false);
+  const [undoStack, setUndoStack] = useState<RallySnapshot[]>([]);
   const [courtChangeAlertVisible, setCourtChangeAlertVisible] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [nextQueuedPrompt, setNextQueuedPrompt] = useState<{
@@ -103,6 +122,7 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
     match: HydratedMatch;
   } | null>(null);
   const seqRef = useRef<number>(1);
+  const undoStackRef = useRef<RallySnapshot[]>([]);
   const resetEpochRef = useRef<number>(0);
   const prevResetSeqRef = useRef<number>(resetSequence);
   const openedMatchHadProgressRef = useRef<boolean>(false);
@@ -317,6 +337,10 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
     setEndingMatch(false);
     setResolutionNotes({});
     setSidesSwapped(false);
+    setPlayerSwappedA(false);
+    setPlayerSwappedB(false);
+    undoStackRef.current = [];
+    setUndoStack([]);
     setCourtChangeAlertVisible(false);
     setStatusFeedback('Tournament progress was reset to zero. Ready for the next court call.');
   }, [resetSequence]);
@@ -398,7 +422,13 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
       scoreA: currentGame?.score_a ?? 0,
       scoreB: currentGame?.score_b ?? 0,
       servingSide: currentGame?.serving_side ?? 'A',
-      serverNumber: currentGame?.server_number ?? 2,
+      serverNumber:
+        currentGame?.server_number ??
+        (activeMatch.event?.category?.play_type === 'Singles' ||
+        (activeMatch.participantA?.entry?.players?.length === 1 &&
+          activeMatch.participantB?.entry?.players?.length === 1)
+          ? 1
+          : 2),
     };
   }, [activeMatch, currentGame, activeGameNumber]);
 
@@ -407,6 +437,21 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
   const targetScore = matchFormat?.target_score ?? 11;
   const winBy = matchFormat?.win_by ?? 2;
   const scoringType = matchFormat?.scoring_type ?? 'Side-out';
+  const isSingles = Boolean(
+    activeMatch?.event?.category?.play_type === 'Singles' ||
+      (activeMatch?.participantA?.entry?.players?.length === 1 &&
+        activeMatch?.participantB?.entry?.players?.length === 1)
+  );
+  const isDoubles = !isSingles;
+  const initialServerNumber: 1 | 2 = isDoubles ? 2 : 1;
+  const isMatchStarted = activeMatch?.status === 'In Progress';
+
+  useEffect(() => {
+    undoStackRef.current = [];
+    setUndoStack([]);
+    setPlayerSwappedA(false);
+    setPlayerSwappedB(false);
+  }, [activeMatchId, activeGameNumber]);
 
   const gamesWonA = activeMatch
     ? activeMatch.games.filter((g) => g.is_final && g.score_a > g.score_b).length
@@ -684,13 +729,14 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
       setSelectedCourtId(effectiveCourtId);
     }
     const startIso = activeMatch.actual_start_at ?? new Date().toISOString();
+    const startServerNum: 1 | 2 = currentGame?.server_number ?? initialServerNumber;
     publishLiveScorePatch({
       matchId: activeMatch.id,
       gameNumber: 1,
       scoreA: currentGame?.score_a ?? 0,
       scoreB: currentGame?.score_b ?? 0,
       servingSide: currentGame?.serving_side ?? 'A',
-      serverNumber: currentGame?.server_number ?? 2,
+      serverNumber: startServerNum,
       isFinal: false,
       matchStatus: 'In Progress',
       ...(effectiveCourtId ? { courtId: effectiveCourtId } : {}),
@@ -731,6 +777,8 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
 
     if (!matchRes.ok) {
       setStatusFeedback(`Match started locally & backed up (retrying sync: ${matchRes.error}).`);
+    } else {
+      setStatusFeedback('Match started! Tap the winning team box to record each rally.');
     }
 
     if (activeMatch.games.length === 0) {
@@ -742,7 +790,7 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
         scoreA: 0,
         scoreB: 0,
         servingSide: 'A',
-        serverNumber: 2,
+        serverNumber: initialServerNumber,
         isFinal: false,
       });
       if (!gameRes.ok) {
@@ -750,6 +798,10 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
       }
       setActiveGameNumber(1);
     }
+    undoStackRef.current = [];
+    setUndoStack([]);
+    setPlayerSwappedA(false);
+    setPlayerSwappedB(false);
     if (matchRes.ok) {
       await refreshActiveTournament();
     }
@@ -807,7 +859,7 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
         scoreA: 0,
         scoreB: 0,
         servingSide: nextServSide,
-        serverNumber: 2,
+        serverNumber: initialServerNumber,
         isFinal: false,
       });
       const nextRes = await syncWithBackup({
@@ -818,15 +870,55 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
         scoreA: 0,
         scoreB: 0,
         servingSide: nextServSide,
-        serverNumber: 2,
+        serverNumber: initialServerNumber,
         isFinal: false,
       });
       if (!nextRes.ok) {
         setStatusFeedback(`Game ${nextNum} started in backup (retrying sync).`);
       }
     }
+    undoStackRef.current = [];
+    setUndoStack([]);
+    setPlayerSwappedA(false);
+    setPlayerSwappedB(false);
+    setSidesSwapped(false);
+    setCourtChangeAlertVisible(false);
     setActiveGameNumber(nextNum);
     await refreshActiveTournament();
+  };
+
+  const pushUndoSnapshot = (label: string) => {
+    if (!activeMatch) return;
+    const gNum = currentGame?.game_number ?? activeGameNumber ?? 1;
+    const live = liveGameRef.current;
+    const useLive = Boolean(live && live.matchId === activeMatch.id && live.gameNumber === gNum);
+    const snap: RallySnapshot = {
+      matchId: activeMatch.id,
+      gameNumber: gNum,
+      scoreA: useLive && live ? live.scoreA : (currentGame?.score_a ?? 0),
+      scoreB: useLive && live ? live.scoreB : (currentGame?.score_b ?? 0),
+      servingSide: useLive && live ? live.servingSide : (currentGame?.serving_side ?? 'A'),
+      serverNumber: useLive && live ? live.serverNumber : (currentGame?.server_number ?? initialServerNumber),
+      sidesSwapped,
+      playerSwappedA,
+      playerSwappedB,
+      courtChangeAlertVisible,
+      label,
+    };
+    const next = [...undoStackRef.current.slice(-49), snap];
+    undoStackRef.current = next;
+    setUndoStack(next);
+  };
+
+  const handleToggleSwapEnds = (options?: { dismissAlert?: boolean }) => {
+    if (isMatchStarted && activeMatch) {
+      pushUndoSnapshot('Swap Ends');
+    }
+    setSidesSwapped((v) => !v);
+    if (options?.dismissAlert) {
+      setCourtChangeAlertVisible(false);
+    }
+    setStatusFeedback('Court ends swapped.');
   };
 
   const recordRallyAction = (
@@ -834,9 +926,26 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
     deltaA: number,
     deltaB: number,
     nextServingSide?: 'A' | 'B',
-    nextServerNumber?: 1 | 2
+    nextServerNumber?: 1 | 2,
+    options?: {
+      skipStartGuard?: boolean;
+      skipUndoPush?: boolean;
+      undoLabel?: string;
+      togglePlayerBoxesFor?: 'A' | 'B';
+      forceState?: {
+        scoreA: number;
+        scoreB: number;
+        servingSide: 'A' | 'B';
+        serverNumber: 1 | 2;
+      };
+    }
   ) => {
     if (!activeTournament || !activeMatch) return;
+    if (!options?.skipStartGuard && !isMatchStarted) {
+      setStatusFeedback('Tap "Start Match" first before changing scores.');
+      return;
+    }
+
     const gNum = currentGame?.game_number ?? activeGameNumber ?? 1;
     const prev =
       liveGameRef.current &&
@@ -849,13 +958,23 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
             scoreA: currentGame?.score_a ?? 0,
             scoreB: currentGame?.score_b ?? 0,
             servingSide: currentGame?.serving_side ?? ('A' as const),
-            serverNumber: currentGame?.server_number ?? (2 as const),
+            serverNumber: currentGame?.server_number ?? initialServerNumber,
           };
 
-    const newA = Math.max(0, prev.scoreA + deltaA);
-    const newB = Math.max(0, prev.scoreB + deltaB);
-    const servSide = nextServingSide ?? prev.servingSide;
-    const servNum = nextServerNumber ?? prev.serverNumber;
+    if (!options?.skipUndoPush) {
+      pushUndoSnapshot(options?.undoLabel ?? type);
+    }
+
+    const newA = options?.forceState ? options.forceState.scoreA : Math.max(0, prev.scoreA + deltaA);
+    const newB = options?.forceState ? options.forceState.scoreB : Math.max(0, prev.scoreB + deltaB);
+    const servSide = options?.forceState ? options.forceState.servingSide : (nextServingSide ?? prev.servingSide);
+    const servNum = options?.forceState ? options.forceState.serverNumber : (nextServerNumber ?? prev.serverNumber);
+
+    if (options?.togglePlayerBoxesFor === 'A' && isDoubles) {
+      setPlayerSwappedA((v) => !v);
+    } else if (options?.togglePlayerBoxesFor === 'B' && isDoubles) {
+      setPlayerSwappedB((v) => !v);
+    }
 
     // Official pickleball court-end change at 6 points
     if (
@@ -880,12 +999,6 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
       at: Date.now(),
     };
 
-    const shouldPromoteToLive =
-      activeMatch.status === 'Upcoming' || activeMatch.status === 'Called';
-    const effectiveCourtId =
-      selectedCourtId || activeMatch.court_id || activeMatch.schedule_item?.court_id || undefined;
-    const startIso = activeMatch.actual_start_at ?? new Date().toISOString();
-
     publishLiveScorePatch({
       matchId: activeMatch.id,
       gameNumber: gNum,
@@ -894,13 +1007,6 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
       servingSide: servSide,
       serverNumber: servNum,
       isFinal: false,
-      ...(shouldPromoteToLive
-        ? {
-            matchStatus: 'In Progress',
-            courtId: effectiveCourtId,
-            actualStartAt: startIso,
-          }
-        : {}),
     });
 
     const nextSeq = Math.max(seqCounter, seqRef.current) + 1;
@@ -916,50 +1022,6 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
     writeQueueRef.current = writeQueueRef.current
       .then(async () => {
         if (resetEpochRef.current !== tapEpoch) return;
-        let hadError = false;
-        if (shouldPromoteToLive) {
-          const startRes = await syncWithBackup({
-            kind: 'match_patch',
-            tournamentId,
-            matchId,
-            patch: {
-              status: 'In Progress',
-              ...(effectiveCourtId ? { court_id: effectiveCourtId } : {}),
-              actual_start_at: startIso,
-            },
-          });
-          if (!startRes.ok) {
-            hadError = true;
-            setStatusFeedback(
-              `Score saved to local backup (${startRes.error ?? 'retrying connection'}).`
-            );
-          }
-        }
-
-        if (
-          umpireId &&
-          (!activeMatch.active_umpire || activeMatch.active_umpire.id !== umpireId)
-        ) {
-          const assignIso = new Date().toISOString();
-          publishMatchUmpirePatch({
-            tournamentId,
-            matchId,
-            umpireId,
-            courtId: effectiveCourtId,
-            action: 'assign',
-            at: assignIso,
-          });
-          publishUmpirePatch({ umpireId, status: 'Assigned' });
-          await syncWithBackup({
-            kind: 'match_umpire_assign',
-            tournamentId,
-            matchId,
-            umpireId,
-            courtId: effectiveCourtId ?? '',
-            assignedAt: assignIso,
-          });
-        }
-
         const gameRes = await syncWithBackup({
           kind: 'match_game_upsert',
           tournamentId,
@@ -973,11 +1035,10 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
         });
 
         if (!gameRes.ok) {
-          hadError = true;
           setStatusFeedback(
             `Score saved to local backup (${gameRes.error ?? 'auto-retrying'}).`
           );
-        } else if (!hadError) {
+        } else {
           setStatusFeedback((prevMsg) =>
             prevMsg &&
             (prevMsg.toLowerCase().includes('sync') || prevMsg.toLowerCase().includes('backup'))
@@ -1009,36 +1070,128 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
       });
   };
 
-  const handlePointForSide = (scoringSide: 'A' | 'B') => {
+  const handleUndo = () => {
+    if (!activeMatch) return;
+    if (!isMatchStarted) {
+      setStatusFeedback('Tap "Start Match" first before changing scores.');
+      return;
+    }
+    const stack = undoStackRef.current;
+    if (stack.length === 0) return;
+    const snap = stack[stack.length - 1];
+    const remaining = stack.slice(0, -1);
+    undoStackRef.current = remaining;
+    setUndoStack(remaining);
+
+    setSidesSwapped(snap.sidesSwapped);
+    setPlayerSwappedA(snap.playerSwappedA);
+    setPlayerSwappedB(snap.playerSwappedB);
+    setCourtChangeAlertVisible(snap.courtChangeAlertVisible);
+
+    const live = liveGameRef.current;
+    const gNum = currentGame?.game_number ?? activeGameNumber ?? 1;
+    const curA = live?.matchId === activeMatch.id && live.gameNumber === gNum ? live.scoreA : (currentGame?.score_a ?? 0);
+    const curB = live?.matchId === activeMatch.id && live.gameNumber === gNum ? live.scoreB : (currentGame?.score_b ?? 0);
+    const curServ = live?.matchId === activeMatch.id && live.gameNumber === gNum ? live.servingSide : (currentGame?.serving_side ?? 'A');
+    const curNum = live?.matchId === activeMatch.id && live.gameNumber === gNum ? live.serverNumber : (currentGame?.server_number ?? initialServerNumber);
+
+    const stateChanged =
+      curA !== snap.scoreA ||
+      curB !== snap.scoreB ||
+      curServ !== snap.servingSide ||
+      curNum !== snap.serverNumber;
+
+    if (stateChanged) {
+      recordRallyAction('Undo', 0, 0, snap.servingSide, snap.serverNumber, {
+        skipUndoPush: true,
+        forceState: {
+          scoreA: snap.scoreA,
+          scoreB: snap.scoreB,
+          servingSide: snap.servingSide,
+          serverNumber: snap.serverNumber,
+        },
+      });
+    }
+    setStatusFeedback(`Undid: ${snap.label}`);
+  };
+
+  const handlePointForSide = (winningSide: 'A' | 'B') => {
+    if (!isMatchStarted) {
+      setStatusFeedback('Tap "Start Match" first before changing scores.');
+      return;
+    }
+
     const gNum = currentGame?.game_number ?? activeGameNumber ?? 1;
     const live = liveGameRef.current;
     const useLive = Boolean(live && activeMatch && live.matchId === activeMatch.id && live.gameNumber === gNum);
     const curServingSide = useLive && live ? live.servingSide : (currentGame?.serving_side ?? 'A');
-    const curServerNumber = useLive && live ? live.serverNumber : (currentGame?.server_number ?? 2);
+    const curServerNumber = useLive && live ? live.serverNumber : (currentGame?.server_number ?? initialServerNumber);
 
-    // Pickleball doubles 0-0-2 rally-point rotation when touching the winning side's box:
-    // - Serving side wins round -> +1 point, same server keeps serve.
-    // - Receiving (other) side wins round -> +1 point, and:
-    //     - If currently Server 1 -> change server to Server 2 on same serving side.
-    //     - If currently Server 2 (including 0-0-2 start) -> side-out to winning side as Server 1.
+    if (scoringType === 'Side-out') {
+      // Official pickleball side-out scoring:
+      // - Only the SERVING side earns +1 point (and swaps Left/Right service court boxes in doubles).
+      // - If the RECEIVING side wins the rally, NO score increases:
+      //     - Doubles, Server 1 -> rotate to Server 2 on same serving side.
+      //     - Doubles, Server 2 (including 0-0-2 start) -> side-out to winning side as Server 1.
+      //     - Singles -> immediate side-out to winning side.
+      if (curServingSide === winningSide) {
+        recordRallyAction(
+          'Point',
+          winningSide === 'A' ? 1 : 0,
+          winningSide === 'B' ? 1 : 0,
+          curServingSide,
+          curServerNumber,
+          {
+            undoLabel: `Point Side ${winningSide}`,
+            togglePlayerBoxesFor: winningSide,
+          }
+        );
+        setStatusFeedback(
+          isDoubles
+            ? `Point Side ${winningSide}! Players on Side ${winningSide} switch service boxes.`
+            : `Point Side ${winningSide}!`
+        );
+        return;
+      }
+
+      if (isDoubles && curServerNumber === 1) {
+        recordRallyAction('Side-out', 0, 0, curServingSide, 2, {
+          undoLabel: `Server 2 (Side ${curServingSide})`,
+        });
+        setStatusFeedback(`Fault — Side ${curServingSide} moves to Server 2 (no point scored).`);
+        return;
+      }
+
+      recordRallyAction('Side-out', 0, 0, winningSide, 1, {
+        undoLabel: `Side-Out → Side ${winningSide}`,
+      });
+      setStatusFeedback(`Side-Out! Side ${winningSide} now serves (no point scored).`);
+      return;
+    }
+
+    // Rally scoring fallback: winning side scores +1 and rotates serve
     let nextServingSide: 'A' | 'B' = curServingSide;
     let nextServerNumber: 1 | 2 = curServerNumber;
-    if (curServingSide !== scoringSide) {
-      if (curServerNumber === 1) {
+    if (curServingSide !== winningSide) {
+      if (isDoubles && curServerNumber === 1) {
         nextServingSide = curServingSide;
         nextServerNumber = 2;
       } else {
-        nextServingSide = scoringSide;
+        nextServingSide = winningSide;
         nextServerNumber = 1;
       }
     }
 
     recordRallyAction(
       'Point',
-      scoringSide === 'A' ? 1 : 0,
-      scoringSide === 'B' ? 1 : 0,
+      winningSide === 'A' ? 1 : 0,
+      winningSide === 'B' ? 1 : 0,
       nextServingSide,
-      nextServerNumber
+      nextServerNumber,
+      {
+        undoLabel: `Point Side ${winningSide}`,
+        togglePlayerBoxesFor: curServingSide === winningSide ? winningSide : undefined,
+      }
     );
   };
 
@@ -1068,7 +1221,7 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
         liveGameRef.current?.matchId === activeMatch.id &&
         liveGameRef.current.gameNumber === activeGNum
           ? liveGameRef.current.serverNumber
-          : (currentGame?.server_number ?? 2);
+          : (currentGame?.server_number ?? initialServerNumber);
 
       const finalGamesList = activeMatch.games.some((g) => g.game_number === activeGNum)
         ? activeMatch.games.map((g) =>
@@ -1811,9 +1964,33 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
               </div>
             </div>
 
+            {!isMatchStarted && activeMatch.status !== 'Completed' && (
+              <div className="rounded-[16px] bg-[#E4FF1A]/15 border-2 border-[#E4FF1A] px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5 text-sm">
+                  <Lock className="h-4 w-4 text-[#E4FF1A] shrink-0" />
+                  <div>
+                    <div className="font-semibold text-white">
+                      Scoring is locked until you start the match
+                    </div>
+                    <div className="text-xs text-[#B1E4E3]">
+                      Tap <span className="font-semibold text-[#E4FF1A]">Start Match</span> when both sides are ready on court.
+                    </div>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleStartMatch}
+                  className="inline-flex h-10 items-center gap-1.5 rounded-full bg-[#E4FF1A] px-5 text-xs font-bold text-[#272838] hover:brightness-95 cursor-pointer"
+                >
+                  <Play className="h-3.5 w-3.5 fill-current" />
+                  Start Match
+                </button>
+              </div>
+            )}
+
             {(() => {
               const sSide = currentGame?.serving_side ?? 'A';
-              const sNum = currentGame?.server_number ?? 2;
+              const sNum = currentGame?.server_number ?? initialServerNumber;
               const sA = currentGame?.score_a ?? 0;
               const sB = currentGame?.score_b ?? 0;
               const callA = sSide === 'A' ? sA : sB;
@@ -1823,20 +2000,30 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
                   <div className="flex items-center gap-2.5">
                     <span className="label-caps text-[#B1E4E3]">Pickleball Call</span>
                     <span className="font-mono-num text-base font-bold text-[#E4FF1A]">
-                      {callA} – {callB} – {sNum}
+                      {isDoubles ? `${callA} – ${callB} – ${sNum}` : `${callA} – ${callB}`}
                     </span>
                   </div>
-                  <div className="text-[#B1E4E3] font-medium flex items-center gap-2.5">
+                  <div className="text-[#B1E4E3] font-medium flex flex-wrap items-center gap-2">
                     <span>
                       Serving:{' '}
                       <span className="font-bold text-white">
-                        Side {sSide} · Server {sNum}
+                        Side {sSide}
+                        {isDoubles ? ` · Server ${sNum}` : ''}
                       </span>
                     </span>
                     <button
                       type="button"
-                      onClick={() => setSidesSwapped((v) => !v)}
-                      className="inline-flex h-7 items-center gap-1 rounded-full border border-[#3B3C55] bg-[#272838] px-2.5 text-[11px] font-semibold text-[#B1E4E3] hover:border-[#E4FF1A] hover:text-white cursor-pointer"
+                      disabled={!isMatchStarted || undoStack.length === 0}
+                      onClick={handleUndo}
+                      className="inline-flex h-8 items-center gap-1.5 rounded-full border border-[#3B3C55] bg-[#272838] px-3 text-[11px] font-semibold text-white hover:border-[#E4FF1A] hover:text-[#E4FF1A] cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                    >
+                      <Undo2 className="h-3.5 w-3.5" />
+                      Undo{undoStack.length > 0 ? ` (${undoStack.length})` : ''}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleToggleSwapEnds()}
+                      className="inline-flex h-8 items-center gap-1 rounded-full border border-[#3B3C55] bg-[#272838] px-3 text-[11px] font-semibold text-[#B1E4E3] hover:border-[#E4FF1A] hover:text-white cursor-pointer"
                     >
                       <ArrowLeftRight className="h-3 w-3 text-[#E4FF1A]" />
                       {sidesSwapped ? 'Ends Swapped' : 'Swap Ends'}
@@ -1847,24 +2034,35 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
             })()}
 
             {courtChangeAlertVisible && (
-              <div className="rounded-[16px] bg-[#E4FF1A] text-[#272838] px-4 py-3 flex flex-wrap items-center justify-between gap-3 border-2 border-white">
+              <div
+                role="button"
+                tabIndex={0}
+                onClick={() => handleToggleSwapEnds({ dismissAlert: true })}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    handleToggleSwapEnds({ dismissAlert: true });
+                  }
+                }}
+                className="rounded-[16px] bg-[#E4FF1A] text-[#272838] px-4 py-3 flex flex-wrap items-center justify-between gap-3 border-2 border-white cursor-pointer hover:brightness-95 transition"
+              >
                 <div className="flex items-center gap-2.5">
                   <ArrowLeftRight className="h-5 w-5 shrink-0" />
                   <div>
                     <div className="font-display text-sm font-bold">
-                      6 Points Reached — Change Court Sides!
+                      6 Points Reached — Tap to Change Court Sides!
                     </div>
                     <div className="text-xs font-medium text-[#272838]/80">
-                      Players switch court ends at 6 points. Swap the scoring boxes to match their new sides.
+                      Players switch court ends at 6 points. Click anywhere on this box to swap ends.
                     </div>
                   </div>
                 </div>
                 <div className="flex items-center gap-2">
                   <button
                     type="button"
-                    onClick={() => {
-                      setSidesSwapped((v) => !v);
-                      setCourtChangeAlertVisible(false);
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      handleToggleSwapEnds({ dismissAlert: true });
                     }}
                     className="inline-flex h-9 items-center gap-1.5 rounded-full bg-[#272838] px-4 text-xs font-bold text-[#E4FF1A] cursor-pointer"
                   >
@@ -1873,7 +2071,10 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
                   </button>
                   <button
                     type="button"
-                    onClick={() => setCourtChangeAlertVisible(false)}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setCourtChangeAlertVisible(false);
+                    }}
                     className="h-9 rounded-full border border-[#272838]/30 px-3 text-xs font-semibold text-[#272838] cursor-pointer"
                   >
                     Dismiss
@@ -1893,6 +2094,8 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
                       onClick={() => {
                         setActiveGameNumber(g.game_number);
                         setSidesSwapped(false);
+                        setPlayerSwappedA(false);
+                        setPlayerSwappedB(false);
                         setCourtChangeAlertVisible(false);
                       }}
                       className={`px-3 py-1 rounded-[8px] text-xs font-semibold font-mono-num cursor-pointer ${
@@ -1912,6 +2115,7 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
               {(sidesSwapped ? (['B', 'A'] as const) : (['A', 'B'] as const)).map((side) => {
                 const isSideA = side === 'A';
                 const isServing = (currentGame?.serving_side ?? 'A') === side;
+                const sNum = currentGame?.server_number ?? initialServerNumber;
                 const scoreValue = isSideA
                   ? (currentGame?.score_a ?? 0)
                   : (currentGame?.score_b ?? 0);
@@ -1920,12 +2124,44 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
                   : activeMatch.participantB?.entry;
                 const deltaA = isSideA ? -1 : 0;
                 const deltaB = isSideA ? 0 : -1;
+                const playersSwapped = isSideA ? playerSwappedA : playerSwappedB;
+                const rawPlayers = entry?.players ?? [];
+                const orderedNames =
+                  rawPlayers.length >= 2
+                    ? playersSwapped
+                      ? [
+                          rawPlayers[1].display_name || `${rawPlayers[1].first_name} ${rawPlayers[1].last_name}`.trim(),
+                          rawPlayers[0].display_name || `${rawPlayers[0].first_name} ${rawPlayers[0].last_name}`.trim(),
+                        ]
+                      : [
+                          rawPlayers[0].display_name || `${rawPlayers[0].first_name} ${rawPlayers[0].last_name}`.trim(),
+                          rawPlayers[1].display_name || `${rawPlayers[1].first_name} ${rawPlayers[1].last_name}`.trim(),
+                        ]
+                    : rawPlayers.map(
+                        (p) => p.display_name || `${p.first_name} ${p.last_name}`.trim()
+                      );
+                // Even score serves from Right (Deuce) court, odd score from Left (Ad) court
+                const activeServerBox: 'right' | 'left' = scoreValue % 2 === 0 ? 'right' : 'left';
+
+                let actionLabel = 'Tap Box · Won Rally (+1)';
+                if (!isMatchStarted) {
+                  actionLabel = 'Start Match to Score';
+                } else if (scoringType === 'Side-out') {
+                  if (isServing) {
+                    actionLabel = 'Tap · Point (+1)';
+                  } else if (isDoubles && sNum === 1) {
+                    actionLabel = `Tap · Fault → Server 2`;
+                  } else {
+                    actionLabel = 'Tap · Side-Out (No Point)';
+                  }
+                }
 
                 return (
                   <div
                     key={side}
                     role="button"
-                    tabIndex={0}
+                    aria-disabled={!isMatchStarted}
+                    tabIndex={isMatchStarted ? 0 : -1}
                     onClick={() => handlePointForSide(side)}
                     onKeyDown={(e) => {
                       if (e.key === 'Enter' || e.key === ' ') {
@@ -1933,26 +2169,65 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
                         handlePointForSide(side);
                       }
                     }}
-                    className={`rounded-[18px] bg-[#1B1C28] p-4 border space-y-3 cursor-pointer select-none transition-transform active:scale-[0.99] hover:border-[#E4FF1A] ${
-                      isServing ? 'border-[#E4FF1A]/80 ring-1 ring-[#E4FF1A]/30' : 'border-[#3B3C55]'
+                    className={`rounded-[18px] bg-[#1B1C28] p-4 border space-y-3 select-none transition-all ${
+                      !isMatchStarted
+                        ? 'opacity-60 cursor-not-allowed border-[#3B3C55]'
+                        : isServing
+                          ? 'cursor-pointer active:scale-[0.99] border-[#E4FF1A]/80 ring-1 ring-[#E4FF1A]/30 hover:border-[#E4FF1A]'
+                          : 'cursor-pointer active:scale-[0.99] border-[#3B3C55] hover:border-[#B1E4E3]'
                     }`}
                   >
-                    <div className="flex items-center justify-between">
+                    <div className="flex items-center justify-between gap-2">
                       <span className="label-caps text-[#B1E4E3]">Side {side}</span>
-                      {isServing && (
+                      {isServing ? (
                         <span className="label-caps text-[#E4FF1A]">
-                          Serving (Server {currentGame?.server_number ?? 2})
+                          {isDoubles ? `Serving (Server ${sNum})` : 'Serving'}
                         </span>
+                      ) : (
+                        <span className="label-caps text-[#8B8FA8]">Receiving</span>
                       )}
                     </div>
-                    <div className="text-lg font-semibold text-white">
-                      <EntryPlayers
-                        entry={entry}
-                        fallback={`Side ${side}`}
-                        layout="stacked"
-                        tone="dark"
-                      />
-                    </div>
+
+                    {isDoubles && orderedNames.length >= 2 ? (
+                      <div className="grid grid-cols-2 gap-2">
+                        {(
+                          [
+                            { box: 'left' as const, label: 'Left (Odd)', name: orderedNames[1] },
+                            { box: 'right' as const, label: 'Right (Even)', name: orderedNames[0] },
+                          ] as const
+                        ).map(({ box, label, name }) => {
+                          const isBoxServing = isServing && activeServerBox === box;
+                          return (
+                            <div
+                              key={box}
+                              className={`rounded-[12px] px-2.5 py-2 border text-center ${
+                                isBoxServing
+                                  ? 'bg-[#E4FF1A]/15 border-[#E4FF1A]'
+                                  : 'bg-[#272838]/70 border-[#3B3C55]'
+                              }`}
+                            >
+                              <div className="text-[9.5px] uppercase tracking-wider font-semibold text-[#B1E4E3]">
+                                {label}
+                                {isBoxServing ? ' · SRV' : ''}
+                              </div>
+                              <div className="text-sm font-semibold text-white truncate mt-0.5">
+                                {name}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    ) : (
+                      <div className="text-lg font-semibold text-white">
+                        <EntryPlayers
+                          entry={entry}
+                          fallback={`Side ${side}`}
+                          layout="stacked"
+                          tone="dark"
+                        />
+                      </div>
+                    )}
+
                     <div
                       className={`stat-num text-[76px] leading-none text-center py-1 ${
                         isSideA ? 'text-[#E4FF1A]' : 'text-white'
@@ -1963,20 +2238,27 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
                     <div className="flex items-center justify-between gap-2 pt-1">
                       <span
                         className={`flex-1 inline-flex h-11 items-center justify-center rounded-full text-xs font-bold ${
-                          isSideA
-                            ? 'bg-[#E4FF1A] text-[#272838]'
-                            : 'bg-[#127475] text-white'
+                          !isMatchStarted
+                            ? 'bg-[#272838] text-[#8B8FA8] border border-[#3B3C55]'
+                            : scoringType === 'Side-out' && !isServing
+                              ? 'bg-[#127475] text-white'
+                              : isSideA
+                                ? 'bg-[#E4FF1A] text-[#272838]'
+                                : 'bg-[#127475] text-white'
                         }`}
                       >
-                        Tap Box · Won Rally (+1)
+                        {actionLabel}
                       </span>
                       <button
                         type="button"
+                        disabled={!isMatchStarted}
                         onClick={(e) => {
                           e.stopPropagation();
-                          recordRallyAction('Correction', deltaA, deltaB);
+                          recordRallyAction('Correction', deltaA, deltaB, undefined, undefined, {
+                            undoLabel: `-1 Side ${side}`,
+                          });
                         }}
-                        className="h-11 px-4 rounded-full bg-[#272838] border border-[#3B3C55] text-sm font-semibold text-white hover:border-[#E4FF1A] cursor-pointer"
+                        className="h-11 px-4 rounded-full bg-[#272838] border border-[#3B3C55] text-sm font-semibold text-white hover:border-[#E4FF1A] cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                       >
                         -1
                       </button>
@@ -1986,24 +2268,35 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
               })}
             </div>
 
-            <div className="flex flex-wrap items-center justify-end gap-2 pt-2 border-t border-[#3B3C55]">
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#3B3C55]">
               <button
                 type="button"
-                disabled={endingMatch}
-                onClick={handleEndMatch}
-                className="inline-flex h-11 items-center gap-2 rounded-full bg-[#E4FF1A] px-5 text-xs font-semibold text-[#272838] cursor-pointer disabled:opacity-60"
+                disabled={!isMatchStarted || undoStack.length === 0}
+                onClick={handleUndo}
+                className="inline-flex h-11 items-center gap-2 rounded-full border border-[#3B3C55] bg-[#1B1C28] px-5 text-xs font-semibold text-white hover:border-[#E4FF1A] cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
               >
-                <CheckCircle2 className="h-4 w-4" />
-                {endingMatch ? 'Saving…' : 'End Match & Save'}
+                <Undo2 className="h-4 w-4 text-[#E4FF1A]" />
+                Undo Last Action{undoStack.length > 0 ? ` (${undoStack.length})` : ''}
               </button>
-              <button
-                type="button"
-                onClick={() => handleReleaseCourt()}
-                className="inline-flex h-11 items-center gap-2 rounded-full bg-[#127475] px-5 text-xs font-semibold text-white cursor-pointer"
-              >
-                <DoorOpen className="h-4 w-4" />
-                Players Left · Release Court
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={endingMatch}
+                  onClick={handleEndMatch}
+                  className="inline-flex h-11 items-center gap-2 rounded-full bg-[#E4FF1A] px-5 text-xs font-semibold text-[#272838] cursor-pointer disabled:opacity-60"
+                >
+                  <CheckCircle2 className="h-4 w-4" />
+                  {endingMatch ? 'Saving…' : 'End Match & Save'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleReleaseCourt()}
+                  className="inline-flex h-11 items-center gap-2 rounded-full bg-[#127475] px-5 text-xs font-semibold text-white cursor-pointer"
+                >
+                  <DoorOpen className="h-4 w-4" />
+                  Players Left · Release Court
+                </button>
+              </div>
             </div>
           </section>
         )}
