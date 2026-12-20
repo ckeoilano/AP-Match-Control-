@@ -214,8 +214,8 @@ export const LiveBoardPage: React.FC<LiveBoardPageProps> = ({ slug }) => {
       const court = courtMap.get(c.court_id);
       const courtName = court?.name ?? 'Court';
       const courtNumberLabel = formatCourtNumber(courtName, court?.display_order ?? 0);
-      const sA = resolveMatchSide(m.participantA, poolMap, matchMap);
-      const sB = resolveMatchSide(m.participantB, poolMap, matchMap);
+      const sA = resolveMatchSide(m.participantA, poolMap, matchMap, true);
+      const sB = resolveMatchSide(m.participantB, poolMap, matchMap, true);
       const categoryName = m.event?.category?.name ?? '';
       const divisionName = m.event?.division?.name ?? '';
       const stageTag = formatStageTag(m.stage);

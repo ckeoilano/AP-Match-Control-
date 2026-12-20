@@ -180,6 +180,7 @@ interface TournamentContextValue {
   publishMatchUmpirePatch: (patch: LiveMatchUmpirePatchPayload) => void;
   publishCallAlert: (alert: LiveCallAlertPayload) => void;
   notifyTournamentReset: () => void;
+  notifyRosterUpdated: () => void;
   enqueueOrSendScoreEvent: (
     event: Omit<ScoreEvent, 'id' | 'created_at' | 'updated_at'>
   ) => Promise<boolean>;
@@ -289,6 +290,7 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
   const inFlightLiveFetchRef = useRef<{ tid: string; promise: Promise<void> } | null>(null);
   const knownMatchIdsRef = useRef<Set<string>>(new Set());
   const knownEntryIdsRef = useRef<Set<string>>(new Set());
+  const knownPlayerIdsRef = useRef<Set<string>>(new Set());
   const knownEventIdsRef = useRef<Set<string>>(new Set());
   const knownScheduleVersionIdsRef = useRef<Set<string>>(new Set());
   const resolvedMissingEntryIdsRef = useRef<Set<string>>(new Set());
@@ -1000,7 +1002,10 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
 
     const playerIds = Array.from(new Set(epRows.map((ep) => ep.player_id)));
     const plRes = await fetchInChunks<Player>('players', 'id', playerIds);
-    if (!plRes.hadError) setPlayers(plRes.rows);
+    if (!plRes.hadError) {
+      knownPlayerIdsRef.current = new Set(plRes.rows.map((p) => p.id));
+      setPlayers(plRes.rows);
+    }
 
     // Recover display names from player_import_rows once per session for authenticated staff
     const epEntrySet = new Set(epRows.map((ep) => ep.entry_id));
@@ -1805,6 +1810,24 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     }, 350);
   }, [refreshActiveTournament]);
 
+  const notifyRosterUpdated = useCallback(() => {
+    const ch = realtimeChannelRef.current as
+      | { send?: (msg: { type: 'broadcast'; event: string; payload: unknown }) => Promise<unknown> | void }
+      | null;
+    if (ch && typeof ch.send === 'function') {
+      void ch.send({
+        type: 'broadcast',
+        event: 'roster_updated',
+        payload: { at: new Date().toISOString() },
+      });
+    }
+    try {
+      broadcastTabChannelRef.current?.postMessage({ kind: 'roster_updated' });
+    } catch {
+      // ignore BroadcastChannel errors in unsupported contexts
+    }
+  }, []);
+
   const scheduleLiveDeltaRefresh = useCallback(
     (tid: string) => {
       if (realtimeLiveDeltaTimerRef.current !== null) {
@@ -1968,6 +1991,8 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
           if ('kind' in msg && msg.kind === 'reset') {
             applyLocalTournamentReset(tid);
             scheduleRealtimeRefresh();
+          } else if ('kind' in msg && msg.kind === 'roster_updated') {
+            scheduleRealtimeRefresh();
           } else if ('kind' in msg && msg.kind === 'match_umpire' && msg.data) {
             applyLiveMatchUmpirePatch(msg.data as LiveMatchUmpirePatchPayload);
           } else if ('kind' in msg && msg.kind === 'umpire' && msg.data) {
@@ -2010,6 +2035,22 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       return !evId || knownEventIdsRef.current.has(evId);
     };
 
+    const belongsToKnownEntry = (payload: { new?: unknown; old?: unknown }) => {
+      if (knownEntryIdsRef.current.size === 0) return true;
+      const newId = (payload?.new as { entry_id?: string } | undefined)?.entry_id;
+      const oldId = (payload?.old as { entry_id?: string } | undefined)?.entry_id;
+      const entId = newId || oldId;
+      return !entId || knownEntryIdsRef.current.has(entId);
+    };
+
+    const belongsToKnownPlayer = (payload: { new?: unknown; old?: unknown }) => {
+      if (knownPlayerIdsRef.current.size === 0) return true;
+      const newId = (payload?.new as { id?: string } | undefined)?.id;
+      const oldId = (payload?.old as { id?: string } | undefined)?.id;
+      const pid = newId || oldId;
+      return !pid || knownPlayerIdsRef.current.has(pid);
+    };
+
     const channel = supabase
       .channel(`tournament:${tid}`, {
         config: { broadcast: { self: false } },
@@ -2046,6 +2087,9 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         applyLocalTournamentReset(tid);
         scheduleRealtimeRefresh();
       })
+      .on('broadcast', { event: 'roster_updated' }, () => {
+        scheduleRealtimeRefresh();
+      })
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'pools', filter: `tournament_id=eq.${tid}` },
@@ -2067,6 +2111,20 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         'postgres_changes',
         { event: '*', schema: 'public', table: 'entries', filter: `tournament_id=eq.${tid}` },
         scheduleRealtimeRefresh
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'entry_players' },
+        (payload) => {
+          if (belongsToKnownEntry(payload)) scheduleRealtimeRefresh();
+        }
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'players' },
+        (payload) => {
+          if (belongsToKnownPlayer(payload)) scheduleRealtimeRefresh();
+        }
       )
       .on(
         'postgres_changes',
@@ -2717,6 +2775,7 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         publishMatchUmpirePatch,
         publishCallAlert,
         notifyTournamentReset,
+        notifyRosterUpdated,
         enqueueOrSendScoreEvent,
         syncWithBackup,
         flushOfflineQueue,

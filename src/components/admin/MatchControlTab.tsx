@@ -73,6 +73,7 @@ export const MatchControlTab: React.FC = () => {
     syncWithBackup,
     flushOfflineQueue,
     notifyTournamentReset,
+    notifyRosterUpdated,
     logActivity,
   } = useTournament();
 
@@ -159,8 +160,8 @@ export const MatchControlTab: React.FC = () => {
 
       const localPoolMap = new Map(pools.map((p) => [p.id, p]));
       const localMatchMap = new Map(matches.map((m) => [m.id, m]));
-      const sA = resolveMatchSide(match.participantA, localPoolMap, localMatchMap);
-      const sB = resolveMatchSide(match.participantB, localPoolMap, localMatchMap);
+      const sA = resolveMatchSide(match.participantA, localPoolMap, localMatchMap, true);
+      const sB = resolveMatchSide(match.participantB, localPoolMap, localMatchMap, true);
 
       const categoryName = match.event?.category?.name ?? '';
       const divisionName = match.event?.division?.name ?? '';
@@ -658,23 +659,36 @@ export const MatchControlTab: React.FC = () => {
   const handleSaveUmpireEdit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingUmpireId || !editName.trim()) return;
+    const trimmedName = editName.trim();
     setSavingEdit(true);
     setUmpError(null);
     try {
-      const { error } = await supabase
+      const { data: updatedRow, error } = await supabase
         .from('umpires')
         .update({
-          display_name: editName.trim(),
+          display_name: trimmedName,
           contact_number: editPhone.trim() || null,
           is_head_umpire: editHead,
           status: editStatus,
         })
-        .eq('id', editingUmpireId);
+        .eq('id', editingUmpireId)
+        .select('id')
+        .maybeSingle();
 
       if (error) {
         setUmpError(`Unable to update umpire: ${error.message}`);
         return;
       }
+      if (!updatedRow) {
+        setUmpError('Unable to update umpire. Check your permissions and try again.');
+        return;
+      }
+
+      publishUmpirePatch({
+        umpireId: editingUmpireId,
+        displayName: trimmedName,
+        status: editStatus,
+      });
 
       await logActivity({
         tournamentId: activeTournament.id,
@@ -683,16 +697,10 @@ export const MatchControlTab: React.FC = () => {
         entityType: 'umpires',
         entityId: editingUmpireId,
         newData: {
-          display_name: editName.trim(),
+          display_name: trimmedName,
           status: editStatus,
           is_head_umpire: editHead,
         },
-      });
-
-      publishUmpirePatch({
-        umpireId: editingUmpireId,
-        displayName: editName.trim(),
-        status: editStatus,
       });
 
       setEditingUmpireId(null);
@@ -1057,6 +1065,7 @@ export const MatchControlTab: React.FC = () => {
         newData: { side_a_entry_id: finalEntryAId, side_b_entry_id: finalEntryBId },
       });
 
+      notifyRosterUpdated();
       await refreshActiveTournament();
       setEditingPlayersMatchId(null);
       setPlayersSuccessNotice(`Updated players for Match #${targetMatch.match_number}.`);

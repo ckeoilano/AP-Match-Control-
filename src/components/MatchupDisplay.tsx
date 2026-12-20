@@ -7,6 +7,17 @@ export function extractEntryPlayerNames(
   fallbackLabel?: string | null,
   preferFullName = false
 ): string[] {
+  const customTeamName = entry?.team_name?.trim();
+  if (customTeamName) {
+    if (customTeamName.includes('/')) {
+      const parts = customTeamName
+        .split(/\s*\/\s*/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      if (parts.length > 1) return parts;
+    }
+    return [customTeamName];
+  }
   if (entry?.players && entry.players.length > 0) {
     return entry.players.map((p) => {
       const fullName = [p.first_name, p.middle_name, p.last_name]

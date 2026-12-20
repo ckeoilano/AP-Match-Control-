@@ -37,6 +37,7 @@ export const PlayersImportTab: React.FC = () => {
     players,
     entries,
     refreshActiveTournament,
+    notifyRosterUpdated,
     logActivity,
   } = useTournament();
 
@@ -55,6 +56,20 @@ export const PlayersImportTab: React.FC = () => {
   const [editTeamName, setEditTeamName] = useState('');
   const [editPartnerId, setEditPartnerId] = useState('');
   const [editSeed, setEditSeed] = useState('');
+  const [editPlayersDraft, setEditPlayersDraft] = useState<
+    Array<{
+      id: string;
+      firstName: string;
+      middleName: string;
+      lastName: string;
+      originalFirst: string;
+      originalMiddle: string;
+      originalLast: string;
+      originalDisplay: string;
+    }>
+  >([]);
+  const [editModalError, setEditModalError] = useState<string | null>(null);
+  const [savingEdit, setSavingEdit] = useState(false);
 
   // Quick manual entry form
   const [manualEventId, setManualEventId] = useState('');
@@ -585,65 +600,202 @@ export const PlayersImportTab: React.FC = () => {
     setEditTeamName(ent.team_name ?? '');
     setEditPartnerId(ent.players[1]?.id ?? '');
     setEditSeed(ent.seed ? String(ent.seed) : '');
+    setEditPlayersDraft(
+      ent.players.map((p) => ({
+        id: p.id,
+        firstName: p.first_name ?? '',
+        middleName: p.middle_name ?? '',
+        lastName: p.last_name ?? '',
+        originalFirst: p.first_name ?? '',
+        originalMiddle: p.middle_name ?? '',
+        originalLast: p.last_name ?? '',
+        originalDisplay: p.display_name ?? '',
+      }))
+    );
+    setEditModalError(null);
   };
 
   const saveEditEntry = async () => {
-    if (!editingEntry) return;
+    if (!editingEntry || savingEdit) return;
+    setEditModalError(null);
+
     const prevEventId = editingEntry.event_id;
+    const prevPartnerId = editingEntry.players[1]?.id ?? '';
+    const eventChanged = prevEventId !== editEventId;
+    const partnerChanged = Boolean(editPartnerId) && prevPartnerId !== editPartnerId;
+    const structuralChange = eventChanged || partnerChanged;
 
-    await supabase
-      .from('entries')
-      .update({
-        event_id: editEventId,
-        team_name: editTeamName.trim() || null,
-        seed: editSeed ? parseInt(editSeed, 10) : null,
-        admin_remarks: 'Modified after initial registration — lineup/schedule flagged for review.',
-      })
-      .eq('id', editingEntry.id);
+    // Validate edited player names (skip partner if it is being swapped out)
+    const playersToUpdate = editPlayersDraft.filter((p, idx) => {
+      if (idx === 1 && partnerChanged) return false;
+      return (
+        p.firstName.trim() !== p.originalFirst.trim() ||
+        p.middleName.trim() !== p.originalMiddle.trim() ||
+        p.lastName.trim() !== p.originalLast.trim()
+      );
+    });
 
-    if (editPartnerId && editingEntry.players[1]?.id !== editPartnerId) {
-      if (editingEntry.players[1]?.id) {
-        await supabase
-          .from('entry_players')
-          .update({ player_id: editPartnerId })
-          .eq('entry_id', editingEntry.id)
-          .eq('position', 2);
-      } else {
-        const partnerPayload = {
-          entry_id: editingEntry.id,
-          player_id: editPartnerId,
-          position: 2,
-          is_primary_contact: false,
-        };
-        const { error: partnerErr } = await supabase.from('entry_players').insert(partnerPayload);
-        if (partnerErr && partnerErr.code === '23502') {
-          await supabase.from('entry_players').insert({
-            ...partnerPayload,
-            tournament_id: activeTournament.id,
-          });
-        }
+    for (const p of playersToUpdate) {
+      if (!p.firstName.trim() || !p.lastName.trim()) {
+        setEditModalError('Each player must have both a first name and a last name.');
+        return;
       }
     }
 
-    const affectedEventIds = Array.from(new Set([prevEventId, editEventId]));
-    await supabase
-      .from('events')
-      .update({ status: 'Setup' })
-      .in('id', affectedEventIds);
+    setSavingEdit(true);
+    try {
+      // 1. Save any edited player names in the `players` table
+      for (const p of playersToUpdate) {
+        const fn = p.firstName.trim();
+        const mn = p.middleName.trim();
+        const ln = p.lastName.trim();
+        const nextDisplayName = `${fn[0].toUpperCase()}. ${ln}`;
+        const { data: updatedPlayer, error: playerErr } = await supabase
+          .from('players')
+          .update({
+            first_name: fn,
+            middle_name: mn || null,
+            last_name: ln,
+            display_name: nextDisplayName,
+          })
+          .eq('id', p.id)
+          .select('id')
+          .maybeSingle();
 
-    await logActivity({
-      tournamentId: activeTournament.id,
-      actorUserId: profile?.id,
-      action: 'EDIT_ENTRY_FLAGGED_REVIEW',
-      entityType: 'entries',
-      entityId: editingEntry.id,
-      previousData: { event_id: prevEventId },
-      newData: { event_id: editEventId, partner_id: editPartnerId || null },
-    });
+        if (playerErr) {
+          setEditModalError(`Failed to update player name: ${playerErr.message}`);
+          return;
+        }
+        if (!updatedPlayer) {
+          setEditModalError('Could not update player name. Check your permissions and try again.');
+          return;
+        }
+      }
 
-    setEditingEntry(null);
-    setImportSummary('Entry updated. Affected draws and schedules have been flagged for review.');
-    await refreshActiveTournament();
+      // 2. Compute team_name so edited player names are never masked by a stale auto-filled team_name
+      const prevTeamTrimmed = (editingEntry.team_name ?? '').trim();
+      const userEditedTeamName = editTeamName.trim() !== prevTeamTrimmed;
+      let nextTeamName: string | null = editTeamName.trim() || null;
+
+      if (!userEditedTeamName && playersToUpdate.length > 0 && prevTeamTrimmed) {
+        const oldFullJoined = editingEntry.players
+          .map((p) =>
+            [p.first_name, p.middle_name, p.last_name]
+              .filter((part) => Boolean(part && part.trim()))
+              .join(' ')
+              .trim()
+          )
+          .filter(Boolean)
+          .join(' / ');
+        const oldDisplayJoined = editingEntry.players
+          .map((p) => p.display_name?.trim() || `${p.first_name} ${p.last_name}`.trim())
+          .filter(Boolean)
+          .join(' / ');
+        const matchedOldAutoName =
+          prevTeamTrimmed.toLowerCase() === oldFullJoined.toLowerCase() ||
+          prevTeamTrimmed.toLowerCase() === oldDisplayJoined.toLowerCase();
+        if (matchedOldAutoName) {
+          nextTeamName = null;
+        }
+      }
+
+      const entryPatch: Record<string, unknown> = {
+        event_id: editEventId,
+        team_name: nextTeamName,
+        seed: editSeed ? parseInt(editSeed, 10) : null,
+      };
+      if (structuralChange) {
+        entryPatch.admin_remarks =
+          'Modified after initial registration — lineup/schedule flagged for review.';
+      }
+
+      const { data: updatedEntry, error: entryErr } = await supabase
+        .from('entries')
+        .update(entryPatch)
+        .eq('id', editingEntry.id)
+        .select('id')
+        .maybeSingle();
+
+      if (entryErr) {
+        setEditModalError(`Failed to update entry: ${entryErr.message}`);
+        return;
+      }
+      if (!updatedEntry) {
+        setEditModalError('Could not update entry. Check your permissions and try again.');
+        return;
+      }
+
+      if (partnerChanged) {
+        if (editingEntry.players[1]?.id) {
+          const { error: epUpdErr } = await supabase
+            .from('entry_players')
+            .update({ player_id: editPartnerId })
+            .eq('entry_id', editingEntry.id)
+            .eq('position', 2);
+          if (epUpdErr) {
+            setEditModalError(`Failed to update partner: ${epUpdErr.message}`);
+            return;
+          }
+        } else {
+          const partnerPayload = {
+            entry_id: editingEntry.id,
+            player_id: editPartnerId,
+            position: 2,
+            is_primary_contact: false,
+          };
+          const { error: partnerErr } = await supabase.from('entry_players').insert(partnerPayload);
+          if (partnerErr && partnerErr.code === '23502') {
+            const retryRes = await supabase.from('entry_players').insert({
+              ...partnerPayload,
+              tournament_id: activeTournament.id,
+            });
+            if (retryRes.error) {
+              setEditModalError(`Failed to add partner: ${retryRes.error.message}`);
+              return;
+            }
+          } else if (partnerErr) {
+            setEditModalError(`Failed to add partner: ${partnerErr.message}`);
+            return;
+          }
+        }
+      }
+
+      if (structuralChange) {
+        const affectedEventIds = Array.from(new Set([prevEventId, editEventId]));
+        await supabase.from('events').update({ status: 'Setup' }).in('id', affectedEventIds);
+      }
+
+      await logActivity({
+        tournamentId: activeTournament.id,
+        actorUserId: profile?.id,
+        action: structuralChange ? 'EDIT_ENTRY_FLAGGED_REVIEW' : 'EDIT_ENTRY_NAME',
+        entityType: 'entries',
+        entityId: editingEntry.id,
+        previousData: { event_id: prevEventId, team_name: editingEntry.team_name },
+        newData: {
+          event_id: editEventId,
+          team_name: nextTeamName,
+          partner_id: editPartnerId || null,
+          updated_players: playersToUpdate.map((p) => ({
+            id: p.id,
+            first_name: p.firstName.trim(),
+            last_name: p.lastName.trim(),
+          })),
+        },
+      });
+
+      notifyRosterUpdated();
+      await refreshActiveTournament();
+      setEditingEntry(null);
+      setEditModalError(null);
+      setImportSummary(
+        structuralChange
+          ? 'Entry updated. Affected draws and schedules have been flagged for review.'
+          : 'Player/team name updated live across Schedule, Match Control, and Live Display.'
+      );
+    } finally {
+      setSavingEdit(false);
+    }
   };
 
   const deleteEntry = async (ent: HydratedEntry) => {
@@ -1203,7 +1355,7 @@ export const PlayersImportTab: React.FC = () => {
                                         className="inline-flex items-center gap-1 font-semibold text-[#127475] hover:underline cursor-pointer"
                                       >
                                         <Edit3 className="h-3.5 w-3.5" />
-                                        Reassign
+                                        Edit
                                       </button>
                                       <button
                                         type="button"
@@ -1251,18 +1403,63 @@ export const PlayersImportTab: React.FC = () => {
         </div>
       )}
 
-      {/* Reassign Event / Partner Modal */}
+      {/* Edit Entry / Player Names / Partner Modal */}
       {editingEntry && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#1B1C28]/75 p-4 backdrop-blur-sm">
-          <div className="w-full max-w-md rounded-[28px] bg-white p-7 space-y-4 border border-[#CBE9D3]">
+          <div className="w-full max-w-md max-h-[90vh] overflow-y-auto rounded-[28px] bg-white p-7 space-y-4 border border-[#CBE9D3]">
             <div className="flex items-center gap-2 text-amber-700 text-xs font-semibold">
               <AlertTriangle className="h-4 w-4 shrink-0" />
-              <span>Changing event or partner flags affected draws &amp; schedules for review.</span>
+              <span>Name edits sync live. Changing event or partner flags draws for review.</span>
             </div>
             <h3 className="font-display text-2xl font-semibold tracking-[-0.03em]">
               Edit entry: {editingEntry.label}
             </h3>
+            {editModalError && (
+              <div className="rounded-[14px] border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs font-medium text-red-700">
+                {editModalError}
+              </div>
+            )}
             <div className="space-y-3 text-xs">
+              {editPlayersDraft.length > 0 && (
+                <div className="space-y-2.5 rounded-[16px] border border-[#CBE9D3] bg-[#F8FDF9] p-3">
+                  <div className="label-caps text-[#565A70]">Player Names</div>
+                  {editPlayersDraft.map((p, idx) => (
+                    <div key={p.id} className="space-y-1.5">
+                      <div className="text-[11px] font-semibold text-[#127475]">
+                        Player {idx + 1}
+                      </div>
+                      <div className="grid grid-cols-2 gap-2">
+                        <input
+                          type="text"
+                          value={p.firstName}
+                          onChange={(e) =>
+                            setEditPlayersDraft((prev) =>
+                              prev.map((row) =>
+                                row.id === p.id ? { ...row, firstName: e.target.value } : row
+                              )
+                            )
+                          }
+                          placeholder="First name"
+                          className="h-9 w-full rounded-full border border-[#CBE9D3] bg-white px-3.5"
+                        />
+                        <input
+                          type="text"
+                          value={p.lastName}
+                          onChange={(e) =>
+                            setEditPlayersDraft((prev) =>
+                              prev.map((row) =>
+                                row.id === p.id ? { ...row, lastName: e.target.value } : row
+                              )
+                            )
+                          }
+                          placeholder="Last name"
+                          className="h-9 w-full rounded-full border border-[#CBE9D3] bg-white px-3.5"
+                        />
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
               <div>
                 <label className="block label-caps text-[#565A70] mb-1.5">Reassign Event</label>
                 <select
@@ -1296,11 +1493,14 @@ export const PlayersImportTab: React.FC = () => {
               </div>
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label className="block label-caps text-[#565A70] mb-1.5">Team Name</label>
+                  <label className="block label-caps text-[#565A70] mb-1.5">
+                    Team Name Override
+                  </label>
                   <input
                     type="text"
                     value={editTeamName}
                     onChange={(e) => setEditTeamName(e.target.value)}
+                    placeholder="Optional custom label"
                     className="h-10 w-full rounded-full border border-[#CBE9D3] px-4"
                   />
                 </div>
@@ -1318,17 +1518,28 @@ export const PlayersImportTab: React.FC = () => {
             <div className="flex justify-end gap-2 pt-2">
               <button
                 type="button"
-                onClick={() => setEditingEntry(null)}
-                className="h-10 rounded-full border border-[#CBE9D3] px-5 text-xs font-medium cursor-pointer"
+                disabled={savingEdit}
+                onClick={() => {
+                  setEditingEntry(null);
+                  setEditModalError(null);
+                }}
+                className="h-10 rounded-full border border-[#CBE9D3] px-5 text-xs font-medium cursor-pointer disabled:opacity-50"
               >
                 Cancel
               </button>
               <button
                 type="button"
+                disabled={savingEdit}
                 onClick={saveEditEntry}
-                className="h-10 rounded-full bg-[#E4FF1A] px-5 text-xs font-semibold text-[#272838] cursor-pointer"
+                className="h-10 rounded-full bg-[#E4FF1A] px-5 text-xs font-semibold text-[#272838] cursor-pointer disabled:opacity-50"
               >
-                Save &amp; Flag Draws
+                {savingEdit
+                  ? 'Saving…'
+                  : editEventId !== editingEntry.event_id ||
+                      (Boolean(editPartnerId) &&
+                        editPartnerId !== (editingEntry.players[1]?.id ?? ''))
+                    ? 'Save & Flag Draws'
+                    : 'Save Changes'}
               </button>
             </div>
           </div>
