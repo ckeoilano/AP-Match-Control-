@@ -493,18 +493,26 @@ export function calculatePoolStandings(
       });
     });
 
-  let poolMatches = matches.filter(
-    (m) =>
-      m.pool_id === pool.id &&
-      m.stage === 'Round Robin' &&
-      (m.status === 'Completed' || m.status === 'Pending Signature' || m.status === 'Forfeited')
-  );
+  const isCountableStatus = (status: string) =>
+    status === 'Completed' || status === 'Pending Signature' || status === 'Forfeited';
+
+  let poolMatches = matches.filter((m) => {
+    if (m.stage !== 'Round Robin' || !isCountableStatus(m.status)) return false;
+    if (m.pool_id === pool.id) return true;
+    // Fallback for Round Robin matches whose pool_id wasn't linked yet
+    if (!m.pool_id && m.event_id === eventId) {
+      const a = m.participantA?.entry_id;
+      const b = m.participantB?.entry_id;
+      return Boolean(a && b && statsMap.has(a) && statsMap.has(b));
+    }
+    return false;
+  });
   if (poolMatches.length === 0 && statsMap.size === 2) {
     poolMatches = matches.filter(
       (m) =>
         m.event_id === eventId &&
         m.stage === 'Gold' &&
-        (m.status === 'Completed' || m.status === 'Pending Signature' || m.status === 'Forfeited') &&
+        isCountableStatus(m.status) &&
         Boolean(m.participantA?.entry_id && statsMap.has(m.participantA.entry_id)) &&
         Boolean(m.participantB?.entry_id && statsMap.has(m.participantB.entry_id))
     );
@@ -512,14 +520,35 @@ export function calculatePoolStandings(
 
   const headToHead = new Map<string, number>(); // key: `${winner}|${loser}` -> count
 
+  const ensureStat = (entryId: string) => {
+    let existing = statsMap.get(entryId);
+    if (!existing) {
+      existing = {
+        entryId,
+        played: 0,
+        wins: 0,
+        losses: 0,
+        pointsFor: 0,
+        pointsAgainst: 0,
+        provisional: false,
+      };
+      statsMap.set(entryId, existing);
+    }
+    return existing;
+  };
+
   for (const m of poolMatches) {
     const entryA = m.participantA?.entry_id;
     const entryB = m.participantB?.entry_id;
     if (!entryA || !entryB) continue;
 
-    const statA = statsMap.get(entryA);
-    const statB = statsMap.get(entryB);
-    if (!statA || !statB) continue;
+    // Include manually reassigned court players when the match is explicitly in this pool
+    if (m.pool_id !== pool.id && (!statsMap.has(entryA) || !statsMap.has(entryB))) {
+      continue;
+    }
+
+    const statA = ensureStat(entryA);
+    const statB = ensureStat(entryB);
 
     const isSigned =
       !requireSignature ||
@@ -534,9 +563,13 @@ export function calculatePoolStandings(
 
     let ptsA = 0;
     let ptsB = 0;
+    let gamesWonA = 0;
+    let gamesWonB = 0;
     m.games.forEach((g: MatchGame) => {
       ptsA += g.score_a;
       ptsB += g.score_b;
+      if (g.score_a > g.score_b) gamesWonA += 1;
+      else if (g.score_b > g.score_a) gamesWonB += 1;
     });
 
     statA.played += 1;
@@ -547,7 +580,16 @@ export function calculatePoolStandings(
     statB.pointsAgainst += ptsA;
 
     const winnerId =
-      m.winner_entry_id ?? (ptsA > ptsB ? entryA : ptsB > ptsA ? entryB : null);
+      m.winner_entry_id ??
+      (gamesWonA > gamesWonB
+        ? entryA
+        : gamesWonB > gamesWonA
+          ? entryB
+          : ptsA > ptsB
+            ? entryA
+            : ptsB > ptsA
+              ? entryB
+              : null);
 
     if (winnerId === entryA) {
       statA.wins += 1;

@@ -45,10 +45,13 @@ export const Navbar: React.FC<NavbarProps> = ({ tournament, dark: _dark = false,
         window.location.pathname === targetPath ||
         (targetPath === '/' && window.location.pathname === '/')
       ) {
-        e.preventDefault();
         const el = document.getElementById(hashPart);
-        if (el) el.scrollIntoView({ behavior: 'smooth' });
-        return;
+        if (el) {
+          e.preventDefault();
+          window.history.replaceState({}, '', `${targetPath}#${hashPart}`);
+          el.scrollIntoView({ behavior: 'smooth' });
+          return;
+        }
       }
     }
     e.preventDefault();

@@ -84,6 +84,15 @@ export const TournamentPublicPage: React.FC<TournamentPublicPageProps> = ({
   } | null>(null);
 
   useEffect(() => {
+    if (!initialSection) return;
+    if (initialSection === 'standings') setTab('standings');
+    else if (initialSection === 'bracket' || initialSection === 'lineups') setTab('bracket');
+    else if (initialSection === 'winners') setTab('winners');
+    else if (initialSection === 'player') setTab('player');
+    else if (initialSection === 'schedule') setTab('schedule');
+  }, [initialSection]);
+
+  useEffect(() => {
     loadTournamentBySlug(slug);
   }, [slug, loadTournamentBySlug]);
 
@@ -316,7 +325,14 @@ export const TournamentPublicPage: React.FC<TournamentPublicPageProps> = ({
               <button
                 key={item.id}
                 type="button"
-                onClick={() => setTab(item.id as typeof tab)}
+                onClick={() => {
+                  setTab(item.id as typeof tab);
+                  if (item.id === 'schedule') {
+                    window.history.replaceState({}, '', `${base || '/'}`);
+                  } else {
+                    window.history.replaceState({}, '', `${base || '/'}#${item.id}`);
+                  }
+                }}
                 className={`inline-flex h-9 items-center gap-1.5 rounded-full px-4 text-xs font-semibold whitespace-nowrap cursor-pointer transition-colors ${
                   active
                     ? 'bg-[#272838] text-[#E4FF1A]'
@@ -850,43 +866,112 @@ export const TournamentPublicPage: React.FC<TournamentPublicPageProps> = ({
                   Pool <span className="font-serif-accent">standings</span>
                 </h2>
                 <p className="text-xs text-[#565A70] mt-1">
-                  Tiebreaker order: Wins · Head-to-Head · Point Differential · Total Points Scored
+                  Updates live as matches finish · Tiebreaker order: Wins · Head-to-Head · Point Differential · Total Points Scored
                 </p>
               </div>
-              <select
-                value={standingsEventId}
-                onChange={(e) => setStandingsEventId(e.target.value)}
-                className="h-10 rounded-full border border-[#CBE9D3] bg-[#E4FFE6]/50 px-4 text-sm font-medium"
-              >
-                <option value="all">All Events</option>
-                {events.map((ev) => (
-                  <option key={ev.id} value={ev.id}>
-                    {ev.label}
-                  </option>
-                ))}
-              </select>
+              <div className="flex items-center gap-2">
+                <select
+                  value={standingsEventId}
+                  onChange={(e) => setStandingsEventId(e.target.value)}
+                  className="h-10 rounded-full border border-[#CBE9D3] bg-[#E4FFE6]/50 px-4 text-sm font-medium"
+                >
+                  <option value="all">All Events</option>
+                  {events.map((ev) => (
+                    <option key={ev.id} value={ev.id}>
+                      {ev.label}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  onClick={() => void refreshActiveTournament()}
+                  className="inline-flex h-10 items-center gap-1.5 rounded-full border border-[#CBE9D3] bg-white px-4 text-xs font-semibold text-[#272838] hover:bg-[#E4FFE6] cursor-pointer"
+                >
+                  <RotateCcw className="h-3.5 w-3.5 text-[#127475]" />
+                  Refresh
+                </button>
+              </div>
             </div>
 
-            {pools.length === 0 ? (
-              <div className="rounded-[28px] bg-[#E4FFE6]/50 p-10 text-center border border-[#CBE9D3]">
-                <p className="font-semibold">Standings appear once pool draws are created.</p>
-              </div>
-            ) : (
-              <div className="space-y-5">
-                {pools
-                  .filter((p) => standingsEventId === 'all' || p.event_id === standingsEventId)
-                  .map((pool) => {
+            {(() => {
+              const entryMap = new Map(entries.map((e) => [e.id, e]));
+              const poolMap = new Map(pools.map((p) => [p.id, p]));
+              const matchMap = new Map(matches.map((m) => [m.id, m]));
+              const eventOrder = new Map(events.map((ev, idx) => [ev.id, idx]));
+
+              const visiblePools = pools
+                .filter((p) => standingsEventId === 'all' || p.event_id === standingsEventId)
+                .slice()
+                .sort((a, b) => {
+                  const ea = eventOrder.get(a.event_id) ?? 999;
+                  const eb = eventOrder.get(b.event_id) ?? 999;
+                  if (ea !== eb) return ea - eb;
+                  return a.display_order - b.display_order;
+                });
+
+              const eventsWithPools = new Set(pools.map((p) => p.event_id));
+              const nonPoolEventsWithMatches = events.filter(
+                (ev) =>
+                  (standingsEventId === 'all' || ev.id === standingsEventId) &&
+                  !eventsWithPools.has(ev.id) &&
+                  matches.some((m) => m.event_id === ev.id)
+              );
+
+              if (visiblePools.length === 0 && nonPoolEventsWithMatches.length === 0) {
+                return (
+                  <div className="rounded-[28px] bg-[#E4FFE6]/50 p-10 text-center border border-[#CBE9D3]">
+                    <p className="font-semibold">Standings appear once pool draws or matches are created.</p>
+                  </div>
+                );
+              }
+
+              return (
+                <div className="space-y-5">
+                  {visiblePools.map((pool) => {
                     const ev = events.find((e) => e.id === pool.event_id);
-                    const poolRows = standings.filter((s) => s.pool_id === pool.id);
-                    const entryMap = new Map(entries.map((e) => [e.id, e]));
-                    const peList = poolEntries.filter((pe) => pe.pool_id === pool.id);
+                    const poolRows = standings
+                      .filter((s) => s.pool_id === pool.id)
+                      .slice()
+                      .sort((a, b) => a.rank - b.rank);
+                    const poolEntrySet = new Set(
+                      poolEntries.filter((pe) => pe.pool_id === pool.id).map((pe) => pe.entry_id)
+                    );
+                    const poolMatches = matches
+                      .filter(
+                        (m) =>
+                          m.stage === 'Round Robin' &&
+                          (m.pool_id === pool.id ||
+                            (!m.pool_id &&
+                              m.event_id === pool.event_id &&
+                              Boolean(
+                                m.participantA?.entry_id &&
+                                  m.participantB?.entry_id &&
+                                  poolEntrySet.has(m.participantA.entry_id) &&
+                                  poolEntrySet.has(m.participantB.entry_id)
+                              )))
+                      )
+                      .slice()
+                      .sort((a, b) => a.match_number - b.match_number);
+                    const completedCount = poolMatches.filter(
+                      (m) =>
+                        m.status === 'Completed' ||
+                        m.status === 'Pending Signature' ||
+                        m.status === 'Forfeited'
+                    ).length;
+                    const activeOrDoneMatches = poolMatches.filter(
+                      (m) =>
+                        m.status === 'In Progress' ||
+                        m.status === 'Completed' ||
+                        m.status === 'Pending Signature' ||
+                        m.status === 'Forfeited'
+                    );
 
                     return (
                       <div
                         key={pool.id}
                         className="rounded-[28px] bg-white border border-[#CBE9D3] overflow-hidden"
                       >
-                        <div className="px-7 py-5 bg-[#272838] text-white flex items-center justify-between">
+                        <div className="px-6 sm:px-7 py-4 sm:py-5 bg-[#272838] text-white flex flex-wrap items-center justify-between gap-2">
                           <div>
                             <div className="label-caps text-[#E4FF1A]">
                               {ev?.label ?? 'Event'}
@@ -895,66 +980,254 @@ export const TournamentPublicPage: React.FC<TournamentPublicPageProps> = ({
                               {pool.name}
                             </h3>
                           </div>
-                          <span className="text-xs font-medium text-[#B1E4E3]">
-                            {peList.length} Entries
+                          <div className="text-xs font-medium text-[#B1E4E3] tabular-nums">
+                            {poolRows.length} Entries
+                            {poolMatches.length > 0
+                              ? ` · ${completedCount}/${poolMatches.length} Played`
+                              : ''}
+                          </div>
+                        </div>
+                        <div className="overflow-x-auto">
+                          <table className="w-full text-left text-sm">
+                            <thead className="border-b border-[#CBE9D3] bg-[#E4FFE6]/40 label-caps text-[#565A70]">
+                              <tr>
+                                <th className="px-5 sm:px-6 py-3">Rank</th>
+                                <th className="px-5 sm:px-6 py-3">Player / Pair</th>
+                                <th className="px-3 sm:px-4 py-3 text-right">P</th>
+                                <th className="px-3 sm:px-4 py-3 text-right">W</th>
+                                <th className="px-3 sm:px-4 py-3 text-right">L</th>
+                                <th className="px-3 sm:px-4 py-3 text-right">PF</th>
+                                <th className="px-3 sm:px-4 py-3 text-right">PA</th>
+                                <th className="px-3 sm:px-4 py-3 text-right">Diff</th>
+                                <th className="px-5 sm:px-6 py-3">Notes</th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-[#CBE9D3]">
+                              {poolRows.length === 0 ? (
+                                <tr>
+                                  <td colSpan={9} className="px-6 py-6 text-center text-xs text-[#565A70]">
+                                    No entries assigned to this pool yet.
+                                  </td>
+                                </tr>
+                              ) : (
+                                poolRows.map((row) => {
+                                  const entry = entryMap.get(row.entry_id);
+                                  const diff = row.points_for - row.points_against;
+                                  return (
+                                    <tr key={row.id} className={row.rank === 1 && row.played > 0 ? 'bg-[#E4FFE6]/25' : ''}>
+                                      <td className="px-5 sm:px-6 py-2.5 font-mono-num font-bold">
+                                        #{row.rank}
+                                      </td>
+                                      <td className="px-5 sm:px-6 py-2.5 font-semibold">
+                                        <EntryPlayers
+                                          entry={entry}
+                                          fallback={row.entry_id}
+                                          layout="inline"
+                                        />
+                                      </td>
+                                      <td className="px-3 sm:px-4 py-3 text-right font-mono-num">
+                                        {row.played}
+                                      </td>
+                                      <td className="px-3 sm:px-4 py-3 text-right font-mono-num font-bold text-[#127475]">
+                                        {row.wins}
+                                      </td>
+                                      <td className="px-3 sm:px-4 py-3 text-right font-mono-num">
+                                        {row.losses}
+                                      </td>
+                                      <td className="px-3 sm:px-4 py-3 text-right font-mono-num">
+                                        {row.points_for}
+                                      </td>
+                                      <td className="px-3 sm:px-4 py-3 text-right font-mono-num">
+                                        {row.points_against}
+                                      </td>
+                                      <td className="px-3 sm:px-4 py-3 text-right font-mono-num font-bold">
+                                        {diff > 0 ? `+${diff}` : diff}
+                                      </td>
+                                      <td className="px-5 sm:px-6 py-3 text-xs text-[#565A70]">
+                                        {[
+                                          row.is_provisional ? 'Provisional (unsigned)' : null,
+                                          row.tiebreak_note,
+                                        ]
+                                          .filter(Boolean)
+                                          .join(' · ') || '—'}
+                                      </td>
+                                    </tr>
+                                  );
+                                })
+                              )}
+                            </tbody>
+                          </table>
+                        </div>
+
+                        {activeOrDoneMatches.length > 0 && (
+                          <div className="border-t border-[#CBE9D3] bg-[#F8FDF9] px-5 sm:px-6 py-3 space-y-2">
+                            <div className="label-caps text-[#127475] text-[10px]">
+                              Live &amp; Completed Pool Matches
+                            </div>
+                            <div className="flex flex-wrap gap-2">
+                              {activeOrDoneMatches.map((pm) => {
+                                const sA = resolveMatchSide(pm.participantA, poolMap, matchMap);
+                                const sB = resolveMatchSide(pm.participantB, poolMap, matchMap);
+                                const latestG = pm.games[pm.games.length - 1];
+                                const scoreStr =
+                                  pm.games.length > 0
+                                    ? pm.games.map((g) => `${g.score_a}-${g.score_b}`).join(', ')
+                                    : latestG
+                                      ? `${latestG.score_a}-${latestG.score_b}`
+                                      : '0-0';
+                                const isLive = pm.status === 'In Progress';
+                                return (
+                                  <div
+                                    key={pm.id}
+                                    className={`inline-flex items-center gap-2 rounded-[10px] border px-2.5 py-1.5 text-[11px] ${
+                                      isLive
+                                        ? 'border-[#127475] bg-[#272838] text-white'
+                                        : 'border-[#CBE9D3] bg-white text-[#272838]'
+                                    }`}
+                                  >
+                                    {isLive && (
+                                      <span className="rounded bg-[#E4FF1A] px-1.5 py-0.5 text-[9px] font-bold uppercase text-[#272838]">
+                                        Live
+                                      </span>
+                                    )}
+                                    <span className="font-mono-num text-[10px] opacity-70">
+                                      #{pm.match_number}
+                                    </span>
+                                    <span className="font-semibold truncate max-w-[130px]">
+                                      {sA.names.join(' / ') || 'Side A'}
+                                    </span>
+                                    <span className={`font-mono-num font-bold ${isLive ? 'text-[#E4FF1A]' : 'text-[#127475]'}`}>
+                                      {scoreStr}
+                                    </span>
+                                    <span className="font-semibold truncate max-w-[130px]">
+                                      {sB.names.join(' / ') || 'Side B'}
+                                    </span>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+
+                  {nonPoolEventsWithMatches.map((ev) => {
+                    const evMatches = matches.filter((m) => m.event_id === ev.id);
+                    const countable = evMatches.filter(
+                      (m) =>
+                        m.status === 'Completed' ||
+                        m.status === 'Pending Signature' ||
+                        m.status === 'Forfeited'
+                    );
+                    const statMap = new Map<
+                      string,
+                      { entryId: string; played: number; wins: number; losses: number; pf: number; pa: number }
+                    >();
+                    const ensure = (id: string) => {
+                      let s = statMap.get(id);
+                      if (!s) {
+                        s = { entryId: id, played: 0, wins: 0, losses: 0, pf: 0, pa: 0 };
+                        statMap.set(id, s);
+                      }
+                      return s;
+                    };
+                    for (const m of evMatches) {
+                      if (m.participantA?.entry_id) ensure(m.participantA.entry_id);
+                      if (m.participantB?.entry_id) ensure(m.participantB.entry_id);
+                    }
+                    for (const m of countable) {
+                      const aId = m.participantA?.entry_id;
+                      const bId = m.participantB?.entry_id;
+                      if (!aId || !bId) continue;
+                      const sA = ensure(aId);
+                      const sB = ensure(bId);
+                      let pA = 0;
+                      let pB = 0;
+                      let gA = 0;
+                      let gB = 0;
+                      m.games.forEach((g) => {
+                        pA += g.score_a;
+                        pB += g.score_b;
+                        if (g.score_a > g.score_b) gA += 1;
+                        else if (g.score_b > g.score_a) gB += 1;
+                      });
+                      sA.played += 1;
+                      sB.played += 1;
+                      sA.pf += pA;
+                      sA.pa += pB;
+                      sB.pf += pB;
+                      sB.pa += pA;
+                      const wId =
+                        m.winner_entry_id ??
+                        (gA > gB ? aId : gB > gA ? bId : pA > pB ? aId : pB > pA ? bId : null);
+                      if (wId === aId) {
+                        sA.wins += 1;
+                        sB.losses += 1;
+                      } else if (wId === bId) {
+                        sB.wins += 1;
+                        sA.losses += 1;
+                      }
+                    }
+                    const rows = Array.from(statMap.values()).sort((a, b) => {
+                      if (b.wins !== a.wins) return b.wins - a.wins;
+                      const dB = b.pf - b.pa;
+                      const dA = a.pf - a.pa;
+                      if (dB !== dA) return dB - dA;
+                      return b.pf - a.pf;
+                    });
+                    return (
+                      <div
+                        key={ev.id}
+                        className="rounded-[28px] bg-white border border-[#CBE9D3] overflow-hidden"
+                      >
+                        <div className="px-6 sm:px-7 py-4 sm:py-5 bg-[#272838] text-white flex flex-wrap items-center justify-between gap-2">
+                          <div>
+                            <div className="label-caps text-[#E4FF1A]">Division Results</div>
+                            <h3 className="font-display text-2xl font-semibold tracking-[-0.03em] mt-1">
+                              {ev.label}
+                            </h3>
+                          </div>
+                          <span className="text-xs font-medium text-[#B1E4E3] tabular-nums">
+                            {countable.length}/{evMatches.length} Played
                           </span>
                         </div>
                         <div className="overflow-x-auto">
                           <table className="w-full text-left text-sm">
                             <thead className="border-b border-[#CBE9D3] bg-[#E4FFE6]/40 label-caps text-[#565A70]">
                               <tr>
-                                <th className="px-6 py-3">Rank</th>
-                                <th className="px-6 py-3">Player / Pair</th>
-                                <th className="px-4 py-3 text-right">P</th>
-                                <th className="px-4 py-3 text-right">W</th>
-                                <th className="px-4 py-3 text-right">L</th>
-                                <th className="px-4 py-3 text-right">PF</th>
-                                <th className="px-4 py-3 text-right">PA</th>
-                                <th className="px-4 py-3 text-right">Diff</th>
-                                <th className="px-6 py-3">Notes</th>
+                                <th className="px-5 sm:px-6 py-3">Rank</th>
+                                <th className="px-5 sm:px-6 py-3">Player / Pair</th>
+                                <th className="px-3 sm:px-4 py-3 text-right">P</th>
+                                <th className="px-3 sm:px-4 py-3 text-right">W</th>
+                                <th className="px-3 sm:px-4 py-3 text-right">L</th>
+                                <th className="px-3 sm:px-4 py-3 text-right">PF</th>
+                                <th className="px-3 sm:px-4 py-3 text-right">PA</th>
+                                <th className="px-3 sm:px-4 py-3 text-right">Diff</th>
                               </tr>
                             </thead>
                             <tbody className="divide-y divide-[#CBE9D3]">
-                              {poolRows.map((row) => {
-                                const entry = entryMap.get(row.entry_id);
-                                const diff = row.points_for - row.points_against;
+                              {rows.map((row, idx) => {
+                                const diff = row.pf - row.pa;
                                 return (
-                                  <tr key={row.id}>
-                                    <td className="px-6 py-2.5 font-mono-num font-bold">
-                                      #{row.rank}
+                                  <tr key={row.entryId}>
+                                    <td className="px-5 sm:px-6 py-2.5 font-mono-num font-bold">
+                                      #{idx + 1}
                                     </td>
-                                    <td className="px-6 py-2.5 font-semibold">
+                                    <td className="px-5 sm:px-6 py-2.5 font-semibold">
                                       <EntryPlayers
-                                        entry={entry}
-                                        fallback={row.entry_id}
+                                        entry={entryMap.get(row.entryId)}
+                                        fallback={row.entryId}
                                         layout="inline"
                                       />
                                     </td>
-                                    <td className="px-4 py-3 text-right font-mono-num">
-                                      {row.played}
-                                    </td>
-                                    <td className="px-4 py-3 text-right font-mono-num font-bold text-[#127475]">
-                                      {row.wins}
-                                    </td>
-                                    <td className="px-4 py-3 text-right font-mono-num">
-                                      {row.losses}
-                                    </td>
-                                    <td className="px-4 py-3 text-right font-mono-num">
-                                      {row.points_for}
-                                    </td>
-                                    <td className="px-4 py-3 text-right font-mono-num">
-                                      {row.points_against}
-                                    </td>
-                                    <td className="px-4 py-3 text-right font-mono-num font-bold">
+                                    <td className="px-3 sm:px-4 py-3 text-right font-mono-num">{row.played}</td>
+                                    <td className="px-3 sm:px-4 py-3 text-right font-mono-num font-bold text-[#127475]">{row.wins}</td>
+                                    <td className="px-3 sm:px-4 py-3 text-right font-mono-num">{row.losses}</td>
+                                    <td className="px-3 sm:px-4 py-3 text-right font-mono-num">{row.pf}</td>
+                                    <td className="px-3 sm:px-4 py-3 text-right font-mono-num">{row.pa}</td>
+                                    <td className="px-3 sm:px-4 py-3 text-right font-mono-num font-bold">
                                       {diff > 0 ? `+${diff}` : diff}
-                                    </td>
-                                    <td className="px-6 py-3 text-xs text-[#565A70]">
-                                      {[
-                                        row.is_provisional ? 'Provisional (unsigned)' : null,
-                                        row.tiebreak_note,
-                                      ]
-                                        .filter(Boolean)
-                                        .join(' · ') || '—'}
                                     </td>
                                   </tr>
                                 );
@@ -965,8 +1238,9 @@ export const TournamentPublicPage: React.FC<TournamentPublicPageProps> = ({
                       </div>
                     );
                   })}
-              </div>
-            )}
+                </div>
+              );
+            })()}
           </div>
         )}
 
