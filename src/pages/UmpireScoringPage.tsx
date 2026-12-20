@@ -22,6 +22,8 @@ import { useTournament } from '../contexts/TournamentContext';
 import { getCourtMatchQueue } from '../lib/courtQueue';
 import { navigate, tournamentBasePath } from '../lib/routing';
 import {
+  hasPendingGameOutboxItem,
+  hasPendingMatchOutboxItem,
   loadUmpireSessionBackup,
   saveUmpireSessionBackup,
 } from '../lib/liveSyncBackup';
@@ -348,7 +350,10 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
   useEffect(() => {
     if (!activeMatch) {
       openedMatchHadProgressRef.current = false;
-      if (activeTournament && !loadingTournamentData && activeMatchId) {
+      if (activeTournament && !loadingTournamentData && pendingSyncCount === 0 && activeMatchId) {
+        if (hasPendingMatchOutboxItem(activeTournament.id, activeMatchId)) {
+          return;
+        }
         setActiveMatchId('');
         setActiveGameNumber(1);
         seqRef.current = 1;
@@ -367,6 +372,15 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
 
     if (matchCurrentlyHasProgress) {
       openedMatchHadProgressRef.current = true;
+      return;
+    }
+
+    // Never treat a transient refresh/load or a match with pending local outbox items as a reset
+    if (
+      loadingTournamentData ||
+      pendingSyncCount > 0 ||
+      (activeTournament && hasPendingMatchOutboxItem(activeTournament.id, activeMatch.id))
+    ) {
       return;
     }
 
@@ -395,7 +409,7 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
         setStatusFeedback('Tournament progress was reset to zero. Ready for the next court call.');
       }
     }
-  }, [activeMatch, activeMatchId, activeTournament, loadingTournamentData]);
+  }, [activeMatch, activeMatchId, activeTournament, loadingTournamentData, pendingSyncCount]);
 
   useEffect(() => {
     if (!activeMatch) {
@@ -408,11 +422,15 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
       recentTap &&
       recentTap.matchId === activeMatch.id &&
       recentTap.gameNumber === gNum &&
-      Date.now() - recentTap.at < 3500 &&
+      Date.now() - recentTap.at < 15000 &&
       liveGameRef.current?.matchId === activeMatch.id &&
       liveGameRef.current?.gameNumber === gNum;
 
-    if (isWithinLocalTapWindow) {
+    if (
+      isWithinLocalTapWindow ||
+      pendingSyncCount > 0 ||
+      (activeTournament && hasPendingGameOutboxItem(activeTournament.id, activeMatch.id, gNum))
+    ) {
       return;
     }
 
@@ -430,7 +448,7 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
           ? 1
           : 2),
     };
-  }, [activeMatch, currentGame, activeGameNumber]);
+  }, [activeMatch, currentGame, activeGameNumber, activeTournament, pendingSyncCount]);
 
   const matchFormat = activeMatch?.match_format ?? activeMatch?.event?.match_format;
   const bestOf = matchFormat?.best_of ?? 1;
@@ -679,11 +697,6 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
       if (queuedMatch.court_id !== courtId) {
         publishLiveScorePatch({
           matchId: queuedMatch.id,
-          gameNumber: latestGameNum,
-          scoreA: queuedMatch.games[queuedMatch.games.length - 1]?.score_a ?? 0,
-          scoreB: queuedMatch.games[queuedMatch.games.length - 1]?.score_b ?? 0,
-          servingSide: queuedMatch.games[queuedMatch.games.length - 1]?.serving_side ?? 'A',
-          serverNumber: queuedMatch.games[queuedMatch.games.length - 1]?.server_number ?? 2,
           courtId,
         });
         const mRes = await syncWithBackup({
@@ -729,15 +742,20 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
       setSelectedCourtId(effectiveCourtId);
     }
     const startIso = activeMatch.actual_start_at ?? new Date().toISOString();
-    const startServerNum: 1 | 2 = currentGame?.server_number ?? initialServerNumber;
+    const targetGameNum = currentGame?.game_number ?? activeGameNumber ?? 1;
     publishLiveScorePatch({
       matchId: activeMatch.id,
-      gameNumber: 1,
-      scoreA: currentGame?.score_a ?? 0,
-      scoreB: currentGame?.score_b ?? 0,
-      servingSide: currentGame?.serving_side ?? 'A',
-      serverNumber: startServerNum,
-      isFinal: false,
+      ...(currentGame
+        ? {}
+        : {
+            gameNumber: targetGameNum,
+            scoreA: 0,
+            scoreB: 0,
+            servingSide: 'A',
+            serverNumber: initialServerNumber,
+            isFinal: false,
+            onlyIfMissing: true,
+          }),
       matchStatus: 'In Progress',
       ...(effectiveCourtId ? { courtId: effectiveCourtId } : {}),
       actualStartAt: startIso,
@@ -786,17 +804,18 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
         kind: 'match_game_upsert',
         tournamentId: activeMatch.tournament_id,
         matchId: activeMatch.id,
-        gameNumber: 1,
+        gameNumber: targetGameNum,
         scoreA: 0,
         scoreB: 0,
         servingSide: 'A',
         serverNumber: initialServerNumber,
         isFinal: false,
+        onlyIfMissing: true,
       });
       if (!gameRes.ok) {
         setStatusFeedback(`Game initialized locally & backed up (retrying sync: ${gameRes.error}).`);
       }
-      setActiveGameNumber(1);
+      setActiveGameNumber(targetGameNum);
     }
     undoStackRef.current = [];
     setUndoStack([]);
@@ -861,6 +880,7 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
         servingSide: nextServSide,
         serverNumber: initialServerNumber,
         isFinal: false,
+        onlyIfMissing: true,
       });
       const nextRes = await syncWithBackup({
         kind: 'match_game_upsert',
@@ -872,6 +892,7 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
         servingSide: nextServSide,
         serverNumber: initialServerNumber,
         isFinal: false,
+        onlyIfMissing: true,
       });
       if (!nextRes.ok) {
         setStatusFeedback(`Game ${nextNum} started in backup (retrying sync).`);

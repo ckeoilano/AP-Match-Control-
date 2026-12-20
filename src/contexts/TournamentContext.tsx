@@ -4,6 +4,7 @@ import {
   deduplicateMatchGames,
   enqueueLiveSyncOutboxItem,
   executeLiveSyncOutboxItem,
+  isOutboxItemSuperseded,
   LIVE_SYNC_OUTBOX_KEY,
   loadTournamentBackupSnapshot,
   pickAuthoritativeActiveAssignment,
@@ -59,12 +60,13 @@ import type {
 
 export interface LiveScorePatchPayload {
   matchId: string;
-  gameNumber: number;
-  scoreA: number;
-  scoreB: number;
-  servingSide: 'A' | 'B';
-  serverNumber: 1 | 2;
+  gameNumber?: number;
+  scoreA?: number;
+  scoreB?: number;
+  servingSide?: 'A' | 'B';
+  serverNumber?: 1 | 2;
   isFinal?: boolean;
+  onlyIfMissing?: boolean;
   matchStatus?: MatchStatus;
   courtId?: string;
   actualStartAt?: string;
@@ -274,7 +276,34 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
   } | null>(null);
 
   const recentPatchesRef = useRef<
-    Map<string, { patch: LiveScorePatchPayload; expiresAt: number }>
+    Map<
+      string,
+      {
+        patch: {
+          matchId: string;
+          gameNumber: number;
+          scoreA: number;
+          scoreB: number;
+          servingSide: 'A' | 'B';
+          serverNumber: 1 | 2;
+          isFinal?: boolean;
+          onlyIfMissing?: boolean;
+        };
+        expiresAt: number;
+      }
+    >
+  >(new Map());
+  const recentMatchMetaPatchesRef = useRef<
+    Map<
+      string,
+      {
+        matchId: string;
+        matchStatus?: MatchStatus;
+        courtId?: string;
+        actualStartAt?: string;
+        expiresAt: number;
+      }
+    >
   >(new Map());
   const recentUmpirePatchesRef = useRef<
     Map<string, { patch: LiveUmpirePatchPayload; expiresAt: number }>
@@ -507,29 +536,34 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     setRawEntries(entRows);
     const poolRows = (poolRes.data as Pool[]) ?? [];
     setPools(poolRows);
-    const rawMatchRows = (matchRes.data as Match[]) ?? [];
+    const hasMatchError = Boolean(matchRes.error);
+    const rawMatchRows = hasMatchError ? [] : ((matchRes.data as Match[]) ?? []);
     const nowMsForMatches = Date.now();
     const matchRows = rawMatchRows.map((m) => {
-      let updated = m;
-      recentPatchesRef.current.forEach(({ patch, expiresAt }) => {
-        if (expiresAt > nowMsForMatches && patch.matchId === m.id) {
-          if (
-            (patch.matchStatus && m.status !== patch.matchStatus) ||
-            (patch.courtId && m.court_id !== patch.courtId) ||
-            (patch.actualStartAt && !m.actual_start_at)
-          ) {
-            updated = {
-              ...updated,
-              status: patch.matchStatus ?? updated.status,
-              court_id: patch.courtId ?? updated.court_id,
-              actual_start_at: patch.actualStartAt ?? updated.actual_start_at,
-            };
-          }
-        }
-      });
-      return updated;
+      const meta = recentMatchMetaPatchesRef.current.get(m.id);
+      if (!meta) return m;
+      if (meta.expiresAt <= nowMsForMatches) {
+        recentMatchMetaPatchesRef.current.delete(m.id);
+        return m;
+      }
+      const dbMatchesMeta =
+        (meta.matchStatus === undefined || m.status === meta.matchStatus) &&
+        (meta.courtId === undefined || m.court_id === meta.courtId) &&
+        (meta.actualStartAt === undefined || Boolean(m.actual_start_at));
+      if (dbMatchesMeta) {
+        recentMatchMetaPatchesRef.current.delete(m.id);
+        return m;
+      }
+      return {
+        ...m,
+        status: meta.matchStatus ?? m.status,
+        court_id: meta.courtId ?? m.court_id,
+        actual_start_at: meta.actualStartAt ?? m.actual_start_at,
+      };
     });
-    setRawMatches(matchRows);
+    if (!hasMatchError) {
+      setRawMatches(matchRows);
+    }
     const svRows = (svRes.data as ScheduleVersion[]) ?? [];
     setScheduleVersions(svRows);
     const desiredVersionId =
@@ -604,9 +638,10 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       ids: string[],
       orderCol?: string,
       columns = '*'
-    ): Promise<T[]> => {
-      if (ids.length === 0) return [];
+    ): Promise<{ rows: T[]; hadError: boolean }> => {
+      if (ids.length === 0) return { rows: [], hadError: false };
       const out: T[] = [];
+      let hadError = false;
       const chunkSize = 80;
       for (let i = 0; i < ids.length; i += chunkSize) {
         const slice = ids.slice(i, i + chunkSize);
@@ -618,37 +653,50 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
           if (orderCol) fallbackQ = fallbackQ.order(orderCol);
           const fallbackRes = await fallbackQ;
           data = fallbackRes.data;
+          error = fallbackRes.error;
+        }
+        if (error) {
+          hadError = true;
+          continue;
         }
         if (data) out.push(...(data as T[]));
       }
-      return out;
+      return { rows: out, hadError };
     };
 
     const [
-      epRows,
-      peRows,
-      mpRows,
-      mgRows,
-      muRows,
-      svfRows,
-      chRows,
-      awRows,
+      epRes,
+      peRes,
+      mpRes,
+      mgRes,
+      muRes,
+      svfRes,
+      chRes,
+      awRes,
       siRes,
       sbRes,
     ] = await Promise.all([
       fetchInChunks<EntryPlayer>('entry_players', 'entry_id', entryIds),
       fetchInChunks<PoolEntry>('pool_entries', 'pool_id', poolIds, 'position'),
       fetchInChunks<MatchParticipant>('match_participants', 'match_id', matchIds),
-      fetchInChunks<MatchGame>('match_games', 'match_id', matchIds, 'game_number'),
-      fetchInChunks<MatchUmpire>('match_umpires', 'match_id', matchIds),
-      fetchInChunks<ScoreVerification>(
-        'score_verifications',
-        'match_id',
-        matchIds,
-        undefined,
-        'id,match_id,entry_id,signed_by_player_id,signed_score,signed_at,voided_at'
-      ),
-      fetchInChunks<MatchChallenge>('match_challenges', 'match_id', matchIds),
+      hasMatchError
+        ? Promise.resolve({ rows: [] as MatchGame[], hadError: true })
+        : fetchInChunks<MatchGame>('match_games', 'match_id', matchIds, 'game_number'),
+      hasMatchError
+        ? Promise.resolve({ rows: [] as MatchUmpire[], hadError: true })
+        : fetchInChunks<MatchUmpire>('match_umpires', 'match_id', matchIds),
+      hasMatchError
+        ? Promise.resolve({ rows: [] as ScoreVerification[], hadError: true })
+        : fetchInChunks<ScoreVerification>(
+            'score_verifications',
+            'match_id',
+            matchIds,
+            undefined,
+            'id,match_id,entry_id,signed_by_player_id,signed_score,signed_at,voided_at'
+          ),
+      hasMatchError
+        ? Promise.resolve({ rows: [] as MatchChallenge[], hadError: true })
+        : fetchInChunks<MatchChallenge>('match_challenges', 'match_id', matchIds),
       fetchInChunks<EventAward>('event_awards', 'event_id', eventIds),
       activeSv
         ? supabase.from('schedule_items').select('*').eq('schedule_version_id', activeSv.id)
@@ -659,6 +707,15 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     ]);
 
     if (mySeq !== fetchSeqRef.current) return;
+
+    const epRows = epRes.rows;
+    const peRows = peRes.rows;
+    const mpRows = mpRes.rows;
+    const mgRows = mgRes.rows;
+    const muRows = muRes.rows;
+    const svfRows = svfRes.rows;
+    const chRows = chRes.rows;
+    const awRows = awRes.rows;
 
     const nowMsForGames = Date.now();
     const mergedGames = [...mgRows];
@@ -672,6 +729,11 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         (g) => g.match_id === patch.matchId && g.game_number === patch.gameNumber
       );
       if (idx >= 0) {
+        if (patch.onlyIfMissing) {
+          // Real DB row already exists — drop the initialization-only patch
+          recentPatchesRef.current.delete(key);
+          return;
+        }
         const dbRow = mergedGames[idx];
         const dbMatchesPatch =
           dbRow.score_a === patch.scoreA &&
@@ -759,16 +821,16 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       matchUmpires: mergedMatchUmpires,
     });
 
-    setEntryPlayers(epRows);
-    setPoolEntries(peRows);
-    setMatchParticipants(mpRows);
-    setRawMatches(outboxSynced.rawMatches);
-    setMatchGames(deduplicateMatchGames(outboxSynced.matchGames));
-    setUmpires(outboxSynced.umpires);
-    setMatchUmpires(outboxSynced.matchUmpires);
-    setScoreVerifications(svfRows);
-    setMatchChallenges(chRows);
-    setAwards(awRows);
+    if (!epRes.hadError) setEntryPlayers(epRows);
+    if (!peRes.hadError) setPoolEntries(peRows);
+    if (!mpRes.hadError) setMatchParticipants(mpRows);
+    if (!hasMatchError) setRawMatches(outboxSynced.rawMatches);
+    if (!mgRes.hadError) setMatchGames(deduplicateMatchGames(outboxSynced.matchGames));
+    if (!umpRes.error) setUmpires(outboxSynced.umpires);
+    if (!muRes.hadError) setMatchUmpires(outboxSynced.matchUmpires);
+    if (!svfRes.hadError) setScoreVerifications(svfRows);
+    if (!chRes.hadError) setMatchChallenges(chRows);
+    if (!awRes.hadError) setAwards(awRows);
     const siRows = (siRes.data as ScheduleItem[]) ?? [];
     setScheduleItems(siRows);
     const rawBlocks = (sbRes.data as ScheduleBlock[]) ?? [];
@@ -841,7 +903,9 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         }
       : null;
 
-    knownMatchIdsRef.current = new Set(matchIds);
+    if (!hasMatchError) {
+      knownMatchIdsRef.current = new Set(matchIds);
+    }
     knownEventIdsRef.current = new Set(eventIds);
     knownScheduleVersionIdsRef.current = new Set(svRows.map((sv) => sv.id));
     lastFullFetchAtRef.current = Date.now();
@@ -864,32 +928,34 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       scheduleBlocks: enrichedBlocks,
     };
 
-    saveTournamentBackupSnapshot({
-      slug,
-      tournament: t,
-      settings: normalizedSettings,
-      categories: (catRes.data as Category[]) ?? [],
-      divisions: (divRes.data as Division[]) ?? [],
-      ageBrackets: (ageRes.data as AgeBracket[]) ?? [],
-      matchFormats: (fmtRes.data as MatchFormat[]) ?? [],
-      rawEvents: evRows,
-      courts: (courtRes.data as Court[]) ?? [],
-      pools: poolRows,
-      poolEntries: peRows,
-      rawMatches: outboxSynced.rawMatches,
-      matchGames: deduplicateMatchGames(outboxSynced.matchGames),
-      umpires: outboxSynced.umpires,
-      matchUmpires: outboxSynced.matchUmpires,
-      playerCalls: (callRes.data as PlayerCall[]) ?? [],
-      scheduleVersions: svRows,
-      scheduleItems: siRows,
-      scheduleBlocks: enrichedBlocks,
-      savedAt: new Date().toISOString(),
-    });
+    if (!hasMatchError && !mgRes.hadError && !muRes.hadError && !umpRes.error) {
+      saveTournamentBackupSnapshot({
+        slug,
+        tournament: t,
+        settings: normalizedSettings,
+        categories: (catRes.data as Category[]) ?? [],
+        divisions: (divRes.data as Division[]) ?? [],
+        ageBrackets: (ageRes.data as AgeBracket[]) ?? [],
+        matchFormats: (fmtRes.data as MatchFormat[]) ?? [],
+        rawEvents: evRows,
+        courts: (courtRes.data as Court[]) ?? [],
+        pools: poolRows,
+        poolEntries: peRows,
+        rawMatches: outboxSynced.rawMatches,
+        matchGames: deduplicateMatchGames(outboxSynced.matchGames),
+        umpires: outboxSynced.umpires,
+        matchUmpires: outboxSynced.matchUmpires,
+        playerCalls: (callRes.data as PlayerCall[]) ?? [],
+        scheduleVersions: svRows,
+        scheduleItems: siRows,
+        scheduleBlocks: enrichedBlocks,
+        savedAt: new Date().toISOString(),
+      });
+    }
 
     const playerIds = Array.from(new Set(epRows.map((ep) => ep.player_id)));
-    const plRows = await fetchInChunks<Player>('players', 'id', playerIds);
-    setPlayers(plRows);
+    const plRes = await fetchInChunks<Player>('players', 'id', playerIds);
+    if (!plRes.hadError) setPlayers(plRes.rows);
 
     // Recover display names from player_import_rows once per session for authenticated staff
     const epEntrySet = new Set(epRows.map((ep) => ep.entry_id));
@@ -907,11 +973,11 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     if (missingEpIds.length > 0) {
       missingEpIds.forEach((id) => resolvedMissingEntryIdsRef.current.add(id));
       try {
-        const importRows = await fetchInChunks<{
+        const importRes = await fetchInChunks<{
           resulting_entry_id: string | null;
           parsed_data: { player1?: string | null; player2?: string | null } | null;
         }>('player_import_rows', 'resulting_entry_id', missingEpIds, undefined, 'resulting_entry_id,parsed_data');
-        for (const ir of importRows) {
+        for (const ir of importRes.rows) {
           if (!ir.resulting_entry_id || !ir.parsed_data) continue;
           const p1 = (ir.parsed_data.player1 ?? '').trim();
           const p2 = (ir.parsed_data.player2 ?? '').trim();
@@ -964,9 +1030,10 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
           ids: string[],
           orderCol?: string,
           columns = '*'
-        ): Promise<T[]> => {
-          if (ids.length === 0) return [];
+        ): Promise<{ rows: T[]; hadError: boolean }> => {
+          if (ids.length === 0) return { rows: [], hadError: false };
           const out: T[] = [];
+          let hadError = false;
           const chunkSize = 80;
           for (let i = 0; i < ids.length; i += chunkSize) {
             const slice = ids.slice(i, i + chunkSize);
@@ -978,10 +1045,15 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
               if (orderCol) fallbackQ = fallbackQ.order(orderCol);
               const fallbackRes = await fallbackQ;
               data = fallbackRes.data;
+              error = fallbackRes.error;
+            }
+            if (error) {
+              hadError = true;
+              continue;
             }
             if (data) out.push(...(data as T[]));
           }
-          return out;
+          return { rows: out, hadError };
         };
 
         const [matchRes, umpRes, callRes] = await Promise.all([
@@ -995,10 +1067,14 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
             .order('called_at', { ascending: false }),
         ]);
 
-        if (matchRes.error && umpRes.error) return;
+        if (matchRes.error) return;
 
         const rawMatchRows = (matchRes.data as Match[]) ?? [];
         const matchIds = rawMatchRows.map((m) => m.id);
+
+        if (rawMatchRows.length === 0 && knownMatchIdsRef.current.size > 0) {
+          return;
+        }
 
         // If new matches were created (e.g. draw regenerated), escalate to full sync once
         const prevIds = knownMatchIdsRef.current;
@@ -1012,7 +1088,7 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         }
         knownMatchIdsRef.current = new Set(matchIds);
 
-        const [mgRows, muRows, svfRows, chRows] = await Promise.all([
+        const [mgRes, muRes, svfRes, chRes] = await Promise.all([
           fetchChunks<MatchGame>('match_games', 'match_id', matchIds, 'game_number'),
           fetchChunks<MatchUmpire>('match_umpires', 'match_id', matchIds),
           fetchChunks<ScoreVerification>(
@@ -1025,26 +1101,33 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
           fetchChunks<MatchChallenge>('match_challenges', 'match_id', matchIds),
         ]);
 
+        const mgRows = mgRes.rows;
+        const muRows = muRes.rows;
+        const svfRows = svfRes.rows;
+        const chRows = chRes.rows;
+
         const nowMsForMatches = Date.now();
         const matchRows = rawMatchRows.map((m) => {
-          let updated = m;
-          recentPatchesRef.current.forEach(({ patch, expiresAt }) => {
-            if (expiresAt > nowMsForMatches && patch.matchId === m.id) {
-              if (
-                (patch.matchStatus && m.status !== patch.matchStatus) ||
-                (patch.courtId && m.court_id !== patch.courtId) ||
-                (patch.actualStartAt && !m.actual_start_at)
-              ) {
-                updated = {
-                  ...updated,
-                  status: patch.matchStatus ?? updated.status,
-                  court_id: patch.courtId ?? updated.court_id,
-                  actual_start_at: patch.actualStartAt ?? updated.actual_start_at,
-                };
-              }
-            }
-          });
-          return updated;
+          const meta = recentMatchMetaPatchesRef.current.get(m.id);
+          if (!meta) return m;
+          if (meta.expiresAt <= nowMsForMatches) {
+            recentMatchMetaPatchesRef.current.delete(m.id);
+            return m;
+          }
+          const dbMatchesMeta =
+            (meta.matchStatus === undefined || m.status === meta.matchStatus) &&
+            (meta.courtId === undefined || m.court_id === meta.courtId) &&
+            (meta.actualStartAt === undefined || Boolean(m.actual_start_at));
+          if (dbMatchesMeta) {
+            recentMatchMetaPatchesRef.current.delete(m.id);
+            return m;
+          }
+          return {
+            ...m,
+            status: meta.matchStatus ?? m.status,
+            court_id: meta.courtId ?? m.court_id,
+            actual_start_at: meta.actualStartAt ?? m.actual_start_at,
+          };
         });
 
         const nowMsForUmpires = Date.now();
@@ -1083,6 +1166,10 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
             (g) => g.match_id === patch.matchId && g.game_number === patch.gameNumber
           );
           if (idx >= 0) {
+            if (patch.onlyIfMissing) {
+              recentPatchesRef.current.delete(key);
+              return;
+            }
             const dbRow = mergedGames[idx];
             const dbMatchesPatch =
               dbRow.score_a === patch.scoreA &&
@@ -1174,16 +1261,22 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         const callRows = (callRes.data as PlayerCall[]) ?? [];
 
         setRawMatches(outboxSynced.rawMatches);
-        setMatchGames(dedupedGames);
-        setUmpires(outboxSynced.umpires);
-        setMatchUmpires(outboxSynced.matchUmpires);
-        setPlayerCalls(callRows);
-        setScoreVerifications(svfRows);
-        setMatchChallenges(chRows);
+        if (!mgRes.hadError) setMatchGames(dedupedGames);
+        if (!umpRes.error) setUmpires(outboxSynced.umpires);
+        if (!muRes.hadError) setMatchUmpires(outboxSynced.matchUmpires);
+        if (!callRes.error) setPlayerCalls(callRows);
+        if (!svfRes.hadError) setScoreVerifications(svfRows);
+        if (!chRes.hadError) setMatchChallenges(chRows);
         lastLiveFetchAtRef.current = Date.now();
 
         const snap = latestStructuralSnapshotRef.current;
-        if (snap && snap.tournament.id === tid) {
+        if (
+          snap &&
+          snap.tournament.id === tid &&
+          !mgRes.hadError &&
+          !muRes.hadError &&
+          !umpRes.error
+        ) {
           saveTournamentBackupSnapshot({
             ...snap,
             rawMatches: outboxSynced.rawMatches,
@@ -1255,43 +1348,81 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
 
   const applyLiveScorePatch = useCallback((patch: LiveScorePatchPayload) => {
     const nowIso = new Date().toISOString();
-    recentPatchesRef.current.set(`${patch.matchId}:${patch.gameNumber}`, {
-      patch,
-      expiresAt: Date.now() + 12000,
-    });
-    setMatchGames((prev) => {
-      const idx = prev.findIndex(
-        (g) => g.match_id === patch.matchId && g.game_number === patch.gameNumber
-      );
-      if (idx >= 0) {
-        const next = [...prev];
-        next[idx] = {
-          ...next[idx],
-          score_a: patch.scoreA,
-          score_b: patch.scoreB,
-          serving_side: patch.servingSide,
-          server_number: patch.serverNumber,
-          is_final: patch.isFinal ?? next[idx].is_final,
+    const expiresAt = Date.now() + 20000;
+
+    const hasScoreFields =
+      patch.gameNumber !== undefined &&
+      patch.scoreA !== undefined &&
+      patch.scoreB !== undefined &&
+      patch.servingSide !== undefined &&
+      patch.serverNumber !== undefined;
+
+    if (hasScoreFields) {
+      const scorePatch = {
+        matchId: patch.matchId,
+        gameNumber: patch.gameNumber!,
+        scoreA: patch.scoreA!,
+        scoreB: patch.scoreB!,
+        servingSide: patch.servingSide!,
+        serverNumber: patch.serverNumber!,
+        isFinal: patch.isFinal,
+        onlyIfMissing: patch.onlyIfMissing,
+      };
+      const key = `${scorePatch.matchId}:${scorePatch.gameNumber}`;
+      const existingPatch = recentPatchesRef.current.get(key);
+      // Never let a 0-0 onlyIfMissing broadcast overwrite a real recent score patch
+      if (!scorePatch.onlyIfMissing || !existingPatch || existingPatch.expiresAt <= Date.now()) {
+        recentPatchesRef.current.set(key, {
+          patch: scorePatch,
+          expiresAt,
+        });
+      }
+
+      setMatchGames((prev) => {
+        const idx = prev.findIndex(
+          (g) => g.match_id === scorePatch.matchId && g.game_number === scorePatch.gameNumber
+        );
+        if (idx >= 0) {
+          if (scorePatch.onlyIfMissing) {
+            return prev;
+          }
+          const next = [...prev];
+          next[idx] = {
+            ...next[idx],
+            score_a: scorePatch.scoreA,
+            score_b: scorePatch.scoreB,
+            serving_side: scorePatch.servingSide,
+            server_number: scorePatch.serverNumber,
+            is_final: scorePatch.isFinal ?? next[idx].is_final,
+            updated_at: nowIso,
+          };
+          return next;
+        }
+        const created: MatchGame = {
+          id: `live-${scorePatch.matchId}-g${scorePatch.gameNumber}`,
+          match_id: scorePatch.matchId,
+          game_number: scorePatch.gameNumber,
+          score_a: scorePatch.scoreA,
+          score_b: scorePatch.scoreB,
+          serving_side: scorePatch.servingSide,
+          server_number: scorePatch.serverNumber,
+          is_final: scorePatch.isFinal ?? false,
+          created_at: nowIso,
           updated_at: nowIso,
         };
-        return next;
-      }
-      const created: MatchGame = {
-        id: `live-${patch.matchId}-g${patch.gameNumber}`,
-        match_id: patch.matchId,
-        game_number: patch.gameNumber,
-        score_a: patch.scoreA,
-        score_b: patch.scoreB,
-        serving_side: patch.servingSide,
-        server_number: patch.serverNumber,
-        is_final: patch.isFinal ?? false,
-        created_at: nowIso,
-        updated_at: nowIso,
-      };
-      return [...prev, created];
-    });
+        return [...prev, created];
+      });
+    }
 
     if (patch.matchStatus || patch.courtId || patch.actualStartAt) {
+      const prevMeta = recentMatchMetaPatchesRef.current.get(patch.matchId);
+      recentMatchMetaPatchesRef.current.set(patch.matchId, {
+        matchId: patch.matchId,
+        matchStatus: patch.matchStatus ?? prevMeta?.matchStatus,
+        courtId: patch.courtId ?? prevMeta?.courtId,
+        actualStartAt: patch.actualStartAt ?? prevMeta?.actualStartAt,
+        expiresAt,
+      });
       setRawMatches((prev) =>
         prev.map((m) =>
           m.id === patch.matchId
@@ -1384,7 +1515,7 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     const nowIso = new Date().toISOString();
     recentUmpirePatchesRef.current.set(patch.umpireId, {
       patch,
-      expiresAt: Date.now() + 12000,
+      expiresAt: Date.now() + 20000,
     });
     setUmpires((prev) =>
       prev.map((u) =>
@@ -1425,7 +1556,7 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
   const applyLiveMatchUmpirePatch = useCallback((patch: LiveMatchUmpirePatchPayload) => {
     recentMatchUmpirePatchesRef.current.set(`${patch.matchId}:${patch.umpireId ?? 'all'}`, {
       patch,
-      expiresAt: Date.now() + 12000,
+      expiresAt: Date.now() + 20000,
     });
     setMatchUmpires((prev) => {
       if (patch.action === 'release') {
@@ -1492,6 +1623,7 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
   const applyLocalTournamentReset = useCallback(
     (tid?: string | null) => {
       recentPatchesRef.current.clear();
+      recentMatchMetaPatchesRef.current.clear();
       recentUmpirePatchesRef.current.clear();
       recentMatchUmpirePatchesRef.current.clear();
       if (tid) {
@@ -1586,20 +1718,39 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
   );
 
   const flushInFlightRef = useRef<Promise<void> | null>(null);
+  const outboxExecQueueRef = useRef<Promise<void>>(Promise.resolve());
+
+  const runOutboxItemSerialized = useCallback(
+    (item: LiveSyncOutboxItem): Promise<string | null> => {
+      return new Promise<string | null>((resolve) => {
+        outboxExecQueueRef.current = outboxExecQueueRef.current
+          .catch(() => undefined)
+          .then(async () => {
+            if (isOutboxItemSuperseded(item)) {
+              resolve(null);
+              return;
+            }
+            const err = await executeLiveSyncOutboxItem(item);
+            if (!err) {
+              removeOutboxItemById(item.id);
+            }
+            resolve(err);
+          });
+      });
+    },
+    []
+  );
 
   const flushOfflineQueue = useCallback(async () => {
     if (flushInFlightRef.current) return flushInFlightRef.current;
 
     const run = async () => {
       try {
-        // 1. Replay unified live sync outbox (matches, match_games, match_umpires, umpires, calls)
+        // 1. Replay unified live sync outbox sequentially through shared FIFO queue
         const outbox = readLiveSyncOutbox();
         if (outbox.length > 0) {
           for (const item of outbox) {
-            const err = await executeLiveSyncOutboxItem(item);
-            if (!err) {
-              removeOutboxItemById(item.id);
-            }
+            await runOutboxItemSerialized(item);
           }
         }
 
@@ -1632,7 +1783,7 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     });
     flushInFlightRef.current = p;
     return p;
-  }, [sendScoreEventRow, syncOfflineQueueCount]);
+  }, [runOutboxItemSerialized, sendScoreEventRow, syncOfflineQueueCount]);
 
   const syncWithBackup = useCallback(
     async (
@@ -1647,17 +1798,22 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       enqueueLiveSyncOutboxItem(fullItem);
       syncOfflineQueueCount();
 
-      const err = await executeLiveSyncOutboxItem(fullItem);
-      if (!err) {
-        removeOutboxItemById(fullItem.id);
-        syncOfflineQueueCount();
-        return { ok: true, error: null };
+      // If an initialization-only 0-0 item didn't replace an existing queued score, report ok
+      if (fullItem.kind === 'match_game_upsert' && fullItem.onlyIfMissing) {
+        const queued = readLiveSyncOutbox().some((it) => it.id === fullItem.id);
+        if (!queued) {
+          return { ok: true, error: null };
+        }
       }
 
+      const err = await runOutboxItemSerialized(fullItem);
       syncOfflineQueueCount();
+      if (!err) {
+        return { ok: true, error: null };
+      }
       return { ok: false, error: err };
     },
-    [syncOfflineQueueCount]
+    [runOutboxItemSerialized, syncOfflineQueueCount]
   );
 
   const activeTournamentId = activeTournament?.id ?? null;

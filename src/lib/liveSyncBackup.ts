@@ -54,6 +54,7 @@ export type LiveSyncOutboxItem =
       servingSide: 'A' | 'B';
       serverNumber: 1 | 2;
       isFinal: boolean;
+      onlyIfMissing?: boolean;
       updatedAt: string;
     }
   | {
@@ -185,9 +186,51 @@ export function writeLiveSyncOutbox(items: LiveSyncOutboxItem[]): void {
   }
 }
 
+export function hasPendingGameOutboxItem(
+  tournamentId: string,
+  matchId: string,
+  gameNumber?: number
+): boolean {
+  const existing = readLiveSyncOutbox();
+  return existing.some(
+    (item) =>
+      item.tournamentId === tournamentId &&
+      item.kind === 'match_game_upsert' &&
+      item.matchId === matchId &&
+      (gameNumber === undefined || item.gameNumber === gameNumber)
+  );
+}
+
+export function hasPendingMatchOutboxItem(tournamentId: string, matchId: string): boolean {
+  const existing = readLiveSyncOutbox();
+  return existing.some(
+    (item) => item.tournamentId === tournamentId && 'matchId' in item && item.matchId === matchId
+  );
+}
+
+export function isOutboxItemSuperseded(item: LiveSyncOutboxItem): boolean {
+  const existing = readLiveSyncOutbox();
+  const key = outboxCoalesceKey(item);
+  const current = existing.find((cur) => outboxCoalesceKey(cur) === key);
+  if (!current) return false;
+  if (current.id === item.id) return false;
+  const curTs = Date.parse(current.updatedAt) || 0;
+  const itemTs = Date.parse(item.updatedAt) || 0;
+  return curTs >= itemTs;
+}
+
 export function enqueueLiveSyncOutboxItem(item: LiveSyncOutboxItem): LiveSyncOutboxItem[] {
   const existing = readLiveSyncOutbox();
   const nextKey = outboxCoalesceKey(item);
+
+  // Never let a 0-0 initialization item overwrite an already-queued score mutation
+  if (item.kind === 'match_game_upsert' && item.onlyIfMissing) {
+    const alreadyQueued = existing.some((cur) => outboxCoalesceKey(cur) === nextKey);
+    if (alreadyQueued) {
+      return existing;
+    }
+  }
+
   const filtered = existing.filter((cur) => {
     if (cur.kind === 'match_umpire_assign' && item.kind === 'match_umpire_release') {
       if (cur.matchId === item.matchId && (!item.umpireId || cur.umpireId === item.umpireId)) {
@@ -253,10 +296,29 @@ export function removeOutboxItemById(itemId: string): LiveSyncOutboxItem[] {
   return next;
 }
 
+const gameWriteLocks = new Map<string, Promise<string | null>>();
+
+function withGameWriteLock(lockKey: string, task: () => Promise<string | null>): Promise<string | null> {
+  const prev = gameWriteLocks.get(lockKey) ?? Promise.resolve(null);
+  const next = prev.catch(() => null).then(task);
+  const wrapped = next.finally(() => {
+    if (gameWriteLocks.get(lockKey) === wrapped) {
+      gameWriteLocks.delete(lockKey);
+    }
+  });
+  gameWriteLocks.set(lockKey, wrapped);
+  return wrapped;
+}
+
 export async function executeLiveSyncOutboxItem(
   item: LiveSyncOutboxItem
 ): Promise<string | null> {
   try {
+    // Skip stale writes if a newer mutation for the same entity has replaced this item in the outbox
+    if (isOutboxItemSuperseded(item)) {
+      return null;
+    }
+
     switch (item.kind) {
       case 'match_patch': {
         const { error } = await supabase
@@ -267,49 +329,102 @@ export async function executeLiveSyncOutboxItem(
       }
 
       case 'match_game_upsert': {
-        const basePayload = {
-          match_id: item.matchId,
-          game_number: item.gameNumber,
-          score_a: item.scoreA,
-          score_b: item.scoreB,
-          serving_side: item.servingSide,
-          server_number: item.serverNumber,
-          is_final: item.isFinal,
-        };
-
-        const { data: existingRows, error: lookupErr } = await supabase
-          .from('match_games')
-          .select('id')
-          .eq('match_id', item.matchId)
-          .eq('game_number', item.gameNumber)
-          .order('created_at', { ascending: true });
-
-        if (lookupErr) return lookupErr.message;
-
-        const rows = (existingRows as Array<{ id: string }>) ?? [];
-        if (rows.length > 0) {
-          const { error: updErr } = await supabase
-            .from('match_games')
-            .update(basePayload)
-            .eq('id', rows[0].id);
-          if (updErr) return updErr.message;
-          // Clean up any duplicate rows for the same game_number if race occurred
-          if (rows.length > 1) {
-            const extraIds = rows.slice(1).map((r) => r.id);
-            await supabase.from('match_games').delete().in('id', extraIds);
+        const lockKey = `${item.matchId}:${item.gameNumber}`;
+        return withGameWriteLock(lockKey, async () => {
+          if (isOutboxItemSuperseded(item)) {
+            return null;
           }
-          return null;
-        }
 
-        const { error: insertErr } = await supabase.from('match_games').insert({
-          ...basePayload,
-          tournament_id: item.tournamentId,
+          const basePayload = {
+            match_id: item.matchId,
+            game_number: item.gameNumber,
+            score_a: item.scoreA,
+            score_b: item.scoreB,
+            serving_side: item.servingSide,
+            server_number: item.serverNumber,
+            is_final: item.isFinal,
+          };
+
+          const { data: existingRows, error: lookupErr } = await supabase
+            .from('match_games')
+            .select('id, updated_at, created_at, score_a, score_b, is_final')
+            .eq('match_id', item.matchId)
+            .eq('game_number', item.gameNumber)
+            .order('updated_at', { ascending: false })
+            .order('created_at', { ascending: false });
+
+          if (lookupErr) return lookupErr.message;
+
+          const rows =
+            (existingRows as Array<{
+              id: string;
+              updated_at?: string | null;
+              created_at?: string | null;
+              score_a?: number | null;
+              score_b?: number | null;
+              is_final?: boolean | null;
+            }>) ?? [];
+
+          if (rows.length > 0) {
+            // Never overwrite an existing game row when initializing a game at 0-0
+            if (item.onlyIfMissing) {
+              return null;
+            }
+
+            // Pick the authoritative row (finalized first, then newest timestamp)
+            const sorted = [...rows].sort((a, b) => {
+              if (Boolean(a.is_final) !== Boolean(b.is_final)) {
+                return a.is_final ? -1 : 1;
+              }
+              const tb = Date.parse(b.updated_at || b.created_at || '') || 0;
+              const ta = Date.parse(a.updated_at || a.created_at || '') || 0;
+              return tb - ta;
+            });
+            const targetRow = sorted[0];
+
+            let { error: updErr } = await supabase
+              .from('match_games')
+              .update({ ...basePayload, updated_at: item.updatedAt })
+              .eq('id', targetRow.id);
+            if (updErr && updErr.code === '42703') {
+              const retryRes = await supabase
+                .from('match_games')
+                .update(basePayload)
+                .eq('id', targetRow.id);
+              updErr = retryRes.error;
+            }
+            if (updErr) return updErr.message;
+
+            // Best-effort cleanup of any duplicate rows for the same game_number
+            if (sorted.length > 1) {
+              const extraIds = sorted.slice(1).map((r) => r.id);
+              try {
+                await supabase.from('match_games').delete().in('id', extraIds);
+              } catch {
+                // Non-blocking if caller lacks DELETE permission
+              }
+            }
+            return null;
+          }
+
+          let { error: insertErr } = await supabase.from('match_games').insert({
+            ...basePayload,
+            tournament_id: item.tournamentId,
+            updated_at: item.updatedAt,
+          });
+          if (insertErr && insertErr.code === '42703') {
+            const retryRes = await supabase.from('match_games').insert({
+              ...basePayload,
+              tournament_id: item.tournamentId,
+            });
+            insertErr = retryRes.error;
+          }
+          if (insertErr && insertErr.code === '42703') {
+            const retryRes2 = await supabase.from('match_games').insert(basePayload);
+            insertErr = retryRes2.error;
+          }
+          return insertErr ? insertErr.message : null;
         });
-        if (insertErr && insertErr.code === '42703') {
-          const { error: retryErr } = await supabase.from('match_games').insert(basePayload);
-          return retryErr ? retryErr.message : null;
-        }
-        return insertErr ? insertErr.message : null;
       }
 
       case 'match_umpire_assign': {
@@ -480,15 +595,17 @@ export function applyOutboxToTournamentRows(params: {
         (g) => g.match_id === item.matchId && g.game_number === item.gameNumber
       );
       if (idx >= 0) {
-        nextGames[idx] = {
-          ...nextGames[idx],
-          score_a: item.scoreA,
-          score_b: item.scoreB,
-          serving_side: item.servingSide,
-          server_number: item.serverNumber,
-          is_final: item.isFinal,
-          updated_at: item.updatedAt,
-        };
+        if (!item.onlyIfMissing) {
+          nextGames[idx] = {
+            ...nextGames[idx],
+            score_a: item.scoreA,
+            score_b: item.scoreB,
+            serving_side: item.servingSide,
+            server_number: item.serverNumber,
+            is_final: item.isFinal,
+            updated_at: item.updatedAt,
+          };
+        }
       } else {
         nextGames.push({
           id: `backup-${item.matchId}-g${item.gameNumber}`,
@@ -580,30 +697,44 @@ export function applyOutboxToTournamentRows(params: {
 }
 
 export function deduplicateMatchGames(games: MatchGame[]): MatchGame[] {
-  const byNumber = new Map<number, MatchGame>();
+  const byKey = new Map<string, MatchGame>();
   for (const g of games) {
-    const prev = byNumber.get(g.game_number);
+    const key = `${g.match_id}:${g.game_number}`;
+    const prev = byKey.get(key);
     if (!prev) {
-      byNumber.set(g.game_number, g);
+      byKey.set(key, g);
       continue;
     }
-    // Prefer finalized game, then newer updated_at, then higher combined points
+    // Prefer finalized game, then newer updated_at, then higher combined points, then persisted DB row
     if (g.is_final && !prev.is_final) {
-      byNumber.set(g.game_number, g);
+      byKey.set(key, g);
       continue;
     }
     if (!g.is_final && prev.is_final) continue;
     const prevTs = Date.parse(prev.updated_at || prev.created_at || '') || 0;
     const curTs = Date.parse(g.updated_at || g.created_at || '') || 0;
     if (curTs > prevTs) {
-      byNumber.set(g.game_number, g);
+      byKey.set(key, g);
       continue;
     }
-    if (curTs === prevTs && g.score_a + g.score_b > prev.score_a + prev.score_b) {
-      byNumber.set(g.game_number, g);
+    if (curTs === prevTs) {
+      const prevTotal = prev.score_a + prev.score_b;
+      const curTotal = g.score_a + g.score_b;
+      if (curTotal > prevTotal) {
+        byKey.set(key, g);
+        continue;
+      }
+      const prevIsSynthetic = prev.id.startsWith('live-') || prev.id.startsWith('backup-');
+      const curIsSynthetic = g.id.startsWith('live-') || g.id.startsWith('backup-');
+      if (curTotal === prevTotal && prevIsSynthetic && !curIsSynthetic) {
+        byKey.set(key, g);
+      }
     }
   }
-  return Array.from(byNumber.values()).sort((a, b) => a.game_number - b.game_number);
+  return Array.from(byKey.values()).sort((a, b) => {
+    if (a.match_id !== b.match_id) return a.match_id.localeCompare(b.match_id);
+    return a.game_number - b.game_number;
+  });
 }
 
 export function saveTournamentBackupSnapshot(snapshot: TournamentBackupSnapshot): void {

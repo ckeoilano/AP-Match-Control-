@@ -377,12 +377,6 @@ export const MatchControlTab: React.FC = () => {
 
     publishLiveScorePatch({
       matchId,
-      gameNumber: latestGame?.game_number ?? 1,
-      scoreA: latestGame?.score_a ?? 0,
-      scoreB: latestGame?.score_b ?? 0,
-      servingSide: latestGame?.serving_side ?? 'A',
-      serverNumber: latestGame?.server_number ?? 1,
-      isFinal: latestGame?.is_final ?? isFinalStatus,
       matchStatus: updates.status ?? targetMatch?.status,
       courtId:
         updates.court_id !== undefined
