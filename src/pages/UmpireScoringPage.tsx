@@ -124,7 +124,7 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
   const [nextQueuedPrompt, setNextQueuedPrompt] = useState<{
     courtId: string;
     courtName: string;
-    match: HydratedMatch;
+    matchId: string;
   } | null>(null);
   const seqRef = useRef<number>(1);
   const undoStackRef = useRef<RallySnapshot[]>([]);
@@ -1488,15 +1488,23 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
 
       const totalA = finalGamesList.reduce((acc, g) => acc + (g.score_a > g.score_b ? 1 : 0), 0);
       const totalB = finalGamesList.reduce((acc, g) => acc + (g.score_b > g.score_a ? 1 : 0), 0);
+      const ptsA = finalGamesList.reduce((acc, g) => acc + g.score_a, 0);
+      const ptsB = finalGamesList.reduce((acc, g) => acc + g.score_b, 0);
 
       const winnerEntryId =
         totalA > totalB
           ? activeMatch.participantA?.entry_id
           : totalB > totalA
             ? activeMatch.participantB?.entry_id
-            : finalScoreA >= finalScoreB
+            : ptsA > ptsB
               ? activeMatch.participantA?.entry_id
-              : activeMatch.participantB?.entry_id;
+              : ptsB > ptsA
+                ? activeMatch.participantB?.entry_id
+                : finalScoreA > finalScoreB
+                  ? activeMatch.participantA?.entry_id
+                  : finalScoreB > finalScoreA
+                    ? activeMatch.participantB?.entry_id
+                    : null;
 
       const nextStatus = 'Completed';
       const endMs = Date.now();
@@ -1519,6 +1527,8 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
         serverNumber: finalServNum,
         isFinal: true,
         matchStatus: nextStatus,
+        actualEndAt: actualEnd,
+        winnerEntryId: winnerEntryId ?? null,
         ...(adjustedStartIso ? { actualStartAt: adjustedStartIso } : {}),
         timerPaused: false,
         timerPausedAt: null,
@@ -1615,7 +1625,7 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
           setNextQueuedPrompt({
             courtId: effectiveCourtId,
             courtName: cObj?.name ?? 'Court',
-            match: nextUp,
+            matchId: nextUp.id,
           });
         }
       }
@@ -1631,15 +1641,130 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
   const handleReleaseCourt = async (options?: { skipNextPrompt?: boolean }) => {
     if (!activeMatch || !activeTournament) return;
     await writeQueueRef.current;
-    const nowIso = new Date().toISOString();
+    const endMs = Date.now();
+    const nowIso = new Date(endMs).toISOString();
     const releasedCourtId =
       selectedCourtId || activeMatch.court_id || activeMatch.schedule_item?.court_id || '';
+
+    // If the umpire releases a match that is still In Progress with a recorded score, finalize it automatically
+    // so pool standings and semifinal brackets never get stuck waiting on an un-ended match.
+    const activeGNum = currentGame?.game_number ?? activeGameNumber ?? 1;
+    const liveA =
+      liveGameRef.current?.matchId === activeMatch.id &&
+      liveGameRef.current.gameNumber === activeGNum
+        ? liveGameRef.current.scoreA
+        : (currentGame?.score_a ?? 0);
+    const liveB =
+      liveGameRef.current?.matchId === activeMatch.id &&
+      liveGameRef.current.gameNumber === activeGNum
+        ? liveGameRef.current.scoreB
+        : (currentGame?.score_b ?? 0);
+    const liveServSide =
+      liveGameRef.current?.matchId === activeMatch.id &&
+      liveGameRef.current.gameNumber === activeGNum
+        ? liveGameRef.current.servingSide
+        : (currentGame?.serving_side ?? 'A');
+    const liveServNum =
+      liveGameRef.current?.matchId === activeMatch.id &&
+      liveGameRef.current.gameNumber === activeGNum
+        ? liveGameRef.current.serverNumber
+        : (currentGame?.server_number ?? initialServerNumber);
+    const hasRecordedScore =
+      activeMatch.games.some((g) => g.score_a > 0 || g.score_b > 0) || liveA > 0 || liveB > 0;
+    const shouldAutoComplete = activeMatch.status === 'In Progress' && hasRecordedScore;
+
+    let autoWinnerId: string | null | undefined;
+    let adjustedStartIso: string | undefined;
+    if (shouldAutoComplete) {
+      const mergedGames = activeMatch.games.some((g) => g.game_number === activeGNum)
+        ? activeMatch.games.map((g) =>
+            g.game_number === activeGNum
+              ? { ...g, score_a: liveA, score_b: liveB, is_final: true }
+              : g
+          )
+        : [
+            ...activeMatch.games,
+            { game_number: activeGNum, score_a: liveA, score_b: liveB, is_final: true },
+          ];
+      const gamesA = mergedGames.reduce((acc, g) => acc + (g.score_a > g.score_b ? 1 : 0), 0);
+      const gamesB = mergedGames.reduce((acc, g) => acc + (g.score_b > g.score_a ? 1 : 0), 0);
+      const ptsA = mergedGames.reduce((acc, g) => acc + g.score_a, 0);
+      const ptsB = mergedGames.reduce((acc, g) => acc + g.score_b, 0);
+      autoWinnerId =
+        gamesA > gamesB
+          ? (activeMatch.participantA?.entry_id ?? null)
+          : gamesB > gamesA
+            ? (activeMatch.participantB?.entry_id ?? null)
+            : ptsA > ptsB
+              ? (activeMatch.participantA?.entry_id ?? null)
+              : ptsB > ptsA
+                ? (activeMatch.participantB?.entry_id ?? null)
+                : null;
+
+      if (activePauseState && activeMatch.actual_start_at) {
+        const startMs = Date.parse(activeMatch.actual_start_at);
+        const pausedAtMs = Date.parse(activePauseState.pausedAt);
+        if (Number.isFinite(startMs) && Number.isFinite(pausedAtMs)) {
+          adjustedStartIso = new Date(startMs + Math.max(0, endMs - pausedAtMs)).toISOString();
+        }
+      }
+
+      publishLiveScorePatch({
+        matchId: activeMatch.id,
+        gameNumber: activeGNum,
+        scoreA: liveA,
+        scoreB: liveB,
+        servingSide: liveServSide,
+        serverNumber: liveServNum,
+        isFinal: true,
+        matchStatus: 'Completed',
+        actualEndAt: nowIso,
+        courtReleasedAt: nowIso,
+        winnerEntryId: autoWinnerId,
+        ...(adjustedStartIso ? { actualStartAt: adjustedStartIso } : {}),
+        timerPaused: false,
+        timerPausedAt: null,
+        timerFrozenMs: null,
+        timerPauseReason: null,
+      });
+
+      await syncWithBackup({
+        kind: 'match_game_upsert',
+        tournamentId: activeMatch.tournament_id,
+        matchId: activeMatch.id,
+        gameNumber: activeGNum,
+        scoreA: liveA,
+        scoreB: liveB,
+        servingSide: liveServSide,
+        serverNumber: liveServNum,
+        isFinal: true,
+      });
+    } else {
+      publishLiveScorePatch({
+        matchId: activeMatch.id,
+        courtReleasedAt: nowIso,
+        timerPaused: false,
+        timerPausedAt: null,
+        timerFrozenMs: null,
+        timerPauseReason: null,
+      });
+    }
 
     await syncWithBackup({
       kind: 'match_patch',
       tournamentId: activeTournament.id,
       matchId: activeMatch.id,
-      patch: { court_released_at: nowIso },
+      patch: {
+        court_released_at: nowIso,
+        ...(shouldAutoComplete
+          ? {
+              status: 'Completed' as const,
+              actual_end_at: nowIso,
+              winner_entry_id: autoWinnerId ?? null,
+              ...(adjustedStartIso ? { actual_start_at: adjustedStartIso } : {}),
+            }
+          : {}),
+      },
     });
 
     if (activeUmpire) {
@@ -1668,7 +1793,11 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
     setCourtChangeAlertVisible(false);
     setActiveMatchId('');
     setSelectedCourtId('');
-    setStatusFeedback('Court released. Tournament Handler notified for next match call.');
+    setStatusFeedback(
+      shouldAutoComplete
+        ? 'Match completed, saved, and court released. Standings and playoffs updated.'
+        : 'Court released. Tournament Handler notified for next match call.'
+    );
     await refreshActiveTournament();
 
     if (!options?.skipNextPrompt && releasedCourtId) {
@@ -1680,7 +1809,7 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
         setNextQueuedPrompt({
           courtId: releasedCourtId,
           courtName: cObj?.name ?? 'Court',
-          match: nextUp,
+          matchId: nextUp.id,
         });
       }
     }
@@ -2799,7 +2928,10 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
         )}
       </main>
 
-      {nextQueuedPrompt && (
+      {nextQueuedPrompt && (() => {
+        const liveNextMatch = matches.find((m) => m.id === nextQueuedPrompt.matchId);
+        if (!liveNextMatch) return null;
+        return (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#1B1C28]/80 p-4 backdrop-blur-sm">
           <div className="animate-call-overlay w-full max-w-md rounded-[26px] border-2 border-[#E4FF1A] bg-[#272838] p-6 text-white space-y-4 shadow-2xl">
             <div className="flex items-center justify-between gap-2">
@@ -2807,18 +2939,18 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
                 Next Up · {nextQueuedPrompt.courtName}
               </span>
               <span className="font-mono-num text-xs font-semibold text-[#B1E4E3]">
-                Match #{nextQueuedPrompt.match.match_number}
+                Match #{liveNextMatch.match_number}
               </span>
             </div>
 
             <div>
               <div className="label-caps text-[#B1E4E3]">
                 {[
-                  nextQueuedPrompt.match.event?.category?.name,
-                  nextQueuedPrompt.match.event?.division?.name,
+                  liveNextMatch.event?.category?.name,
+                  liveNextMatch.event?.division?.name,
                 ]
                   .filter(Boolean)
-                  .join(' · ') || nextQueuedPrompt.match.event?.label}
+                  .join(' · ') || liveNextMatch.event?.label}
               </div>
               <h3 className="font-display text-2xl font-semibold tracking-[-0.03em] mt-1">
                 Ready for next queued match
@@ -2826,7 +2958,7 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
             </div>
 
             <MatchupCard
-              match={nextQueuedPrompt.match}
+              match={liveNextMatch}
               poolLookup={poolLookup}
               matchLookup={matchLookup}
               variant="dark"
@@ -2839,7 +2971,7 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
                 onClick={async () => {
                   const target = nextQueuedPrompt;
                   setNextQueuedPrompt(null);
-                  await handleEnterCourt(target.courtId, target.match);
+                  await handleEnterCourt(target.courtId, liveNextMatch);
                 }}
                 className="flex-1 h-11 rounded-full bg-[#E4FF1A] px-5 text-xs font-bold text-[#272838] cursor-pointer"
               >
@@ -2858,7 +2990,8 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
             </div>
           </div>
         </div>
-      )}
+        );
+      })()}
     </div>
   );
 };

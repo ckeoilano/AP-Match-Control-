@@ -74,6 +74,9 @@ export interface LiveScorePatchPayload {
   matchStatus?: MatchStatus;
   courtId?: string;
   actualStartAt?: string;
+  actualEndAt?: string | null;
+  courtReleasedAt?: string | null;
+  winnerEntryId?: string | null;
   timerPaused?: boolean;
   timerPausedAt?: string | null;
   timerFrozenMs?: number | null;
@@ -318,6 +321,9 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         matchStatus?: MatchStatus;
         courtId?: string;
         actualStartAt?: string;
+        actualEndAt?: string | null;
+        courtReleasedAt?: string | null;
+        winnerEntryId?: string | null;
         expiresAt: number;
       }
     >
@@ -568,7 +574,10 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         (meta.courtId === undefined || m.court_id === meta.courtId) &&
         (meta.actualStartAt === undefined ||
           (Boolean(m.actual_start_at) &&
-            Math.abs(Date.parse(m.actual_start_at!) - Date.parse(meta.actualStartAt)) < 1000));
+            Math.abs(Date.parse(m.actual_start_at!) - Date.parse(meta.actualStartAt)) < 1000)) &&
+        (meta.actualEndAt === undefined || m.actual_end_at === meta.actualEndAt) &&
+        (meta.courtReleasedAt === undefined || m.court_released_at === meta.courtReleasedAt) &&
+        (meta.winnerEntryId === undefined || m.winner_entry_id === meta.winnerEntryId);
       if (dbMatchesMeta) {
         recentMatchMetaPatchesRef.current.delete(m.id);
         return m;
@@ -578,6 +587,10 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         status: meta.matchStatus ?? m.status,
         court_id: meta.courtId ?? m.court_id,
         actual_start_at: meta.actualStartAt ?? m.actual_start_at,
+        actual_end_at: meta.actualEndAt !== undefined ? meta.actualEndAt : m.actual_end_at,
+        court_released_at:
+          meta.courtReleasedAt !== undefined ? meta.courtReleasedAt : m.court_released_at,
+        winner_entry_id: meta.winnerEntryId !== undefined ? meta.winnerEntryId : m.winner_entry_id,
       };
     });
     if (!hasMatchError) {
@@ -1107,8 +1120,9 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         }
         knownMatchIdsRef.current = new Set(matchIds);
 
-        const [mgRes, muRes, svfRes, chRes] = await Promise.all([
+        const [mgRes, mpRes, muRes, svfRes, chRes] = await Promise.all([
           fetchChunks<MatchGame>('match_games', 'match_id', matchIds, 'game_number'),
+          fetchChunks<MatchParticipant>('match_participants', 'match_id', matchIds),
           fetchChunks<MatchUmpire>('match_umpires', 'match_id', matchIds),
           fetchChunks<ScoreVerification>(
             'score_verifications',
@@ -1121,6 +1135,7 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         ]);
 
         const mgRows = mgRes.rows;
+        const mpRows = mpRes.rows;
         const muRows = muRes.rows;
         const svfRows = svfRes.rows;
         const chRows = chRes.rows;
@@ -1138,7 +1153,10 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
             (meta.courtId === undefined || m.court_id === meta.courtId) &&
             (meta.actualStartAt === undefined ||
               (Boolean(m.actual_start_at) &&
-                Math.abs(Date.parse(m.actual_start_at!) - Date.parse(meta.actualStartAt)) < 1000));
+                Math.abs(Date.parse(m.actual_start_at!) - Date.parse(meta.actualStartAt)) < 1000)) &&
+            (meta.actualEndAt === undefined || m.actual_end_at === meta.actualEndAt) &&
+            (meta.courtReleasedAt === undefined || m.court_released_at === meta.courtReleasedAt) &&
+            (meta.winnerEntryId === undefined || m.winner_entry_id === meta.winnerEntryId);
           if (dbMatchesMeta) {
             recentMatchMetaPatchesRef.current.delete(m.id);
             return m;
@@ -1148,6 +1166,11 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
             status: meta.matchStatus ?? m.status,
             court_id: meta.courtId ?? m.court_id,
             actual_start_at: meta.actualStartAt ?? m.actual_start_at,
+            actual_end_at: meta.actualEndAt !== undefined ? meta.actualEndAt : m.actual_end_at,
+            court_released_at:
+              meta.courtReleasedAt !== undefined ? meta.courtReleasedAt : m.court_released_at,
+            winner_entry_id:
+              meta.winnerEntryId !== undefined ? meta.winnerEntryId : m.winner_entry_id,
           };
         });
 
@@ -1282,6 +1305,7 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         const callRows = (callRes.data as PlayerCall[]) ?? [];
 
         setRawMatches(outboxSynced.rawMatches);
+        if (!mpRes.hadError && mpRows.length > 0) setMatchParticipants(mpRows);
         if (!mgRes.hadError) setMatchGames(dedupedGames);
         if (!umpRes.error) setUmpires(outboxSynced.umpires);
         if (!muRes.hadError) setMatchUmpires(outboxSynced.matchUmpires);
@@ -1435,13 +1459,28 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       });
     }
 
-    if (patch.matchStatus || patch.courtId || patch.actualStartAt) {
+    if (
+      patch.matchStatus ||
+      patch.courtId ||
+      patch.actualStartAt ||
+      patch.actualEndAt !== undefined ||
+      patch.courtReleasedAt !== undefined ||
+      patch.winnerEntryId !== undefined
+    ) {
       const prevMeta = recentMatchMetaPatchesRef.current.get(patch.matchId);
       recentMatchMetaPatchesRef.current.set(patch.matchId, {
         matchId: patch.matchId,
         matchStatus: patch.matchStatus ?? prevMeta?.matchStatus,
         courtId: patch.courtId ?? prevMeta?.courtId,
         actualStartAt: patch.actualStartAt ?? prevMeta?.actualStartAt,
+        actualEndAt:
+          patch.actualEndAt !== undefined ? patch.actualEndAt : prevMeta?.actualEndAt,
+        courtReleasedAt:
+          patch.courtReleasedAt !== undefined
+            ? patch.courtReleasedAt
+            : prevMeta?.courtReleasedAt,
+        winnerEntryId:
+          patch.winnerEntryId !== undefined ? patch.winnerEntryId : prevMeta?.winnerEntryId,
         expiresAt,
       });
       setRawMatches((prev) =>
@@ -1452,6 +1491,14 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
                 status: patch.matchStatus ?? m.status,
                 court_id: patch.courtId ?? m.court_id,
                 actual_start_at: patch.actualStartAt ?? m.actual_start_at,
+                actual_end_at:
+                  patch.actualEndAt !== undefined ? patch.actualEndAt : m.actual_end_at,
+                court_released_at:
+                  patch.courtReleasedAt !== undefined
+                    ? patch.courtReleasedAt
+                    : m.court_released_at,
+                winner_entry_id:
+                  patch.winnerEntryId !== undefined ? patch.winnerEntryId : m.winner_entry_id,
                 updated_at: nowIso,
               }
             : m
@@ -2429,11 +2476,14 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         poolEntries.filter((pe) => pe.pool_id === pool.id).map((pe) => pe.entry_id)
       );
       const relevantRrMatches = baseMatches.filter((m) => {
-        if (m.stage !== 'Round Robin' || m.status === 'Cancelled') return false;
+        const isRr = String(m.stage || '').trim().toLowerCase() === 'round robin';
+        if (!isRr || m.status === 'Cancelled') return false;
+        const a = m.participantA?.entry_id;
+        const b = m.participantB?.entry_id;
+        // Skip orphaned placeholder rows that have no participants assigned
+        if (!a && !b) return false;
         if (m.pool_id === pool.id) return true;
         if (!m.pool_id && m.event_id === pool.event_id) {
-          const a = m.participantA?.entry_id;
-          const b = m.participantB?.entry_id;
           return Boolean(a && b && peIds.has(a) && peIds.has(b));
         }
         return false;
@@ -2474,8 +2524,8 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     };
 
     let working = baseMatches;
-    // Two passes: pass 1 resolves Pool Rank (Semifinals), pass 2 propagates Winner/Loser (Gold/Bronze)
-    for (let pass = 0; pass < 2; pass += 1) {
+    // Multi-pass resolution: pass 1 resolves Pool Rank (Semifinals), passes 2+ propagate Winner/Loser (Gold/Bronze)
+    for (let pass = 0; pass < 3; pass += 1) {
       const lookup = new Map(working.map((m) => [m.id, m]));
       let changed = false;
 
@@ -2486,15 +2536,14 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
           if (!part || part.entry_id) return part;
 
           let resolvedEntryId: string | undefined;
+          const rankNum = part.source_rank != null ? Number(part.source_rank) : NaN;
           if (
             part.source_type === 'Pool Rank' &&
             part.source_pool_id &&
-            part.source_rank != null &&
+            Number.isFinite(rankNum) &&
             completedPoolIds.has(part.source_pool_id)
           ) {
-            resolvedEntryId = standingByPoolRank.get(
-              `${part.source_pool_id}:${part.source_rank}`
-            );
+            resolvedEntryId = standingByPoolRank.get(`${part.source_pool_id}:${rankNum}`);
           } else if (
             (part.source_type === 'Winner of Match' || part.source_type === 'Loser of Match') &&
             part.source_match_id

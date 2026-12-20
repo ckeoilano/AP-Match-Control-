@@ -372,6 +372,7 @@ export const MatchControlTab: React.FC = () => {
       actual_start_at?: string | null;
       actual_end_at?: string | null;
       court_released_at?: string | null;
+      winner_entry_id?: string | null;
     } = {};
 
     if (updates.court_id !== undefined) {
@@ -385,6 +386,36 @@ export const MatchControlTab: React.FC = () => {
       if (isFinalStatus) {
         if (!targetMatch?.actual_end_at) patch.actual_end_at = nowIso;
         if (!targetMatch?.court_released_at) patch.court_released_at = nowIso;
+        if (
+          updates.status === 'Completed' &&
+          !targetMatch?.winner_entry_id &&
+          targetMatch?.games &&
+          targetMatch.games.length > 0
+        ) {
+          let gamesA = 0;
+          let gamesB = 0;
+          let ptsA = 0;
+          let ptsB = 0;
+          for (const g of targetMatch.games) {
+            ptsA += g.score_a;
+            ptsB += g.score_b;
+            if (g.score_a > g.score_b) gamesA += 1;
+            else if (g.score_b > g.score_a) gamesB += 1;
+          }
+          const inferredWinner =
+            gamesA > gamesB
+              ? targetMatch.participantA?.entry_id
+              : gamesB > gamesA
+                ? targetMatch.participantB?.entry_id
+                : ptsA > ptsB
+                  ? targetMatch.participantA?.entry_id
+                  : ptsB > ptsA
+                    ? targetMatch.participantB?.entry_id
+                    : undefined;
+          if (inferredWinner) {
+            patch.winner_entry_id = inferredWinner;
+          }
+        }
       }
     }
 
@@ -396,7 +427,43 @@ export const MatchControlTab: React.FC = () => {
           ? updates.court_id || undefined
           : targetMatch?.court_id ?? undefined,
       actualStartAt: patch.actual_start_at ?? undefined,
+      ...(patch.actual_end_at !== undefined ? { actualEndAt: patch.actual_end_at } : {}),
+      ...(patch.court_released_at !== undefined
+        ? { courtReleasedAt: patch.court_released_at }
+        : {}),
+      ...(patch.winner_entry_id !== undefined ? { winnerEntryId: patch.winner_entry_id } : {}),
+      ...(isFinalStatus
+        ? {
+            timerPaused: false,
+            timerPausedAt: null,
+            timerFrozenMs: null,
+            timerPauseReason: null,
+          }
+        : {}),
     });
+
+    if (updates.status === 'Completed' && latestGame && !latestGame.is_final) {
+      publishLiveScorePatch({
+        matchId,
+        gameNumber: latestGame.game_number,
+        scoreA: latestGame.score_a,
+        scoreB: latestGame.score_b,
+        servingSide: latestGame.serving_side,
+        serverNumber: latestGame.server_number,
+        isFinal: true,
+      });
+      await syncWithBackup({
+        kind: 'match_game_upsert',
+        tournamentId: activeTournament.id,
+        matchId,
+        gameNumber: latestGame.game_number,
+        scoreA: latestGame.score_a,
+        scoreB: latestGame.score_b,
+        servingSide: latestGame.serving_side,
+        serverNumber: latestGame.server_number,
+        isFinal: true,
+      });
+    }
 
     const res = await syncWithBackup({
       kind: 'match_patch',
