@@ -1940,6 +1940,18 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       )
       .on(
         'postgres_changes',
+        { event: '*', schema: 'public', table: 'match_participants' },
+        (payload) => {
+          if (belongsToKnownMatch(payload)) scheduleRealtimeRefresh();
+        }
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'entries', filter: `tournament_id=eq.${tid}` },
+        scheduleRealtimeRefresh
+      )
+      .on(
+        'postgres_changes',
         { event: '*', schema: 'public', table: 'match_games' },
         (payload) => {
           if (belongsToKnownMatch(payload)) scheduleLiveDeltaRefresh(tid);

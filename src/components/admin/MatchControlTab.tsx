@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import {
+  ArrowLeftRight,
   Award,
   Bell,
   Check,
@@ -13,6 +14,7 @@ import {
   RotateCcw,
   Trash2,
   UserPlus,
+  Users,
   X,
 } from 'lucide-react';
 import { QRCodeSVG } from 'qrcode.react';
@@ -104,6 +106,15 @@ export const MatchControlTab: React.FC = () => {
   const [goldEntryId, setGoldEntryId] = useState('');
   const [silverEntryId, setSilverEntryId] = useState('');
   const [bronzeEntryId, setBronzeEntryId] = useState('');
+
+  const [editingPlayersMatchId, setEditingPlayersMatchId] = useState<string | null>(null);
+  const [editSideAEntryId, setEditSideAEntryId] = useState<string>('');
+  const [editSideBEntryId, setEditSideBEntryId] = useState<string>('');
+  const [editSideACustomName, setEditSideACustomName] = useState('');
+  const [editSideBCustomName, setEditSideBCustomName] = useState('');
+  const [savingPlayers, setSavingPlayers] = useState(false);
+  const [playersModalError, setPlayersModalError] = useState<string | null>(null);
+  const [playersSuccessNotice, setPlayersSuccessNotice] = useState<string | null>(null);
 
   const hasActiveTimers = matches.some(
     (m) => m.status === 'In Progress' || m.status === 'Called'
@@ -782,6 +793,162 @@ export const MatchControlTab: React.FC = () => {
     return null;
   };
 
+  const CUSTOM_ENTRY_VALUE = '__custom__';
+
+  const formatEntryOptionLabel = (entry: (typeof entries)[number]): string => {
+    const names = entry.players
+      .map((p) => p.display_name || `${p.first_name} ${p.last_name}`.trim())
+      .filter(Boolean);
+    return (
+      entry.team_name?.trim() ||
+      (names.length > 0 ? names.join(' / ') : entry.reference_code)
+    );
+  };
+
+  const openEditPlayersModal = (match: HydratedMatch) => {
+    setEditingPlayersMatchId(match.id);
+    setEditSideAEntryId(match.participantA?.entry_id ?? '');
+    setEditSideBEntryId(match.participantB?.entry_id ?? '');
+    setEditSideACustomName('');
+    setEditSideBCustomName('');
+    setPlayersModalError(null);
+  };
+
+  const handleSwapEditSides = () => {
+    const prevAId = editSideAEntryId;
+    const prevAName = editSideACustomName;
+    setEditSideAEntryId(editSideBEntryId);
+    setEditSideACustomName(editSideBCustomName);
+    setEditSideBEntryId(prevAId);
+    setEditSideBCustomName(prevAName);
+  };
+
+  const createCustomEntry = async (eventId: string, rawName: string): Promise<string> => {
+    const cleanName = rawName.trim();
+    const refCode = `MAN-${Date.now().toString(36).toUpperCase().slice(-5)}-${Math.random()
+      .toString(36)
+      .toUpperCase()
+      .slice(2, 5)}`;
+    const { data, error } = await supabase
+      .from('entries')
+      .insert({
+        tournament_id: activeTournament.id,
+        event_id: eventId,
+        reference_code: refCode,
+        team_name: cleanName,
+        status: 'Approved',
+        source: 'Admin',
+      })
+      .select('id')
+      .single();
+    if (error || !data?.id) {
+      throw new Error(error?.message || 'Could not create custom player entry.');
+    }
+    return data.id as string;
+  };
+
+  const handleSaveMatchPlayers = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const targetMatch = matches.find((m) => m.id === editingPlayersMatchId);
+    if (!targetMatch) return;
+
+    setPlayersModalError(null);
+    if (editSideAEntryId === CUSTOM_ENTRY_VALUE && !editSideACustomName.trim()) {
+      setPlayersModalError('Enter a name for Side A or choose an existing team.');
+      return;
+    }
+    if (editSideBEntryId === CUSTOM_ENTRY_VALUE && !editSideBCustomName.trim()) {
+      setPlayersModalError('Enter a name for Side B or choose an existing team.');
+      return;
+    }
+    if (
+      editSideAEntryId &&
+      editSideBEntryId &&
+      editSideAEntryId !== CUSTOM_ENTRY_VALUE &&
+      editSideBEntryId !== CUSTOM_ENTRY_VALUE &&
+      editSideAEntryId === editSideBEntryId
+    ) {
+      setPlayersModalError('Side A and Side B cannot be the same team.');
+      return;
+    }
+
+    setSavingPlayers(true);
+    try {
+      const finalEntryAId =
+        editSideAEntryId === CUSTOM_ENTRY_VALUE
+          ? await createCustomEntry(targetMatch.event_id, editSideACustomName)
+          : editSideAEntryId || null;
+      const finalEntryBId =
+        editSideBEntryId === CUSTOM_ENTRY_VALUE
+          ? await createCustomEntry(targetMatch.event_id, editSideBCustomName)
+          : editSideBEntryId || null;
+
+      const upsertSide = async (side: 'A' | 'B', entryId: string | null) => {
+        const existing = side === 'A' ? targetMatch.participantA : targetMatch.participantB;
+        if (existing?.id) {
+          const payload = entryId
+            ? {
+                entry_id: entryId,
+                source_type: 'Direct Entry' as const,
+                source_pool_id: null,
+                source_rank: null,
+                source_match_id: null,
+              }
+            : { entry_id: null };
+          const { error } = await supabase
+            .from('match_participants')
+            .update(payload)
+            .eq('id', existing.id);
+          if (error) throw new Error(error.message);
+        } else {
+          const { error } = await supabase.from('match_participants').insert({
+            match_id: targetMatch.id,
+            side,
+            entry_id: entryId,
+            source_type: 'Direct Entry',
+          });
+          if (error) throw new Error(error.message);
+        }
+      };
+
+      await Promise.all([upsertSide('A', finalEntryAId), upsertSide('B', finalEntryBId)]);
+
+      // Touch match updated_at so realtime listeners & polling detect the change everywhere
+      await supabase
+        .from('matches')
+        .update({ updated_at: new Date().toISOString() })
+        .eq('id', targetMatch.id);
+
+      await logActivity({
+        tournamentId: activeTournament.id,
+        actorUserId: profile?.id,
+        action: 'EDIT_MATCH_PLAYERS',
+        entityType: 'match_participants',
+        entityId: targetMatch.id,
+        newData: { side_a_entry_id: finalEntryAId, side_b_entry_id: finalEntryBId },
+      });
+
+      await refreshActiveTournament();
+      setEditingPlayersMatchId(null);
+      setPlayersSuccessNotice(`Updated players for Match #${targetMatch.match_number}.`);
+      window.setTimeout(() => {
+        setPlayersSuccessNotice((cur) =>
+          cur === `Updated players for Match #${targetMatch.match_number}.` ? null : cur
+        );
+      }, 4000);
+    } catch (err) {
+      setPlayersModalError(
+        err instanceof Error ? err.message : 'Failed to update players on court.'
+      );
+    } finally {
+      setSavingPlayers(false);
+    }
+  };
+
+  const editingPlayersMatch = editingPlayersMatchId
+    ? matches.find((m) => m.id === editingPlayersMatchId) ?? null
+    : null;
+
   return (
     <div className="space-y-4">
       {/* Courts 1–6 Overview & Live Match Control */}
@@ -908,6 +1075,19 @@ export const MatchControlTab: React.FC = () => {
           </div>
         )}
 
+        {playersSuccessNotice && (
+          <div className="rounded-[10px] bg-[#E4FFE6] border border-[#127475]/30 px-3 py-1.5 text-[11px] font-semibold text-[#127475] flex items-center justify-between gap-2">
+            <span>{playersSuccessNotice}</span>
+            <button
+              type="button"
+              onClick={() => setPlayersSuccessNotice(null)}
+              className="text-[11px] underline cursor-pointer shrink-0"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
+
         {viewMode === 'courts' ? (
           orderedCourts.length === 0 ? (
             <div className="rounded-[14px] border border-[#CBE9D3] bg-[#F8FDF9] py-8 text-center text-xs text-[#565A70]">
@@ -1015,10 +1195,21 @@ export const MatchControlTab: React.FC = () => {
                               />
                               <span className="font-bold text-[#272838] truncate">{catDiv}</span>
                             </div>
-                            <span className="font-mono-num text-[#565A70] shrink-0 font-semibold whitespace-nowrap">
-                              #{m.match_number}
-                              {schedTime ? ` · ${schedTime}` : ''}
-                            </span>
+                            <div className="flex items-center gap-1 shrink-0">
+                              <span className="font-mono-num text-[#565A70] font-semibold whitespace-nowrap">
+                                #{m.match_number}
+                                {schedTime ? ` · ${schedTime}` : ''}
+                              </span>
+                              <button
+                                type="button"
+                                title="Edit players on court"
+                                aria-label={`Edit players for match #${m.match_number}`}
+                                onClick={() => openEditPlayersModal(m)}
+                                className="inline-flex h-5 w-5 items-center justify-center rounded-[5px] border border-[#CBE9D3] bg-[#F8FDF9] text-[#127475] hover:bg-[#E4FFE6] hover:border-[#127475] cursor-pointer"
+                              >
+                                <Edit2 className="h-2.5 w-2.5" />
+                              </button>
+                            </div>
                           </div>
 
                           {/* Compact Live Score Rows */}
@@ -1246,21 +1437,32 @@ export const MatchControlTab: React.FC = () => {
                           <div className="text-[#565A70]">{m.stage}</div>
                         </td>
                         <td className="py-2 px-3">
-                          <div className="space-y-1">
-                            <EntryPlayers
-                              names={sideA.names}
-                              isPlaceholder={sideA.isPlaceholder}
-                              layout="inline"
-                              className="font-semibold text-[#272838]"
-                            />
-                            <div className="border-t border-[#CBE9D3]/70 pt-1">
+                          <div className="flex items-center gap-2">
+                            <div className="space-y-1 flex-1 min-w-0">
                               <EntryPlayers
-                                names={sideB.names}
-                                isPlaceholder={sideB.isPlaceholder}
+                                names={sideA.names}
+                                isPlaceholder={sideA.isPlaceholder}
                                 layout="inline"
                                 className="font-semibold text-[#272838]"
                               />
+                              <div className="border-t border-[#CBE9D3]/70 pt-1">
+                                <EntryPlayers
+                                  names={sideB.names}
+                                  isPlaceholder={sideB.isPlaceholder}
+                                  layout="inline"
+                                  className="font-semibold text-[#272838]"
+                                />
+                              </div>
                             </div>
+                            <button
+                              type="button"
+                              title="Edit players"
+                              aria-label={`Edit players for match #${m.match_number}`}
+                              onClick={() => openEditPlayersModal(m)}
+                              className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-[7px] border border-[#CBE9D3] bg-[#F8FDF9] text-[#127475] hover:bg-[#E4FFE6] hover:border-[#127475] cursor-pointer"
+                            >
+                              <Edit2 className="h-3 w-3" />
+                            </button>
                           </div>
                         </td>
                         <td className="py-2 px-3 font-mono-num font-bold whitespace-nowrap">
@@ -1804,6 +2006,165 @@ export const MatchControlTab: React.FC = () => {
                 Close
               </button>
             </div>
+          </div>
+        );
+      })()}
+
+      {editingPlayersMatch && (() => {
+        const sameEventEntries = entries.filter(
+          (ent) => ent.event_id === editingPlayersMatch.event_id
+        );
+        const otherEntries = entries.filter(
+          (ent) => ent.event_id !== editingPlayersMatch.event_id
+        );
+        const courtName =
+          courts.find(
+            (c) =>
+              c.id === (editingPlayersMatch.court_id ?? editingPlayersMatch.schedule_item?.court_id)
+          )?.name ?? 'Unassigned Court';
+        const eventNameMap = new Map(events.map((ev) => [ev.id, ev.label]));
+
+        return (
+          <div
+            className="fixed inset-0 z-50 flex items-center justify-center bg-[#1B1C28]/75 p-4 backdrop-blur-sm"
+            onClick={() => {
+              if (!savingPlayers) setEditingPlayersMatchId(null);
+            }}
+          >
+            <form
+              onSubmit={handleSaveMatchPlayers}
+              onClick={(e) => e.stopPropagation()}
+              className="w-full max-w-md rounded-[22px] bg-white border border-[#CBE9D3] p-5 space-y-4 text-[#272838]"
+            >
+              <div className="flex items-start justify-between gap-3">
+                <div className="min-w-0">
+                  <div className="inline-flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-wider text-[#127475]">
+                    <Users className="h-3.5 w-3.5" />
+                    {courtName} · Match #{editingPlayersMatch.match_number}
+                  </div>
+                  <h4 className="font-display text-xl font-semibold tracking-[-0.02em] mt-0.5">
+                    Edit Court Players
+                  </h4>
+                  <p className="text-[11px] text-[#565A70] truncate">
+                    {editingPlayersMatch.event?.label ?? 'Tournament Match'} · Scores & timer stay unchanged
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={savingPlayers}
+                  onClick={() => setEditingPlayersMatchId(null)}
+                  className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-[#CBE9D3] text-[#565A70] hover:text-[#272838] cursor-pointer"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+
+              {playersModalError && (
+                <div className="rounded-[10px] bg-red-50 border border-red-200 px-3 py-2 text-xs font-medium text-red-700">
+                  {playersModalError}
+                </div>
+              )}
+
+              <div className="space-y-3">
+                {(
+                  [
+                    {
+                      side: 'A' as const,
+                      value: editSideAEntryId,
+                      setValue: setEditSideAEntryId,
+                      customName: editSideACustomName,
+                      setCustomName: setEditSideACustomName,
+                    },
+                    {
+                      side: 'B' as const,
+                      value: editSideBEntryId,
+                      setValue: setEditSideBEntryId,
+                      customName: editSideBCustomName,
+                      setCustomName: setEditSideBCustomName,
+                    },
+                  ] as const
+                ).map(({ side, value, setValue, customName, setCustomName }) => (
+                  <React.Fragment key={side}>
+                    <div className="rounded-[14px] border border-[#CBE9D3] bg-[#F8FDF9] p-3 space-y-2">
+                      <label className="block text-[10.5px] font-bold uppercase tracking-wider text-[#127475]">
+                        Side {side}
+                      </label>
+                      <select
+                        value={value}
+                        onChange={(e) => setValue(e.target.value)}
+                        className="h-9 w-full rounded-[9px] border border-[#CBE9D3] bg-white px-2.5 text-xs font-semibold text-[#272838] cursor-pointer"
+                      >
+                        <option value="">— Clear / TBD —</option>
+                        <option value={CUSTOM_ENTRY_VALUE}>＋ Type custom player name(s)</option>
+                        {sameEventEntries.length > 0 && (
+                          <optgroup label={`This Division (${sameEventEntries.length})`}>
+                            {sameEventEntries.map((ent) => (
+                              <option key={ent.id} value={ent.id}>
+                                {formatEntryOptionLabel(ent)}
+                              </option>
+                            ))}
+                          </optgroup>
+                        )}
+                        {otherEntries.length > 0 && (
+                          <optgroup label={`Other Divisions (${otherEntries.length})`}>
+                            {otherEntries.map((ent) => (
+                              <option key={ent.id} value={ent.id}>
+                                {formatEntryOptionLabel(ent)}
+                                {eventNameMap.get(ent.event_id)
+                                  ? ` (${eventNameMap.get(ent.event_id)})`
+                                  : ''}
+                              </option>
+                            ))}
+                          </optgroup>
+                        )}
+                      </select>
+                      {value === CUSTOM_ENTRY_VALUE && (
+                        <input
+                          type="text"
+                          required
+                          autoFocus
+                          value={customName}
+                          onChange={(e) => setCustomName(e.target.value)}
+                          placeholder="e.g. Player 1 / Player 2"
+                          className="h-9 w-full rounded-[9px] border border-[#127475]/50 bg-white px-3 text-xs text-[#272838] placeholder:text-[#565A70]/70"
+                        />
+                      )}
+                    </div>
+                    {side === 'A' && (
+                      <div className="flex justify-center -my-1">
+                        <button
+                          type="button"
+                          onClick={handleSwapEditSides}
+                          className="inline-flex h-7 items-center gap-1 rounded-full border border-[#CBE9D3] bg-white px-3 text-[10.5px] font-semibold text-[#127475] hover:bg-[#E4FFE6] cursor-pointer"
+                        >
+                          <ArrowLeftRight className="h-3 w-3" />
+                          Swap Side A ↔ Side B
+                        </button>
+                      </div>
+                    )}
+                  </React.Fragment>
+                ))}
+              </div>
+
+              <div className="flex items-center justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  disabled={savingPlayers}
+                  onClick={() => setEditingPlayersMatchId(null)}
+                  className="h-9 rounded-full border border-[#CBE9D3] px-4 text-xs font-semibold text-[#272838] hover:bg-[#F8FDF9] cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingPlayers}
+                  className="inline-flex h-9 items-center gap-1.5 rounded-full bg-[#272838] px-5 text-xs font-semibold text-[#E4FF1A] hover:brightness-110 cursor-pointer disabled:opacity-60"
+                >
+                  <Check className="h-3.5 w-3.5" />
+                  {savingPlayers ? 'Saving…' : 'Save Players'}
+                </button>
+              </div>
+            </form>
           </div>
         );
       })()}
