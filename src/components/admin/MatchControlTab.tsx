@@ -791,19 +791,19 @@ export const MatchControlTab: React.FC = () => {
   return (
     <div className="space-y-4">
       {/* Courts 1–6 Overview & Live Match Control */}
-      <section className="rounded-[20px] bg-white p-4 sm:p-5 border border-[#CBE9D3] space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <h2 className="font-display text-xl sm:text-2xl font-semibold tracking-[-0.03em] text-[#272838]">
+      <section className="rounded-[18px] bg-white p-2.5 sm:p-3.5 border border-[#CBE9D3] space-y-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-0.5 min-w-0">
+            <h2 className="font-display text-base sm:text-lg font-semibold tracking-[-0.03em] text-[#272838] leading-tight">
               Court Control <span className="font-serif-accent text-[#127475]">overview</span>
             </h2>
-            <p className="text-xs text-[#565A70] mt-0.5">
-              {liveNowCount} Live · {calledNowCount} Called · {queuedMatchesCount} Queued across{' '}
-              {orderedCourts.length} active courts
+            <p className="text-[11px] text-[#565A70] whitespace-nowrap">
+              {liveNowCount} Live · {calledNowCount} Called · {queuedMatchesCount} Queued ·{' '}
+              {orderedCourts.length} courts
             </p>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center gap-1.5">
             {offlineQueueCount > 0 && (
               <button
                 type="button"
@@ -817,53 +817,52 @@ export const MatchControlTab: React.FC = () => {
                     setSyncingBackup(false);
                   }
                 }}
-                className="inline-flex h-9 items-center gap-1.5 rounded-[10px] border border-amber-300 bg-amber-50 px-3 text-xs font-semibold text-amber-900 hover:bg-amber-100 cursor-pointer disabled:opacity-60"
+                className="inline-flex h-7 sm:h-8 items-center gap-1 rounded-[8px] border border-amber-300 bg-amber-50 px-2.5 text-[11px] font-semibold text-amber-900 hover:bg-amber-100 cursor-pointer disabled:opacity-60"
               >
-                <RefreshCw className={`h-3.5 w-3.5 ${syncingBackup ? 'animate-spin' : ''}`} />
-                {syncingBackup ? 'Syncing…' : `${offlineQueueCount} Backup Pending · Sync Now`}
+                <RefreshCw className={`h-3 w-3 ${syncingBackup ? 'animate-spin' : ''}`} />
+                {syncingBackup ? 'Syncing…' : `${offlineQueueCount} Pending`}
               </button>
             )}
 
             {matchesWithProgressCount > 0 &&
               (confirmResetProgress ? (
-                <div className="inline-flex items-center gap-1.5 rounded-[10px] border border-red-200 bg-red-50 px-2.5 py-1 text-xs">
+                <div className="inline-flex items-center gap-1 rounded-[8px] border border-red-200 bg-red-50 px-2 py-0.5 text-[11px]">
                   <span className="font-semibold text-red-700">
-                    Reset {matchesWithProgressCount} match
-                    {matchesWithProgressCount === 1 ? '' : 'es'}?
+                    Reset {matchesWithProgressCount}?
                   </span>
                   <button
                     type="button"
                     disabled={resettingProgress}
                     onClick={handleResetAllMatchProgress}
-                    className="h-7 rounded-[7px] bg-red-600 px-2.5 font-semibold text-white hover:bg-red-700 cursor-pointer disabled:opacity-50"
+                    className="h-6 rounded-[6px] bg-red-600 px-2 font-semibold text-white hover:bg-red-700 cursor-pointer disabled:opacity-50"
                   >
-                    {resettingProgress ? 'Resetting…' : 'Confirm'}
+                    {resettingProgress ? '…' : 'Yes'}
                   </button>
                   <button
                     type="button"
                     disabled={resettingProgress}
                     onClick={() => setConfirmResetProgress(false)}
-                    className="h-7 rounded-[7px] border border-[#CBE9D3] bg-white px-2 font-semibold text-[#272838] cursor-pointer"
+                    className="h-6 rounded-[6px] border border-[#CBE9D3] bg-white px-2 font-semibold text-[#272838] cursor-pointer"
                   >
-                    Cancel
+                    No
                   </button>
                 </div>
               ) : (
                 <button
                   type="button"
                   onClick={() => setConfirmResetProgress(true)}
-                  className="inline-flex h-9 items-center gap-1.5 rounded-[10px] border border-red-200 bg-white px-3 text-xs font-semibold text-red-700 hover:bg-red-50 cursor-pointer"
+                  className="inline-flex h-7 sm:h-8 items-center gap-1 rounded-[8px] border border-red-200 bg-white px-2.5 text-[11px] font-semibold text-red-700 hover:bg-red-50 cursor-pointer"
                 >
-                  <RotateCcw className="h-3.5 w-3.5" />
-                  Reset Progress ({matchesWithProgressCount})
+                  <RotateCcw className="h-3 w-3" />
+                  Reset ({matchesWithProgressCount})
                 </button>
               ))}
 
-            <div className="inline-flex rounded-[10px] border border-[#CBE9D3] bg-[#F8FDF9] p-0.5 text-xs">
+            <div className="inline-flex rounded-[8px] border border-[#CBE9D3] bg-[#F8FDF9] p-0.5 text-[11px]">
               <button
                 type="button"
                 onClick={() => setViewMode('courts')}
-                className={`h-8 rounded-[8px] px-3 font-semibold cursor-pointer transition-colors ${
+                className={`h-6 sm:h-7 rounded-[6px] px-2.5 font-semibold cursor-pointer transition-colors ${
                   viewMode === 'courts'
                     ? 'bg-[#272838] text-[#E4FF1A]'
                     : 'text-[#565A70] hover:text-[#272838]'
@@ -874,13 +873,13 @@ export const MatchControlTab: React.FC = () => {
               <button
                 type="button"
                 onClick={() => setViewMode('all')}
-                className={`h-8 rounded-[8px] px-3 font-semibold cursor-pointer transition-colors ${
+                className={`h-6 sm:h-7 rounded-[6px] px-2.5 font-semibold cursor-pointer transition-colors ${
                   viewMode === 'all'
                     ? 'bg-[#272838] text-[#E4FF1A]'
                     : 'text-[#565A70] hover:text-[#272838]'
                 }`}
               >
-                All Matches ({matches.length})
+                All ({matches.length})
               </button>
             </div>
 
@@ -889,7 +888,7 @@ export const MatchControlTab: React.FC = () => {
                 aria-label="Filter matches by division"
                 value={filterEventId}
                 onChange={(e) => setFilterEventId(e.target.value)}
-                className="h-9 rounded-[10px] border border-[#CBE9D3] bg-white px-3 text-xs font-semibold text-[#272838] cursor-pointer"
+                className="h-7 sm:h-8 rounded-[8px] border border-[#CBE9D3] bg-white px-2.5 text-[11px] font-semibold text-[#272838] cursor-pointer"
               >
                 <option value="all">All Divisions ({matches.length})</option>
                 {events.map((ev) => (
@@ -903,12 +902,12 @@ export const MatchControlTab: React.FC = () => {
         </div>
 
         {assignmentError && (
-          <div className="rounded-[12px] bg-red-50 border border-red-200 px-3.5 py-2 text-xs font-medium text-red-700 flex items-center justify-between gap-2">
+          <div className="rounded-[10px] bg-red-50 border border-red-200 px-3 py-1.5 text-[11px] font-medium text-red-700 flex items-center justify-between gap-2">
             <span>{assignmentError}</span>
             <button
               type="button"
               onClick={() => setAssignmentError(null)}
-              className="text-[11px] font-semibold underline cursor-pointer"
+              className="text-[11px] font-semibold underline cursor-pointer shrink-0"
             >
               Dismiss
             </button>
@@ -917,11 +916,11 @@ export const MatchControlTab: React.FC = () => {
 
         {viewMode === 'courts' ? (
           orderedCourts.length === 0 ? (
-            <div className="rounded-[18px] border border-[#CBE9D3] bg-[#F8FDF9] py-10 text-center text-sm text-[#565A70]">
+            <div className="rounded-[14px] border border-[#CBE9D3] bg-[#F8FDF9] py-8 text-center text-xs text-[#565A70]">
               No active courts configured. Add Courts 1–6 in Tournament Setup to manage live play.
             </div>
           ) : (
-            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
+            <div className="grid grid-cols-2 md:grid-cols-3 gap-1.5 sm:gap-2.5">
               {courtSummaries.map(({ court, courtNumber, queue }) => {
                 const m = queue.spotlightMatch;
                 const nextM = queue.nextQueuedMatch;
@@ -943,7 +942,7 @@ export const MatchControlTab: React.FC = () => {
                 return (
                   <div
                     key={court.id}
-                    className={`rounded-[22px] border overflow-hidden flex flex-col justify-between bg-white transition-shadow ${
+                    className={`rounded-[14px] sm:rounded-[16px] border overflow-hidden flex flex-col justify-between bg-white transition-shadow min-w-0 ${
                       isLive
                         ? 'border-[#127475] ring-2 ring-[#127475]/20'
                         : isCalled
@@ -951,18 +950,18 @@ export const MatchControlTab: React.FC = () => {
                           : 'border-[#CBE9D3]'
                     }`}
                   >
-                    {/* Sporty Court Header */}
-                    <div>
-                      <div className="bg-[#272838] text-white px-4 py-3 flex items-center justify-between gap-2 relative overflow-hidden">
+                    {/* Compact Court Header */}
+                    <div className="min-w-0">
+                      <div className="bg-[#272838] text-white px-2 sm:px-2.5 py-1.5 flex items-center justify-between gap-1.5 relative overflow-hidden">
                         <div
-                          className="absolute left-0 top-0 bottom-0 w-1.5"
+                          className="absolute left-0 top-0 bottom-0 w-1"
                           style={{
                             backgroundColor: isLive || isCalled ? '#E4FF1A' : accentColor,
                           }}
                         />
-                        <div className="flex items-center gap-2.5 pl-1.5">
+                        <div className="flex items-center gap-1.5 pl-1 min-w-0">
                           <span
-                            className={`stat-num inline-flex h-8 w-8 items-center justify-center rounded-[10px] text-sm font-bold ${
+                            className={`stat-num inline-flex h-5 w-5 sm:h-6 sm:w-6 shrink-0 items-center justify-center rounded-[6px] text-[10px] sm:text-xs font-bold leading-none ${
                               isLive || isCalled
                                 ? 'bg-[#E4FF1A] text-[#272838]'
                                 : 'bg-[#1B1C28] text-[#E4FF1A] border border-[#3B3C55]'
@@ -970,26 +969,17 @@ export const MatchControlTab: React.FC = () => {
                           >
                             {String(courtNumber).padStart(2, '0')}
                           </span>
-                          <div>
-                            <div className="font-display text-base font-semibold tracking-[-0.02em] leading-tight">
+                          <div className="min-w-0">
+                            <div className="font-display text-[11px] sm:text-xs font-semibold tracking-[-0.02em] leading-tight truncate">
                               {court.name}
-                            </div>
-                            <div className="text-[10.5px] text-[#B1E4E3] font-mono-num">
-                              {m?.active_umpire
-                                ? `On Court: ${m.active_umpire.display_name}`
-                                : isCalled
-                                  ? 'Waiting for umpire…'
-                                  : queue.completedCount > 0
-                                    ? `${queue.completedCount} Completed`
-                                    : 'Court Ready'}
                             </div>
                           </div>
                         </div>
 
-                        <div className="flex items-center gap-1.5">
+                        <div className="flex items-center gap-1 shrink-0">
                           {timerInfo && (
                             <span
-                              className={`inline-flex items-center gap-1 rounded-[7px] px-2 py-0.5 text-[10px] font-bold font-mono-num ${
+                              className={`hidden sm:inline-flex items-center gap-0.5 rounded-[5px] px-1.5 py-0.5 text-[9px] font-bold font-mono-num leading-none ${
                                 timerInfo.tone === 'live'
                                   ? 'bg-[#127475] text-white'
                                   : timerInfo.tone === 'called'
@@ -1002,52 +992,52 @@ export const MatchControlTab: React.FC = () => {
                             </span>
                           )}
                           {isLive && (
-                            <span className="inline-flex items-center gap-1 rounded-[7px] bg-[#E4FF1A] px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-[#272838]">
+                            <span className="inline-flex items-center gap-1 rounded-[5px] bg-[#E4FF1A] px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wider text-[#272838] leading-none">
                               <span className="h-1.5 w-1.5 rounded-full bg-[#127475] animate-pulse" />
                               Live
                             </span>
                           )}
                           {isCalled && (
-                            <span className="rounded-[7px] bg-[#127475] px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-[#E4FF1A]">
-                              Called{m?.active_call ? ` #${m.active_call.call_number}` : ''}
+                            <span className="rounded-[5px] bg-[#127475] px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wider text-[#E4FF1A] leading-none">
+                              Call{m?.active_call ? ` #${m.active_call.call_number}` : ''}
                             </span>
                           )}
                           {!isLive && !isCalled && (
-                            <span className="rounded-[7px] bg-[#1B1C28] border border-[#3B3C55] px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-[#B1E4E3]">
-                              {m ? 'Next Up' : 'Open'}
+                            <span className="rounded-[5px] bg-[#1B1C28] border border-[#3B3C55] px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wider text-[#B1E4E3] leading-none">
+                              {m ? 'Next' : 'Open'}
                             </span>
                           )}
                         </div>
                       </div>
 
-                      {/* Spotlight Match & Live Scoreboard */}
+                      {/* Compact Match & Live Scoreboard */}
                       {m && sideA && sideB ? (
-                        <div className="p-4 space-y-3">
-                          <div className="flex items-center justify-between gap-2 text-[11px]">
-                            <div className="flex items-center gap-1.5 min-w-0">
+                        <div className="px-2 sm:px-2.5 py-1.5 sm:py-2 space-y-1.5">
+                          <div className="flex items-center justify-between gap-1 text-[9.5px] sm:text-[10px] leading-none">
+                            <div className="flex items-center gap-1 min-w-0">
                               <span
-                                className="h-2.5 w-2.5 rounded-full shrink-0"
+                                className="h-2 w-2 rounded-full shrink-0"
                                 style={{ backgroundColor: accentColor }}
                               />
                               <span className="font-bold text-[#272838] truncate">{catDiv}</span>
                             </div>
-                            <span className="font-mono-num text-[#565A70] shrink-0 font-semibold">
+                            <span className="font-mono-num text-[#565A70] shrink-0 font-semibold whitespace-nowrap">
                               #{m.match_number}
                               {schedTime ? ` · ${schedTime}` : ''}
                             </span>
                           </div>
 
-                          {/* Live Score Rows */}
-                          <div className="rounded-[14px] border border-[#CBE9D3] bg-[#F8FDF9] divide-y divide-[#CBE9D3]">
-                            <div className="flex items-center justify-between gap-3 px-3 py-2.5">
-                              <div className="min-w-0 flex items-center gap-2">
+                          {/* Compact Live Score Rows */}
+                          <div className="rounded-[8px] border border-[#CBE9D3] bg-[#F8FDF9] divide-y divide-[#CBE9D3]">
+                            <div className="flex items-center justify-between gap-1.5 px-2 py-1">
+                              <div className="min-w-0 flex items-center gap-1">
                                 {isLive && latestGame?.serving_side === 'A' && (
                                   <span
                                     title="Serving"
-                                    className="h-2 w-2 rounded-full bg-[#127475] shrink-0"
+                                    className="h-1.5 w-1.5 rounded-full bg-[#127475] shrink-0"
                                   />
                                 )}
-                                <div className="text-xs font-semibold text-[#272838] truncate">
+                                <div className="text-[10.5px] sm:text-[11px] font-semibold text-[#272838] truncate leading-tight">
                                   <EntryPlayers
                                     names={sideA.names}
                                     isPlaceholder={sideA.isPlaceholder}
@@ -1056,7 +1046,7 @@ export const MatchControlTab: React.FC = () => {
                                 </div>
                               </div>
                               <span
-                                className={`stat-num text-2xl font-bold leading-none shrink-0 ${
+                                className={`stat-num text-sm sm:text-base font-bold leading-none shrink-0 ${
                                   isLive ? 'text-[#127475]' : 'text-[#272838]'
                                 }`}
                               >
@@ -1064,15 +1054,15 @@ export const MatchControlTab: React.FC = () => {
                               </span>
                             </div>
 
-                            <div className="flex items-center justify-between gap-3 px-3 py-2.5">
-                              <div className="min-w-0 flex items-center gap-2">
+                            <div className="flex items-center justify-between gap-1.5 px-2 py-1">
+                              <div className="min-w-0 flex items-center gap-1">
                                 {isLive && latestGame?.serving_side === 'B' && (
                                   <span
                                     title="Serving"
-                                    className="h-2 w-2 rounded-full bg-[#127475] shrink-0"
+                                    className="h-1.5 w-1.5 rounded-full bg-[#127475] shrink-0"
                                   />
                                 )}
-                                <div className="text-xs font-semibold text-[#272838] truncate">
+                                <div className="text-[10.5px] sm:text-[11px] font-semibold text-[#272838] truncate leading-tight">
                                   <EntryPlayers
                                     names={sideB.names}
                                     isPlaceholder={sideB.isPlaceholder}
@@ -1081,7 +1071,7 @@ export const MatchControlTab: React.FC = () => {
                                 </div>
                               </div>
                               <span
-                                className={`stat-num text-2xl font-bold leading-none shrink-0 ${
+                                className={`stat-num text-sm sm:text-base font-bold leading-none shrink-0 ${
                                   isLive ? 'text-[#127475]' : 'text-[#272838]'
                                 }`}
                               >
@@ -1090,27 +1080,29 @@ export const MatchControlTab: React.FC = () => {
                             </div>
                           </div>
 
-                          {m.games.length > 1 && (
-                            <div className="text-[11px] font-mono-num text-[#127475] font-semibold">
-                              Sets:{' '}
-                              {m.games
-                                .map((g) => `G${g.game_number} (${g.score_a}–${g.score_b})`)
-                                .join(' · ')}
-                            </div>
-                          )}
-
-                          {/* Next Queued Preview */}
-                          {nextM && (
-                            <div className="rounded-[10px] bg-[#E4FFE6]/65 border border-[#CBE9D3] px-2.5 py-1.5 text-[11px] flex items-center justify-between gap-2">
-                              <div className="min-w-0 truncate text-[#272838]">
-                                <span className="font-bold text-[#127475]">On Deck:</span>{' '}
-                                <span className="font-mono-num font-semibold">
-                                  #{nextM.match_number}
-                                </span>{' '}
-                                {nextM.event?.division?.name || nextM.event?.label}
-                              </div>
-                              {nextTime && (
-                                <span className="font-mono-num text-[#565A70] shrink-0">
+                          {(m.games.length > 1 || nextM || queue.completedCount > 0) && (
+                            <div className="flex items-center justify-between gap-1.5 text-[9.5px] sm:text-[10px] leading-none text-[#565A70] truncate">
+                              {m.games.length > 1 ? (
+                                <span className="font-mono-num text-[#127475] font-semibold truncate">
+                                  {m.games
+                                    .map((g) => `G${g.game_number} ${g.score_a}-${g.score_b}`)
+                                    .join(' · ')}
+                                </span>
+                              ) : nextM ? (
+                                <span className="truncate">
+                                  <span className="font-bold text-[#127475]">Next:</span>{' '}
+                                  <span className="font-mono-num font-semibold text-[#272838]">
+                                    #{nextM.match_number}
+                                  </span>{' '}
+                                  {nextM.event?.division?.name || nextM.event?.label}
+                                </span>
+                              ) : (
+                                <span className="truncate">
+                                  {queue.completedCount} done
+                                </span>
+                              )}
+                              {nextM && nextTime && (
+                                <span className="font-mono-num shrink-0 hidden sm:inline">
                                   {nextTime}
                                 </span>
                               )}
@@ -1118,28 +1110,30 @@ export const MatchControlTab: React.FC = () => {
                           )}
                         </div>
                       ) : (
-                        <div className="p-6 text-center space-y-1">
-                          <div className="text-sm font-semibold text-[#272838]">
+                        <div className="px-2 py-5 text-center space-y-0.5">
+                          <div className="text-[11px] font-semibold text-[#272838]">
                             No matches queued
                           </div>
-                          <p className="text-xs text-[#565A70]">
-                            Assign or schedule matches to {court.name}.
+                          <p className="text-[10px] text-[#565A70] truncate">
+                            {queue.completedCount > 0
+                              ? `${queue.completedCount} completed`
+                              : 'Court ready'}
                           </p>
                         </div>
                       )}
                     </div>
 
-                    {/* Bottom Control Bar with Sporty Call Players Button */}
+                    {/* Compact Bottom Controls */}
                     {m && (
-                      <div className="border-t border-[#CBE9D3] bg-[#F8FDF9] px-3.5 py-2.5 space-y-2">
-                        <div className="grid grid-cols-2 gap-1.5">
+                      <div className="border-t border-[#CBE9D3] bg-[#F8FDF9] px-2 sm:px-2.5 py-1.5 space-y-1">
+                        <div className="grid grid-cols-2 gap-1">
                           <select
                             aria-label={`Court for match #${m.match_number}`}
                             value={m.court_id ?? m.schedule_item?.court_id ?? ''}
                             onChange={(e) =>
                               handleMatchMoveOrStatus(m.id, { court_id: e.target.value })
                             }
-                            className="h-8 rounded-[8px] border border-[#CBE9D3] bg-white px-2 text-[11px] font-medium cursor-pointer"
+                            className="h-6 sm:h-7 rounded-[6px] border border-[#CBE9D3] bg-white px-1.5 text-[10px] font-medium cursor-pointer min-w-0"
                           >
                             <option value="">Unassigned</option>
                             {courts.map((c) => (
@@ -1156,7 +1150,7 @@ export const MatchControlTab: React.FC = () => {
                                 status: e.target.value as MatchStatus,
                               })
                             }
-                            className="h-8 rounded-[8px] border border-[#CBE9D3] bg-white px-2 text-[11px] font-semibold cursor-pointer"
+                            className="h-6 sm:h-7 rounded-[6px] border border-[#CBE9D3] bg-white px-1.5 text-[10px] font-semibold cursor-pointer min-w-0"
                           >
                             {[
                               'Upcoming',
@@ -1175,55 +1169,38 @@ export const MatchControlTab: React.FC = () => {
                           </select>
                         </div>
 
-                        <div className="rounded-[9px] border border-[#CBE9D3] bg-white px-2.5 py-2 space-y-1.5 text-[11px]">
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="font-semibold text-[#565A70]">Umpire on Court</span>
-                            {m.active_umpire ? (
-                              <span className="inline-flex items-center gap-1.5 font-semibold text-emerald-700">
-                                <span className="h-2 w-2 rounded-full bg-emerald-500" />
-                                On Court
-                              </span>
-                            ) : m.status === 'Called' ? (
-                              <span className="inline-flex items-center gap-1.5 font-semibold text-amber-700">
-                                <span className="h-2 w-2 rounded-full bg-amber-500 animate-pulse" />
-                                Waiting for accept…
-                              </span>
-                            ) : (
-                              <span className="font-medium text-[#565A70]">Not assigned</span>
-                            )}
-                          </div>
-                          <UmpireSelectDropdown
-                            umpires={umpires}
-                            matches={matches}
-                            courts={courts}
-                            currentMatch={m}
-                            disabled={assigningMatchId === m.id}
-                            onAssign={(umpId) => handleAssignUmpire(m, umpId)}
-                          />
-                        </div>
+                        <UmpireSelectDropdown
+                          umpires={umpires}
+                          matches={matches}
+                          courts={courts}
+                          currentMatch={m}
+                          compact
+                          disabled={assigningMatchId === m.id}
+                          onAssign={(umpId) => handleAssignUmpire(m, umpId)}
+                        />
 
-                        <div className="flex items-center gap-2">
+                        <div className="flex items-center gap-1">
                           <button
                             type="button"
                             disabled={callingMatchId === m.id}
                             onClick={() => handleCallPlayers(m, court.id)}
-                            className="flex-1 inline-flex h-9 items-center justify-center gap-1.5 rounded-[10px] bg-[#E4FF1A] px-3 text-xs font-bold text-[#272838] hover:brightness-95 cursor-pointer disabled:opacity-60"
+                            className="flex-1 inline-flex h-6 sm:h-7 items-center justify-center gap-1 rounded-[6px] bg-[#E4FF1A] px-2 text-[10px] sm:text-[10.5px] font-bold text-[#272838] hover:brightness-95 cursor-pointer disabled:opacity-60 whitespace-nowrap truncate"
                           >
-                            <Bell className="h-3.5 w-3.5" />
+                            <Bell className="h-3 w-3 shrink-0" />
                             {callingMatchId === m.id
                               ? 'Calling…'
                               : m.active_call
-                                ? `Call Again (#${m.active_call.call_number + 1})`
+                                ? `Call #${m.active_call.call_number + 1}`
                                 : 'Call Players'}
                           </button>
                           {m.active_call && (
                             <button
                               type="button"
                               onClick={() => handleAcknowledgeCall(m.active_call!.id)}
-                              className="inline-flex h-9 items-center gap-1 rounded-[10px] border border-[#CBE9D3] bg-white px-3 text-xs font-semibold text-[#272838] cursor-pointer"
+                              className="inline-flex h-6 sm:h-7 shrink-0 items-center gap-0.5 rounded-[6px] border border-[#CBE9D3] bg-white px-1.5 sm:px-2 text-[10px] font-semibold text-[#272838] cursor-pointer"
                             >
-                              <Check className="h-3.5 w-3.5 text-[#127475]" />
-                              Arrived
+                              <Check className="h-3 w-3 text-[#127475]" />
+                              <span className="hidden sm:inline">Arrived</span>
                             </button>
                           )}
                         </div>

@@ -9,6 +9,7 @@ interface UmpireSelectDropdownProps {
   courts: Court[];
   currentMatch: HydratedMatch;
   disabled?: boolean;
+  compact?: boolean;
   onAssign: (umpireId: string) => Promise<void> | void;
 }
 
@@ -95,6 +96,7 @@ export const UmpireSelectDropdown: React.FC<UmpireSelectDropdownProps> = ({
   courts,
   currentMatch,
   disabled = false,
+  compact = false,
   onAssign,
 }) => {
   const [open, setOpen] = useState(false);
@@ -234,15 +236,25 @@ export const UmpireSelectDropdown: React.FC<UmpireSelectDropdownProps> = ({
         aria-label={`Umpire for match #${currentMatch.match_number}`}
         aria-expanded={open}
         onClick={() => setOpen((prev) => !prev)}
-        className={`h-8 w-full inline-flex items-center justify-between gap-1.5 rounded-[8px] border px-2 text-[11px] font-semibold transition-colors cursor-pointer disabled:opacity-60 ${triggerClasses}`}
+        className={`w-full inline-flex items-center justify-between gap-1 border font-semibold transition-colors cursor-pointer disabled:opacity-60 ${
+          compact
+            ? 'h-6 sm:h-7 rounded-[6px] px-1.5 text-[10px]'
+            : 'h-8 rounded-[8px] px-2 text-[11px]'
+        } ${triggerClasses}`}
       >
-        <span className="flex items-center gap-1.5 min-w-0">
-          <span className={`h-2 w-2 rounded-full shrink-0 ${triggerDot}`} />
+        <span className="flex items-center gap-1 min-w-0">
+          <span
+            className={`rounded-full shrink-0 ${compact ? 'h-1.5 w-1.5' : 'h-2 w-2'} ${triggerDot}`}
+          />
           <span className="truncate">
-            {selectedUmpire ? selectedUmpire.display_name : 'Assign Umpire'}
+            {selectedUmpire
+              ? selectedUmpire.display_name
+              : currentMatch.status === 'Called' && compact
+                ? 'Waiting…'
+                : 'Assign Umpire'}
           </span>
         </span>
-        <ChevronDown className="h-3.5 w-3.5 shrink-0 opacity-70" />
+        <ChevronDown className={`${compact ? 'h-3 w-3' : 'h-3.5 w-3.5'} shrink-0 opacity-70`} />
       </button>
 
       {open &&
