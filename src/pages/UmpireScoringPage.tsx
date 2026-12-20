@@ -10,6 +10,7 @@ import {
   Edit2,
   Gavel,
   Lock,
+  Pause,
   Play,
   Undo2,
   Wifi,
@@ -85,6 +86,7 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
     scheduleItems,
     realtimeConnected,
     offlineQueueCount,
+    pausedMatchTimers,
     resetSequence,
     loadTournamentBySlug,
     refreshActiveTournament,
@@ -606,6 +608,12 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
     [matches, dismissedCallMatchIds]
   );
 
+  const activePauseState =
+    activeMatch && activeMatch.status === 'In Progress'
+      ? (pausedMatchTimers[activeMatch.id] ?? null)
+      : null;
+  const isTimerPaused = Boolean(activePauseState);
+
   const hasTimerNeed =
     Boolean(activeMatch && (activeMatch.status === 'In Progress' || activeMatch.status === 'Called')) ||
     calledUnassignedMatches.length > 0;
@@ -618,6 +626,100 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
     }, 1000);
     return () => window.clearInterval(interval);
   }, [hasTimerNeed]);
+
+  const handlePauseTimer = (reason = 'Timeout') => {
+    if (!activeMatch || !activeTournament) return;
+    if (activeMatch.status !== 'In Progress' || !activeMatch.actual_start_at) return;
+    if (activePauseState) return;
+    const startMs = Date.parse(activeMatch.actual_start_at);
+    const now = Date.now();
+    const frozenMs = Number.isFinite(startMs) ? Math.max(0, now - startMs) : 0;
+    const pausedAtIso = new Date(now).toISOString();
+
+    publishLiveScorePatch({
+      matchId: activeMatch.id,
+      timerPaused: true,
+      timerPausedAt: pausedAtIso,
+      timerFrozenMs: frozenMs,
+      timerPauseReason: reason,
+    });
+
+    const gNum = currentGame?.game_number ?? activeGameNumber ?? 1;
+    const curA =
+      liveGameRef.current?.matchId === activeMatch.id && liveGameRef.current.gameNumber === gNum
+        ? liveGameRef.current.scoreA
+        : (currentGame?.score_a ?? 0);
+    const curB =
+      liveGameRef.current?.matchId === activeMatch.id && liveGameRef.current.gameNumber === gNum
+        ? liveGameRef.current.scoreB
+        : (currentGame?.score_b ?? 0);
+    const nextSeq = Math.max(seqCounter, seqRef.current) + 1;
+    seqRef.current = nextSeq;
+    setSeqCounter(nextSeq);
+
+    void enqueueOrSendScoreEvent({
+      tournament_id: activeTournament.id,
+      match_id: activeMatch.id,
+      game_number: gNum,
+      sequence_number: nextSeq,
+      event_type: 'Timeout',
+      score_a_after: curA,
+      score_b_after: curB,
+      recorded_by_umpire_id: activeUmpire?.id ?? null,
+      client_event_id: crypto.randomUUID(),
+      recorded_at: pausedAtIso,
+    });
+
+    setStatusFeedback(`Match timer paused (${reason}) at ${formatElapsedMs(frozenMs)}.`);
+  };
+
+  const handleSetPauseReason = (reason: string) => {
+    if (!activeMatch || !activePauseState) return;
+    publishLiveScorePatch({
+      matchId: activeMatch.id,
+      timerPaused: true,
+      timerPausedAt: activePauseState.pausedAt,
+      timerFrozenMs: activePauseState.frozenMs,
+      timerPauseReason: reason,
+    });
+  };
+
+  const handleResumeTimer = async () => {
+    if (!activeMatch || !activeTournament || !activePauseState) return;
+    const now = Date.now();
+    const pausedAtMs = Date.parse(activePauseState.pausedAt);
+    const startMs = activeMatch.actual_start_at ? Date.parse(activeMatch.actual_start_at) : NaN;
+    const pauseDurationMs = Number.isFinite(pausedAtMs) ? Math.max(0, now - pausedAtMs) : 0;
+    const shiftedStartIso = Number.isFinite(startMs)
+      ? new Date(startMs + pauseDurationMs).toISOString()
+      : activeMatch.actual_start_at ?? new Date(now - activePauseState.frozenMs).toISOString();
+
+    publishLiveScorePatch({
+      matchId: activeMatch.id,
+      actualStartAt: shiftedStartIso,
+      timerPaused: false,
+      timerPausedAt: null,
+      timerFrozenMs: null,
+      timerPauseReason: null,
+    });
+
+    const res = await syncWithBackup({
+      kind: 'match_patch',
+      tournamentId: activeTournament.id,
+      matchId: activeMatch.id,
+      patch: {
+        actual_start_at: shiftedStartIso,
+      },
+    });
+
+    if (!res.ok) {
+      setStatusFeedback(
+        `Timer resumed locally (${formatElapsedMs(pauseDurationMs)} paused; syncing...).`
+      );
+    } else {
+      setStatusFeedback(`Match timer resumed (paused ${formatElapsedMs(pauseDurationMs)}).`);
+    }
+  };
 
   const handleUmpireStatusChange = async (newStatus: UmpireStatus) => {
     if (!activeUmpire || !activeTournament) return;
@@ -1261,6 +1363,10 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
       setStatusFeedback('Tap "Start Match" first before changing scores.');
       return;
     }
+    if (isTimerPaused) {
+      setStatusFeedback('Match timer is paused. Tap "Resume Timer" to continue scoring.');
+      return;
+    }
 
     const gNum = currentGame?.game_number ?? activeGameNumber ?? 1;
     const live = liveGameRef.current;
@@ -1393,7 +1499,16 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
               : activeMatch.participantB?.entry_id;
 
       const nextStatus = 'Completed';
-      const actualEnd = new Date().toISOString();
+      const endMs = Date.now();
+      const actualEnd = new Date(endMs).toISOString();
+      let adjustedStartIso: string | undefined;
+      if (activePauseState && activeMatch.actual_start_at) {
+        const startMs = Date.parse(activeMatch.actual_start_at);
+        const pausedAtMs = Date.parse(activePauseState.pausedAt);
+        if (Number.isFinite(startMs) && Number.isFinite(pausedAtMs)) {
+          adjustedStartIso = new Date(startMs + Math.max(0, endMs - pausedAtMs)).toISOString();
+        }
+      }
 
       publishLiveScorePatch({
         matchId: activeMatch.id,
@@ -1404,6 +1519,11 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
         serverNumber: finalServNum,
         isFinal: true,
         matchStatus: nextStatus,
+        ...(adjustedStartIso ? { actualStartAt: adjustedStartIso } : {}),
+        timerPaused: false,
+        timerPausedAt: null,
+        timerFrozenMs: null,
+        timerPauseReason: null,
       });
 
       const gameRes = await syncWithBackup({
@@ -1426,6 +1546,7 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
           status: nextStatus,
           winner_entry_id: winnerEntryId ?? null,
           actual_end_at: actualEnd,
+          ...(adjustedStartIso ? { actual_start_at: adjustedStartIso } : {}),
         },
       });
 
@@ -2044,7 +2165,10 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
 
                   let timerText = '00:00';
                   let timerPrefix = 'READY';
-                  if (activeMatch.status === 'In Progress' && Number.isFinite(startMs)) {
+                  if (activeMatch.status === 'In Progress' && activePauseState) {
+                    timerText = formatElapsedMs(activePauseState.frozenMs);
+                    timerPrefix = 'PAUSED';
+                  } else if (activeMatch.status === 'In Progress' && Number.isFinite(startMs)) {
                     timerText = formatElapsedMs(nowMs - startMs);
                     timerPrefix = 'MATCH TIME';
                   } else if (
@@ -2060,15 +2184,52 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
                   }
 
                   return (
-                    <span className="inline-flex h-10 items-center gap-2 rounded-full bg-[#1B1C28] border border-[#3B3C55] px-4 text-xs font-mono-num font-bold text-[#E4FF1A]">
-                      <Clock className="h-3.5 w-3.5 text-[#B1E4E3]" />
-                      <span className="text-[10px] tracking-wider text-[#B1E4E3]">
+                    <span
+                      className={`inline-flex h-10 items-center gap-2 rounded-full px-4 text-xs font-mono-num font-bold border ${
+                        activePauseState
+                          ? 'bg-amber-400/20 border-amber-400 text-amber-200'
+                          : 'bg-[#1B1C28] border-[#3B3C55] text-[#E4FF1A]'
+                      }`}
+                    >
+                      {activePauseState ? (
+                        <Pause className="h-3.5 w-3.5 text-amber-300" />
+                      ) : (
+                        <Clock className="h-3.5 w-3.5 text-[#B1E4E3]" />
+                      )}
+                      <span
+                        className={`text-[10px] tracking-wider ${
+                          activePauseState ? 'text-amber-300' : 'text-[#B1E4E3]'
+                        }`}
+                      >
                         {timerPrefix}
                       </span>
                       <span>{timerText}</span>
                     </span>
                   );
                 })()}
+                {activeMatch.status === 'In Progress' && activeMatch.actual_start_at && (
+                  <button
+                    type="button"
+                    onClick={() => (isTimerPaused ? void handleResumeTimer() : handlePauseTimer())}
+                    className={`inline-flex h-10 items-center gap-1.5 rounded-full px-4 text-xs font-bold cursor-pointer transition ${
+                      isTimerPaused
+                        ? 'bg-[#E4FF1A] text-[#272838] hover:brightness-95'
+                        : 'bg-amber-400/20 border border-amber-400/60 text-amber-200 hover:bg-amber-400/30'
+                    }`}
+                  >
+                    {isTimerPaused ? (
+                      <>
+                        <Play className="h-3.5 w-3.5 fill-current" />
+                        Resume Timer
+                      </>
+                    ) : (
+                      <>
+                        <Pause className="h-3.5 w-3.5" />
+                        Pause Time
+                      </>
+                    )}
+                  </button>
+                )}
                 {activeMatch.status !== 'In Progress' && (
                   <button
                     type="button"
@@ -2248,6 +2409,56 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
               );
             })()}
 
+            {isTimerPaused && activePauseState && (
+              <div className="rounded-[16px] bg-amber-400/15 border-2 border-amber-400 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5">
+                  <span className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-amber-400 text-[#272838]">
+                    <Pause className="h-4 w-4" />
+                  </span>
+                  <div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-display text-sm font-bold text-amber-200">
+                        Match Timer Paused at {formatElapsedMs(activePauseState.frozenMs)}
+                      </span>
+                      <span className="rounded-full bg-[#1B1C28] border border-amber-400/50 px-2 py-0.5 text-[10.5px] font-mono-num font-bold text-amber-300">
+                        Paused{' '}
+                        {formatElapsedMs(
+                          Math.max(0, nowMs - (Date.parse(activePauseState.pausedAt) || nowMs))
+                        )}
+                      </span>
+                    </div>
+                    <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                      {(['Timeout', 'Medical', 'Court Issue', 'Break'] as const).map((reason) => {
+                        const selected = (activePauseState.reason ?? 'Timeout') === reason;
+                        return (
+                          <button
+                            key={reason}
+                            type="button"
+                            onClick={() => handleSetPauseReason(reason)}
+                            className={`h-6 rounded-full px-2.5 text-[10.5px] font-semibold cursor-pointer transition ${
+                              selected
+                                ? 'bg-amber-400 text-[#272838]'
+                                : 'bg-[#1B1C28] text-amber-100 border border-amber-400/40 hover:border-amber-300'
+                            }`}
+                          >
+                            {reason}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void handleResumeTimer()}
+                  className="inline-flex h-10 items-center gap-1.5 rounded-full bg-[#E4FF1A] px-5 text-xs font-bold text-[#272838] hover:brightness-95 cursor-pointer"
+                >
+                  <Play className="h-3.5 w-3.5 fill-current" />
+                  Resume Match
+                </button>
+              </div>
+            )}
+
             {courtChangeAlertVisible && (
               <div
                 role="button"
@@ -2361,6 +2572,8 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
                 let actionLabel = 'Tap Box · Won Rally (+1)';
                 if (!isMatchStarted) {
                   actionLabel = 'Start Match to Score';
+                } else if (isTimerPaused) {
+                  actionLabel = 'Timer Paused · Resume to Score';
                 } else if (scoringType === 'Side-out') {
                   if (isServing) {
                     actionLabel = 'Tap · Point (+1)';
@@ -2375,8 +2588,8 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
                   <div
                     key={side}
                     role="button"
-                    aria-disabled={!isMatchStarted}
-                    tabIndex={isMatchStarted ? 0 : -1}
+                    aria-disabled={!isMatchStarted || isTimerPaused}
+                    tabIndex={isMatchStarted && !isTimerPaused ? 0 : -1}
                     onClick={() => handlePointForSide(side)}
                     onKeyDown={(e) => {
                       if (e.key === 'Enter' || e.key === ' ') {
@@ -2385,7 +2598,7 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
                       }
                     }}
                     className={`rounded-[18px] bg-[#1B1C28] p-4 border space-y-3 select-none transition-all ${
-                      !isMatchStarted
+                      !isMatchStarted || isTimerPaused
                         ? 'opacity-60 cursor-not-allowed border-[#3B3C55]'
                         : isServing
                           ? 'cursor-pointer active:scale-[0.99] border-[#E4FF1A]/80 ring-1 ring-[#E4FF1A]/30 hover:border-[#E4FF1A]'
@@ -2453,7 +2666,7 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
                     <div className="flex items-center justify-between gap-2 pt-1">
                       <span
                         className={`flex-1 inline-flex h-11 items-center justify-center rounded-full text-xs font-bold ${
-                          !isMatchStarted
+                          !isMatchStarted || isTimerPaused
                             ? 'bg-[#272838] text-[#8B8FA8] border border-[#3B3C55]'
                             : scoringType === 'Side-out' && !isServing
                               ? 'bg-[#127475] text-white'
@@ -2466,7 +2679,7 @@ export const UmpireScoringPage: React.FC<UmpireScoringPageProps> = ({
                       </span>
                       <button
                         type="button"
-                        disabled={!isMatchStarted}
+                        disabled={!isMatchStarted || isTimerPaused}
                         onClick={(e) => {
                           e.stopPropagation();
                           recordRallyAction('Correction', deltaA, deltaB, undefined, undefined, {

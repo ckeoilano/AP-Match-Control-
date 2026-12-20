@@ -26,6 +26,13 @@ import type {
 export const LIVE_SYNC_OUTBOX_KEY = 'rallypoint_live_sync_outbox_v1';
 const TOURNAMENT_BACKUP_PREFIX = 'rallypoint_tournament_backup_v1_';
 const UMPIRE_SESSION_PREFIX = 'rallypoint_umpire_session_v1_';
+const MATCH_TIMER_PAUSE_PREFIX = 'rallypoint_timer_pauses_v1_';
+
+export interface MatchTimerPauseState {
+  pausedAt: string;
+  frozenMs: number;
+  reason?: string;
+}
 
 export type LiveSyncOutboxItem =
   | {
@@ -803,4 +810,50 @@ export function pickAuthoritativeActiveAssignment(
       return tb - ta;
     });
   return active[0];
+}
+
+export function loadMatchTimerPauses(
+  tournamentId: string
+): Record<string, MatchTimerPauseState> {
+  try {
+    const raw = localStorage.getItem(`${MATCH_TIMER_PAUSE_PREFIX}${tournamentId}`);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, MatchTimerPauseState> | null;
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+export function saveMatchTimerPauseState(
+  tournamentId: string,
+  matchId: string,
+  state: MatchTimerPauseState | null
+): Record<string, MatchTimerPauseState> {
+  const current = loadMatchTimerPauses(tournamentId);
+  const next = { ...current };
+  if (!state) {
+    delete next[matchId];
+  } else {
+    next[matchId] = state;
+  }
+  try {
+    const key = `${MATCH_TIMER_PAUSE_PREFIX}${tournamentId}`;
+    if (Object.keys(next).length === 0) {
+      localStorage.removeItem(key);
+    } else {
+      localStorage.setItem(key, JSON.stringify(next));
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return next;
+}
+
+export function clearMatchTimerPauses(tournamentId: string): void {
+  try {
+    localStorage.removeItem(`${MATCH_TIMER_PAUSE_PREFIX}${tournamentId}`);
+  } catch {
+    // ignore storage errors
+  }
 }

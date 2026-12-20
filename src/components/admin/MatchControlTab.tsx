@@ -8,6 +8,7 @@ import {
   Copy,
   Edit2,
   Link2,
+  Pause,
   Plus,
   QrCode,
   RefreshCw,
@@ -62,6 +63,7 @@ export const MatchControlTab: React.FC = () => {
     awards,
     activityLogs,
     offlineQueueCount,
+    pausedMatchTimers,
     refreshActiveTournament,
     publishLiveScorePatch,
     publishUmpirePatch,
@@ -769,12 +771,23 @@ export const MatchControlTab: React.FC = () => {
     });
   };
 
-  const getMatchTimerInfo = (m: HydratedMatch | null): { label: string; tone: 'live' | 'called' | 'final' } | null => {
+  const getMatchTimerInfo = (
+    m: HydratedMatch | null
+  ): { label: string; tone: 'live' | 'paused' | 'called' | 'final' } | null => {
     if (!m) return null;
-    if (m.status === 'In Progress' && m.actual_start_at) {
-      const startMs = Date.parse(m.actual_start_at);
-      if (Number.isFinite(startMs)) {
-        return { label: formatElapsedMs(nowMs - startMs), tone: 'live' };
+    if (m.status === 'In Progress') {
+      const pauseState = pausedMatchTimers[m.id];
+      if (pauseState) {
+        return {
+          label: `Paused ${formatElapsedMs(pauseState.frozenMs)}`,
+          tone: 'paused',
+        };
+      }
+      if (m.actual_start_at) {
+        const startMs = Date.parse(m.actual_start_at);
+        if (Number.isFinite(startMs)) {
+          return { label: formatElapsedMs(nowMs - startMs), tone: 'live' };
+        }
       }
     }
     if (m.status === 'Called' && m.active_call?.called_at) {
@@ -886,18 +899,10 @@ export const MatchControlTab: React.FC = () => {
       const upsertSide = async (side: 'A' | 'B', entryId: string | null) => {
         const existing = side === 'A' ? targetMatch.participantA : targetMatch.participantB;
         if (existing?.id) {
-          const payload = entryId
-            ? {
-                entry_id: entryId,
-                source_type: 'Direct Entry' as const,
-                source_pool_id: null,
-                source_rank: null,
-                source_match_id: null,
-              }
-            : { entry_id: null };
+          // Preserve source_type/source_pool_id/source_rank/source_match_id so clearing back to Auto works anytime
           const { error } = await supabase
             .from('match_participants')
-            .update(payload)
+            .update({ entry_id: entryId })
             .eq('id', existing.id);
           if (error) throw new Error(error.message);
         } else {
@@ -1154,14 +1159,20 @@ export const MatchControlTab: React.FC = () => {
                           {timerInfo && (
                             <span
                               className={`hidden sm:inline-flex items-center gap-0.5 rounded-[5px] px-1.5 py-0.5 text-[9px] font-bold font-mono-num leading-none ${
-                                timerInfo.tone === 'live'
-                                  ? 'bg-[#127475] text-white'
-                                  : timerInfo.tone === 'called'
-                                    ? 'bg-[#1B1C28] border border-[#E4FF1A]/50 text-[#E4FF1A]'
-                                    : 'bg-[#1B1C28] text-[#B1E4E3]'
+                                timerInfo.tone === 'paused'
+                                  ? 'bg-amber-400 text-[#272838]'
+                                  : timerInfo.tone === 'live'
+                                    ? 'bg-[#127475] text-white'
+                                    : timerInfo.tone === 'called'
+                                      ? 'bg-[#1B1C28] border border-[#E4FF1A]/50 text-[#E4FF1A]'
+                                      : 'bg-[#1B1C28] text-[#B1E4E3]'
                               }`}
                             >
-                              <Clock className="h-2.5 w-2.5" />
+                              {timerInfo.tone === 'paused' ? (
+                                <Pause className="h-2.5 w-2.5" />
+                              ) : (
+                                <Clock className="h-2.5 w-2.5" />
+                              )}
                               {timerInfo.label}
                             </span>
                           )}
@@ -2083,18 +2094,57 @@ export const MatchControlTab: React.FC = () => {
                       setCustomName: setEditSideBCustomName,
                     },
                   ] as const
-                ).map(({ side, value, setValue, customName, setCustomName }) => (
+                ).map(({ side, value, setValue, customName, setCustomName }) => {
+                  const part =
+                    side === 'A'
+                      ? editingPlayersMatch.participantA
+                      : editingPlayersMatch.participantB;
+                  const isAutoSlot = Boolean(part && part.source_type !== 'Direct Entry');
+                  const autoSourceLabel = !part
+                    ? null
+                    : part.source_type === 'Pool Rank'
+                      ? `${poolMap.get(part.source_pool_id ?? '')?.name ?? 'Pool'} · Seed #${part.source_rank ?? '?'}`
+                      : part.source_type === 'Winner of Match'
+                        ? `Winner of #${matchMap.get(part.source_match_id ?? '')?.match_number ?? '?'}`
+                        : part.source_type === 'Loser of Match'
+                          ? `Loser of #${matchMap.get(part.source_match_id ?? '')?.match_number ?? '?'}`
+                          : null;
+
+                  return (
                   <React.Fragment key={side}>
                     <div className="rounded-[14px] border border-[#CBE9D3] bg-[#F8FDF9] p-3 space-y-2">
-                      <label className="block text-[10.5px] font-bold uppercase tracking-wider text-[#127475]">
-                        Side {side}
-                      </label>
+                      <div className="flex items-center justify-between gap-2">
+                        <label className="block text-[10.5px] font-bold uppercase tracking-wider text-[#127475]">
+                          Side {side}
+                          {autoSourceLabel && (
+                            <span className="ml-1.5 font-normal normal-case tracking-normal text-[#565A70]">
+                              · Auto: {autoSourceLabel}
+                            </span>
+                          )}
+                        </label>
+                        {isAutoSlot && value !== '' && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setValue('');
+                              setCustomName('');
+                            }}
+                            className="text-[10.5px] font-semibold text-[#127475] underline hover:text-[#272838] cursor-pointer"
+                          >
+                            Use Auto
+                          </button>
+                        )}
+                      </div>
                       <select
                         value={value}
                         onChange={(e) => setValue(e.target.value)}
                         className="h-9 w-full rounded-[9px] border border-[#CBE9D3] bg-white px-2.5 text-xs font-semibold text-[#272838] cursor-pointer"
                       >
-                        <option value="">— Clear / TBD —</option>
+                        <option value="">
+                          {isAutoSlot
+                            ? `— Auto (${autoSourceLabel ?? 'from standings/results'}) —`
+                            : '— Clear / TBD —'}
+                        </option>
                         <option value={CUSTOM_ENTRY_VALUE}>＋ Type custom player name(s)</option>
                         {sameEventEntries.length > 0 && (
                           <optgroup label={`This Division (${sameEventEntries.length})`}>
@@ -2143,7 +2193,8 @@ export const MatchControlTab: React.FC = () => {
                       </div>
                     )}
                   </React.Fragment>
-                ))}
+                  );
+                })}
               </div>
 
               <div className="flex items-center justify-end gap-2 pt-1">

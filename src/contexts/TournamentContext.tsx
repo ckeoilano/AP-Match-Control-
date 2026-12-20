@@ -1,18 +1,22 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import {
   applyOutboxToTournamentRows,
+  clearMatchTimerPauses,
   deduplicateMatchGames,
   enqueueLiveSyncOutboxItem,
   executeLiveSyncOutboxItem,
   isOutboxItemSuperseded,
   LIVE_SYNC_OUTBOX_KEY,
+  loadMatchTimerPauses,
   loadTournamentBackupSnapshot,
   pickAuthoritativeActiveAssignment,
   readLiveSyncOutbox,
   removeOutboxItemById,
+  saveMatchTimerPauseState,
   saveTournamentBackupSnapshot,
   type LiveSyncOutboxInput,
   type LiveSyncOutboxItem,
+  type MatchTimerPauseState,
 } from '../lib/liveSyncBackup';
 import { clearOfflineScoreQueueForMatches } from '../lib/resetMatchProgress';
 import { isSupabaseConfigured, supabase } from '../lib/supabase';
@@ -70,6 +74,10 @@ export interface LiveScorePatchPayload {
   matchStatus?: MatchStatus;
   courtId?: string;
   actualStartAt?: string;
+  timerPaused?: boolean;
+  timerPausedAt?: string | null;
+  timerFrozenMs?: number | null;
+  timerPauseReason?: string | null;
 }
 
 export interface LiveUmpirePatchPayload {
@@ -144,6 +152,7 @@ interface TournamentContextValue {
   realtimeConnected: boolean;
   offlineQueueCount: number;
   latestCallAlert: LiveCallAlertPayload | null;
+  pausedMatchTimers: Record<string, MatchTimerPauseState>;
   resetSequence: number;
   loadingTournamentData: boolean;
   loadTournaments: (force?: boolean) => Promise<void>;
@@ -234,6 +243,7 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
   const [realtimeConnected, setRealtimeConnected] = useState(false);
   const [realtimeReconnectSeq, setRealtimeReconnectSeq] = useState(0);
   const [latestCallAlert, setLatestCallAlert] = useState<LiveCallAlertPayload | null>(null);
+  const [pausedMatchTimers, setPausedMatchTimers] = useState<Record<string, MatchTimerPauseState>>({});
   const [resetSequence, setResetSequence] = useState(0);
   const [offlineQueueCount, setOfflineQueueCount] = useState<number>(() => {
     try {
@@ -246,7 +256,14 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
   });
 
   const fetchSeqRef = useRef(0);
+  const activeTournamentIdRef = useRef<string | null>(null);
   const hasAuthSessionRef = useRef(false);
+
+  useEffect(() => {
+    const tid = activeTournament?.id ?? null;
+    activeTournamentIdRef.current = tid;
+    setPausedMatchTimers(tid ? loadMatchTimerPauses(tid) : {});
+  }, [activeTournament?.id]);
   const lastTournamentsFetchAtRef = useRef(0);
   const inFlightTournamentsRef = useRef<Promise<void> | null>(null);
   const lastFullFetchAtRef = useRef(0);
@@ -549,7 +566,9 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       const dbMatchesMeta =
         (meta.matchStatus === undefined || m.status === meta.matchStatus) &&
         (meta.courtId === undefined || m.court_id === meta.courtId) &&
-        (meta.actualStartAt === undefined || Boolean(m.actual_start_at));
+        (meta.actualStartAt === undefined ||
+          (Boolean(m.actual_start_at) &&
+            Math.abs(Date.parse(m.actual_start_at!) - Date.parse(meta.actualStartAt)) < 1000));
       if (dbMatchesMeta) {
         recentMatchMetaPatchesRef.current.delete(m.id);
         return m;
@@ -1117,7 +1136,9 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
           const dbMatchesMeta =
             (meta.matchStatus === undefined || m.status === meta.matchStatus) &&
             (meta.courtId === undefined || m.court_id === meta.courtId) &&
-            (meta.actualStartAt === undefined || Boolean(m.actual_start_at));
+            (meta.actualStartAt === undefined ||
+              (Boolean(m.actual_start_at) &&
+                Math.abs(Date.parse(m.actual_start_at!) - Date.parse(meta.actualStartAt)) < 1000));
           if (dbMatchesMeta) {
             recentMatchMetaPatchesRef.current.delete(m.id);
             return m;
@@ -1437,6 +1458,31 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         )
       );
     }
+
+    if (patch.timerPaused !== undefined) {
+      const activeTid = activeTournamentIdRef.current;
+      if (patch.timerPaused && patch.timerPausedAt) {
+        const nextPause: MatchTimerPauseState = {
+          pausedAt: patch.timerPausedAt,
+          frozenMs: Math.max(0, patch.timerFrozenMs ?? 0),
+          ...(patch.timerPauseReason ? { reason: patch.timerPauseReason } : {}),
+        };
+        if (activeTid) {
+          saveMatchTimerPauseState(activeTid, patch.matchId, nextPause);
+        }
+        setPausedMatchTimers((prev) => ({ ...prev, [patch.matchId]: nextPause }));
+      } else {
+        if (activeTid) {
+          saveMatchTimerPauseState(activeTid, patch.matchId, null);
+        }
+        setPausedMatchTimers((prev) => {
+          if (!(patch.matchId in prev)) return prev;
+          const next = { ...prev };
+          delete next[patch.matchId];
+          return next;
+        });
+      }
+    }
   }, []);
 
   const publishLiveScorePatch = useCallback(
@@ -1628,7 +1674,9 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       recentMatchUmpirePatchesRef.current.clear();
       if (tid) {
         clearOfflineScoreQueueForMatches(tid);
+        clearMatchTimerPauses(tid);
       }
+      setPausedMatchTimers({});
       setLatestCallAlert(null);
       syncOfflineQueueCount();
       setMatchGames([]);
@@ -2281,7 +2329,7 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     return scheduleVersions.find((sv) => sv.status === 'Published') ?? scheduleVersions[0] ?? null;
   }, [scheduleVersions, selectedScheduleVersionId]);
 
-  const matches = useMemo<HydratedMatch[]>(() => {
+  const baseMatches = useMemo<HydratedMatch[]>(() => {
     const evMap = new Map(events.map((e) => [e.id, e]));
     const fmtMap = new Map(matchFormats.map((f) => [f.id, f]));
     const poolMap = new Map(pools.map((p) => [p.id, p]));
@@ -2355,13 +2403,137 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         pool.event_id,
         pool,
         poolEntries,
-        matches,
+        baseMatches,
         requireSig
       );
       all.push(...rows);
     }
     return all;
-  }, [activeTournament, settings, pools, poolEntries, matches]);
+  }, [activeTournament, settings, pools, poolEntries, baseMatches]);
+
+  const matches = useMemo<HydratedMatch[]>(() => {
+    if (baseMatches.length === 0) return baseMatches;
+    const entryMap = new Map(entries.map((e) => [e.id, e]));
+    const isFinishedStatus = (status: MatchStatus) =>
+      status === 'Completed' || status === 'Pending Signature' || status === 'Forfeited';
+
+    // Determine which pools have completed all of their non-cancelled Round Robin matches
+    const completedPoolIds = new Set<string>();
+    const standingByPoolRank = new Map<string, string>();
+    for (const st of standings) {
+      standingByPoolRank.set(`${st.pool_id}:${st.rank}`, st.entry_id);
+    }
+
+    for (const pool of pools) {
+      const peIds = new Set(
+        poolEntries.filter((pe) => pe.pool_id === pool.id).map((pe) => pe.entry_id)
+      );
+      const relevantRrMatches = baseMatches.filter((m) => {
+        if (m.stage !== 'Round Robin' || m.status === 'Cancelled') return false;
+        if (m.pool_id === pool.id) return true;
+        if (!m.pool_id && m.event_id === pool.event_id) {
+          const a = m.participantA?.entry_id;
+          const b = m.participantB?.entry_id;
+          return Boolean(a && b && peIds.has(a) && peIds.has(b));
+        }
+        return false;
+      });
+      if (
+        relevantRrMatches.length > 0 &&
+        relevantRrMatches.every((m) => isFinishedStatus(m.status))
+      ) {
+        completedPoolIds.add(pool.id);
+      }
+    }
+
+    const resolveMatchOutcome = (m: HydratedMatch): { winnerId?: string; loserId?: string } => {
+      if (!isFinishedStatus(m.status)) return {};
+      const aId = m.participantA?.entry_id ?? undefined;
+      const bId = m.participantB?.entry_id ?? undefined;
+      let winnerId = m.winner_entry_id ?? undefined;
+      if (!winnerId && aId && bId && m.games.length > 0) {
+        let gamesA = 0;
+        let gamesB = 0;
+        let ptsA = 0;
+        let ptsB = 0;
+        for (const g of m.games) {
+          ptsA += g.score_a;
+          ptsB += g.score_b;
+          if (g.score_a > g.score_b) gamesA += 1;
+          else if (g.score_b > g.score_a) gamesB += 1;
+        }
+        if (gamesA > gamesB) winnerId = aId;
+        else if (gamesB > gamesA) winnerId = bId;
+        else if (ptsA > ptsB) winnerId = aId;
+        else if (ptsB > ptsA) winnerId = bId;
+      }
+      if (!winnerId) return {};
+      const loserId =
+        aId && winnerId === aId ? bId : bId && winnerId === bId ? aId : undefined;
+      return { winnerId, loserId };
+    };
+
+    let working = baseMatches;
+    // Two passes: pass 1 resolves Pool Rank (Semifinals), pass 2 propagates Winner/Loser (Gold/Bronze)
+    for (let pass = 0; pass < 2; pass += 1) {
+      const lookup = new Map(working.map((m) => [m.id, m]));
+      let changed = false;
+
+      const next = working.map((m) => {
+        const resolveSide = (
+          part: (MatchParticipant & { entry?: HydratedEntry }) | undefined
+        ): (MatchParticipant & { entry?: HydratedEntry }) | undefined => {
+          if (!part || part.entry_id) return part;
+
+          let resolvedEntryId: string | undefined;
+          if (
+            part.source_type === 'Pool Rank' &&
+            part.source_pool_id &&
+            part.source_rank != null &&
+            completedPoolIds.has(part.source_pool_id)
+          ) {
+            resolvedEntryId = standingByPoolRank.get(
+              `${part.source_pool_id}:${part.source_rank}`
+            );
+          } else if (
+            (part.source_type === 'Winner of Match' || part.source_type === 'Loser of Match') &&
+            part.source_match_id
+          ) {
+            const srcMatch = lookup.get(part.source_match_id);
+            if (srcMatch) {
+              const { winnerId, loserId } = resolveMatchOutcome(srcMatch);
+              resolvedEntryId =
+                part.source_type === 'Winner of Match' ? winnerId : loserId;
+            }
+          }
+
+          if (!resolvedEntryId) return part;
+          const resolvedEntry = entryMap.get(resolvedEntryId);
+          if (!resolvedEntry) return part;
+          changed = true;
+          return {
+            ...part,
+            entry_id: resolvedEntryId,
+            entry: resolvedEntry,
+          };
+        };
+
+        const nextA = resolveSide(m.participantA);
+        const nextB = resolveSide(m.participantB);
+        if (nextA === m.participantA && nextB === m.participantB) return m;
+        return {
+          ...m,
+          participantA: nextA,
+          participantB: nextB,
+        };
+      });
+
+      working = next;
+      if (!changed) break;
+    }
+
+    return working;
+  }, [baseMatches, entries, pools, poolEntries, standings]);
 
   return (
     <TournamentContext.Provider
@@ -2396,6 +2568,7 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         realtimeConnected,
         offlineQueueCount,
         latestCallAlert,
+        pausedMatchTimers,
         resetSequence,
         loadingTournamentData,
         loadTournaments,
